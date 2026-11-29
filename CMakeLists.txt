@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.25)
+project(hdfury_recomp LANGUAGES C CXX)
+
+# Stage 0: the toolkit itself. Builds the ps3recomp runtime (with the Vulkan RSX
+# backend, our only graphics target) and its tests, for whichever platform the
+# preset selects. The game target joins once the lifting pipeline is wired up.
+set(PS3RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/ps3recomp")
+if(NOT EXISTS "${PS3RECOMP_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "external/ps3recomp is missing: run `git submodule update --init`")
+endif()
+
+# Local fixes not yet upstream (patches/ps3recomp/). Idempotent.
+execute_process(
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/apply-patches.sh"
+    RESULT_VARIABLE _patch_rc)
+if(NOT _patch_rc EQUAL 0)
+    message(FATAL_ERROR "Applying patches/ps3recomp failed")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/apply-patches.sh)
+
+add_subdirectory("${PS3RECOMP_DIR}" ps3recomp)
