@@ -13,7 +13,8 @@ to **02.51**) into native executables, built on
 | Graphics | Vulkan only, on every platform. Upstream's D3D12 backend is kept buildable on Windows purely as an A/B comparison when debugging; we don't ship it or maintain it. |
 | Platforms, in order | Windows x64 → Linux x64 → Linux ARM64 → Android (stretch). |
 | Builds | Everything in the dev container. Windows is cross-compiled (clang-cl + lld-link + xwin CRT/SDK). Only running and GPU debugging happen on the host. |
-| Stack | C++20, CMake + Ninja, SDL3 for our own windowing/input/audio code (see open questions). |
+| Stack | C++20, CMake + Ninja, SDL3. |
+| Input and audio | New SDL3 backends for ps3recomp's `cellPad` and `cellAudio`, used on every platform. They replace XInput/WASAPI on Windows and SDL2 elsewhere, giving full SDL3 gamepad support (Steam Controller, DualSense gyro, Switch Pro). Not sdl2-compat. Aim to upstream them. |
 | Scope | Enhanced port: resolution, frame rate, widescreen, etc. Nothing beyond the base game until it plays. No online play. |
 | Game data | Never committed. Everything derived from the disc (extracted files, decrypted ELFs, lifted C/C++) stays local under `data/` or `build/`. |
 
@@ -35,17 +36,14 @@ to **02.51**) into native executables, built on
    behaviour reference.
 4. **Graphics:** RSX → Vulkan to the title screen, then a race. Turn on guest
    shader programs (`PS3RECOMP_VK_GUEST_PROGRAMS`) and fix whatever breaks.
-5. **Audio and input.**
+5. **Audio and input:** SDL3 `cellPad` and `cellAudio` backends, selected by
+   compile-time switches alongside upstream's (`PS3RECOMP_PAD_USE_SDL2` pattern).
 6. **Enhancements:** first establish whether game logic is tied to frame rate,
    then unlock resolution, frame rate, widescreen/ultrawide and anti-aliasing.
 7. **Ports:** Linux x64, then Linux ARM64, then Android.
 
 ## Open questions
 
-- **SDL3 vs ps3recomp's SDL2.** Off Windows, ps3recomp's `cellPad`/`cellAudio`
-  backends require SDL2 (Windows uses XInput/WASAPI). Options: use sdl2-compat
-  over SDL3, port those backends to SDL3 upstream, or accept SDL2 inside the
-  runtime.
 - **Maturity of the Vulkan backend.** Guest shaders are still opt-in upstream.
   Expect fixes in phase 4, and send them upstream.
 
