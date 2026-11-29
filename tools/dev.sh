@@ -9,7 +9,10 @@ export MSYS_NO_PATHCONV=1
 HOST_ROOT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))"
 IMAGE=hdfury/dev
 
-docker build -q -t "$IMAGE" -f "$HOST_ROOT/.devcontainer/Dockerfile" "$HOST_ROOT" >/dev/null
+# CI builds the image itself (with a layer cache) and sets HDFURY_SKIP_IMAGE_BUILD=1.
+if [ -z "${HDFURY_SKIP_IMAGE_BUILD:-}" ]; then
+    docker build -q -t "$IMAGE" -f "$HOST_ROOT/.devcontainer/Dockerfile" "$HOST_ROOT" >/dev/null
+fi
 
 # Named volumes keep build trees and ccache off the (slow) Windows bind mount.
 docker volume create hdfury-recomp-build >/dev/null
@@ -23,4 +26,5 @@ exec docker run --rm "${tty[@]}" \
     -v hdfury-recomp-build:/workspace/build \
     -v hdfury-recomp-ccache:/ccache \
     -w /workspace \
+    -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
     "$IMAGE" "${@:-bash}"
