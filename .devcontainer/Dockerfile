@@ -1,0 +1,70 @@
+# hdfury-recomp dev container
+#
+# One image for every host-side job: running the ps3recomp lifting tools,
+# building for Linux x64 natively, and cross-compiling for Windows x64 with
+# clang-cl + lld-link against the MSVC CRT / Windows SDK fetched by xwin.
+# Vulkan is tested headlessly on lavapipe (Mesa's software Vulkan driver).
+FROM debian:trixie
+
+ARG LLVM_VER=19
+ARG XWIN_VER=0.10.0
+ARG XWIN_SHA256=d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git git-lfs less file xz-utils unzip sudo \
+        build-essential ninja-build cmake ccache pkg-config \
+        clang-${LLVM_VER} clang-tools-${LLVM_VER} lld-${LLVM_VER} llvm-${LLVM_VER} \
+        python3 python3-venv python3-pip \
+        libvulkan-dev vulkan-tools vulkan-validationlayers mesa-vulkan-drivers \
+        glslang-tools glslang-dev spirv-tools \
+        libsdl2-dev libsdl3-dev \
+        libx11-dev libxext-dev libxrandr-dev libwayland-dev libxkbcommon-dev \
+        gdb \
+    && rm -rf /var/lib/apt/lists/*
+
+# Unversioned LLVM tool names (clang, clang-cl, lld-link, llvm-lib, llvm-rc, llvm-mt ...).
+ENV PATH=/usr/lib/llvm-${LLVM_VER}/bin:$PATH
+
+# MSVC CRT + Windows SDK for cross-compiling. Downloading these requires accepting
+# Microsoft's license terms (https://go.microsoft.com/fwlink/?LinkId=2086102);
+# the project owner accepted them for this container on 2026-11-29.
+RUN curl -fsSL -o /tmp/xwin.tgz \
+        https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VER}/xwin-${XWIN_VER}-x86_64-unknown-linux-musl.tar.gz \
+ && echo "${XWIN_SHA256}  /tmp/xwin.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/xwin.tgz -C /tmp \
+ && mv /tmp/xwin-${XWIN_VER}-x86_64-unknown-linux-musl/xwin /usr/local/bin/xwin \
+ && rm -rf /tmp/xwin* \
+ && xwin --accept-license --arch x86_64 --cache-dir /tmp/xwin-cache splat --include-debug-libs --output /opt/xwin \
+ && rm -rf /tmp/xwin-cache
+
+# Windows-target libraries the Linux packages can't provide, cross-built with
+# the project's own toolchain file and installed under /opt/win64.
+#   glslang: HLSL -> SPIR-V for the Vulkan backend's guest shaders. Pinned to
+#   the version Debian's glslang-dev reports (15.2.0), so both platforms
+#   translate identically.
+ARG GLSLANG_VER=15.2.0
+COPY cmake/toolchains/windows-x64-clang-cl.cmake /opt/toolchains/windows-x64-clang-cl.cmake
+RUN git clone -q --depth 1 --branch ${GLSLANG_VER} https://github.com/KhronosGroup/glslang.git /tmp/glslang \
+ && cmake -S /tmp/glslang -B /tmp/glslang/build -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/windows-x64-clang-cl.cmake -DXWIN_DIR=/opt/xwin \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL \
+        -DCMAKE_INSTALL_PREFIX=/opt/win64 \
+        -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DGLSLANG_ENABLE_INSTALL=ON \
+        -DENABLE_GLSLANG_BINARIES=ON -DBUILD_SHARED_LIBS=OFF \
+ && cmake --build /tmp/glslang/build \
+ && cmake --install /tmp/glslang/build \
+ && rm -rf /tmp/glslang \
+ && cp -r /usr/include/vulkan /usr/include/vk_video /opt/win64/include/
+#   Vulkan headers: copied on their own, so Windows builds never see /usr/include.
+
+# Python environment for the ps3recomp tools.
+COPY .devcontainer/requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+ENV PATH=/opt/venv/bin:$PATH \
+    XWIN_DIR=/opt/xwin \
+    CCACHE_DIR=/ccache
+
+# Non-root user matching the usual host UID.
+RUN useradd -m -u 1000 -s /bin/bash dev && echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev \
+ && mkdir -p /ccache && chown dev:dev /ccache
+USER dev

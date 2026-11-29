@@ -1,0 +1,4 @@
+# The dev image only needs a couple of files from the repo; above all, never send game data.
+*
+!cmake/toolchains/
+!.devcontainer/requirements.txt

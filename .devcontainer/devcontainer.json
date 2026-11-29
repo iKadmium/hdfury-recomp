@@ -1,0 +1,18 @@
+{
+  "name": "hdfury-recomp",
+  "build": { "dockerfile": "Dockerfile", "context": ".." },
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "mounts": [
+    // Build trees live in a Docker volume: much faster than the Windows bind mount.
+    "source=hdfury-recomp-build,target=/workspace/build,type=volume",
+    "source=hdfury-recomp-ccache,target=/ccache,type=volume"
+  ],
+  "remoteUser": "dev",
+  "postCreateCommand": "sudo chown dev:dev /workspace/build /ccache && git config --global --add safe.directory /workspace",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-vscode.cmake-tools", "llvm-vs-code-extensions.vscode-clangd", "ms-python.python"]
+    }
+  }
+}

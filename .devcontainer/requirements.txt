@@ -1,0 +1,6 @@
+# Python dependencies for the ps3recomp tools (mirrors external/ps3recomp/requirements.txt).
+pycryptodome>=3.19
+capstone>=5.0
+construct>=2.10
+tabulate>=0.9
+tqdm>=4.65
