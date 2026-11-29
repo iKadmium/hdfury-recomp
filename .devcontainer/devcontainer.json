@@ -12,7 +12,12 @@
   "postCreateCommand": "sudo chown dev:dev /workspace/build /ccache && git config --global --add safe.directory /workspace",
   "customizations": {
     "vscode": {
-      "extensions": ["ms-vscode.cmake-tools", "llvm-vs-code-extensions.vscode-clangd", "ms-python.python"]
+      "extensions": ["ms-vscode.cmake-tools", "llvm-vs-code-extensions.vscode-clangd", "ms-python.python"],
+      "settings": {
+        "clangd.path": "/usr/lib/llvm-19/bin/clangd",
+        "C_Cpp.intelliSenseEngine": "disabled",
+        "cmake.useCMakePresets": "always"
+      }
     }
   }
 }

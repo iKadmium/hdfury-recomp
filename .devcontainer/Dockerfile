@@ -13,7 +13,7 @@ ARG XWIN_SHA256=d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git git-lfs less file xz-utils unzip sudo \
         build-essential ninja-build cmake ccache pkg-config \
-        clang-${LLVM_VER} clang-tools-${LLVM_VER} lld-${LLVM_VER} llvm-${LLVM_VER} \
+        clang-${LLVM_VER} clang-tools-${LLVM_VER} clangd-${LLVM_VER} lld-${LLVM_VER} llvm-${LLVM_VER} \
         python3 python3-venv python3-pip \
         libvulkan-dev vulkan-tools vulkan-validationlayers mesa-vulkan-drivers \
         glslang-tools glslang-dev spirv-tools \
