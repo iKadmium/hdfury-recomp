@@ -9,7 +9,7 @@ to **02.51**) into native executables, built on
 | Topic | Decision |
 |---|---|
 | Game version | 02.51 only. Getting there means installing the incremental patch chain 02.10 → 02.30 → 02.50 → 02.51. |
-| Toolkit | ps3recomp as a submodule (`external/ps3recomp`), pinned. Local fixes go in `patches/ps3recomp/` and upstream. |
+| Toolkit | ps3recomp as a submodule (`external/ps3recomp`), pinned. Local fixes are carried as patches in `patches/ps3recomp/`; they are not sent upstream. |
 | Graphics | Vulkan only, on every platform. Upstream's D3D12 backend is kept buildable on Windows purely as an A/B comparison when debugging; we don't ship it or maintain it. |
 | Platforms, in order | Windows x64 → Linux x64 → Linux ARM64 → Android (stretch). |
 | Builds | Everything in the dev container. Windows is cross-compiled (clang-cl + lld-link + xwin CRT/SDK). Only running and GPU debugging happen on the host. |
