@@ -1,0 +1,140 @@
+# The recompiled game. Adapted from ps3recomp's templates/project (MIT).
+#
+# Input: the decrypted 02.51 EBOOT (tools/prepare-game.sh writes data/elf/EBOOT.elf).
+# It is lifted at configure time into the build tree; nothing generated is
+# ever written to the source tree.
+
+set(GAME_ELF "${CMAKE_SOURCE_DIR}/data/elf/EBOOT.elf" CACHE FILEPATH
+    "Decrypted game executable to recompile")
+# Shared by every preset: the lift does not depend on the target platform.
+set(GAME_LIFT_DIR "${CMAKE_BINARY_DIR}/../lifted" CACHE PATH
+    "Where the PPU lift is generated and cached")
+get_filename_component(GAME_LIFT_DIR "${GAME_LIFT_DIR}" ABSOLUTE)
+
+if(NOT EXISTS "${GAME_ELF}")
+    message(STATUS "Game:            skipped (no ${GAME_ELF}; run tools/prepare-game.sh)")
+    return()
+endif()
+
+include("${CMAKE_SOURCE_DIR}/cmake/LiftGame.cmake")
+hdfury_lift_ppu("${GAME_ELF}" "${GAME_LIFT_DIR}")
+list(LENGTH PPU_RECOMP_SOURCES _n)
+message(STATUS "Game:            ${_n} lifted PPU source(s) from ${PPU_RECOMP_DIR}")
+
+# ---------------------------------------------------------------------------
+# HLE NID -> handler table (every module the runtime implements)
+# ---------------------------------------------------------------------------
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(HLE_NID_TABLE "${CMAKE_CURRENT_BINARY_DIR}/ppu_hle_nids.cpp")
+file(GLOB_RECURSE HLE_NID_SOURCES CONFIGURE_DEPENDS "${PS3RECOMP_DIR}/libs/*.c")
+set(HLE_NID_SOURCE_LIST "${CMAKE_CURRENT_BINARY_DIR}/hle_nid_sources.txt")
+file(GENERATE OUTPUT "${HLE_NID_SOURCE_LIST}" CONTENT "${HLE_NID_SOURCES}\n")
+add_custom_command(
+    OUTPUT "${HLE_NID_TABLE}"
+    COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/gen_hle_nids.py"
+            --out "${HLE_NID_TABLE}" --all
+    DEPENDS "${PS3RECOMP_DIR}/tools/gen_hle_nids.py"
+            "${PS3RECOMP_DIR}/tools/nid_database.py"
+            ${HLE_NID_SOURCES} "${HLE_NID_SOURCE_LIST}"
+    COMMENT "Generating the HLE NID -> handler table")
+
+# ---------------------------------------------------------------------------
+# SPU programs embedded in the EBOOT, lifted at configure time
+# ---------------------------------------------------------------------------
+include("${PS3RECOMP_DIR}/cmake/PS3RecompSPU.cmake")
+# 17 of the 18 programs lift cleanly; the largest (95 KB, mixed code and data)
+# does not. Register the 17; the 18th runs in the SPU interpreter.
+set(PS3RECOMP_SPU_ALLOW_PARTIAL ON)
+ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" "${GAME_ELF}")
+# spu_dispatch_mt.c is the musttail indirect-branch path; it must be built by
+# clang as part of the port, not the runtime library.
+set(SPU_SOURCES ${SPU_GENERATED_SOURCES} "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+list(LENGTH SPU_GENERATED_SOURCES _n)
+message(STATUS "Game:            ${_n} generated SPU source(s)")
+
+# ---------------------------------------------------------------------------
+# The executable
+# ---------------------------------------------------------------------------
+# The PPU boot scaffold #includes the lift's ppu_recomp.h, so it is built here.
+set(PS3RECOMP_SCAFFOLD
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_loader.cpp"
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_hle.cpp"
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp"
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_sysprx.cpp")
+
+add_executable(hdfury
+    main.cpp
+    stubs.cpp
+    port_extension.cpp
+    ${PS3RECOMP_SCAFFOLD}
+    ${HLE_NID_TABLE}
+    ${SPU_SOURCES})
+
+# The lifted PPU code is its own object library so its compiles can run in a
+# smaller Ninja pool: each ~600k-line TU needs gigabytes of RAM, and a
+# full-width parallel build exhausts the Docker VM's memory.
+set(HDFURY_LIFT_JOBS 4 CACHE STRING "Parallel compiles of lifted PPU sources")
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS hdfury_lift=${HDFURY_LIFT_JOBS})
+add_library(hdfury_lifted OBJECT ${PPU_RECOMP_SOURCES})
+set_target_properties(hdfury_lifted PROPERTIES JOB_POOL_COMPILE hdfury_lift)
+target_link_libraries(hdfury PRIVATE hdfury_lifted)
+
+set(_game_includes
+    "${PPU_RECOMP_DIR}"
+    "${PS3RECOMP_DIR}/include"
+    "${PS3RECOMP_DIR}/runtime/ppu"
+    "${PS3RECOMP_DIR}/runtime/spu"
+    "${PS3RECOMP_DIR}/runtime/memory"
+    "${PS3RECOMP_DIR}/runtime/syscalls"
+    "${PS3RECOMP_DIR}/runtime/platform"
+    "${PS3RECOMP_DIR}/libs/video"
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(hdfury PRIVATE ${_game_includes})
+target_include_directories(hdfury_lifted PRIVATE ${_game_includes})
+target_link_libraries(hdfury PRIVATE ps3recomp_runtime)
+set_target_properties(hdfury PROPERTIES LINKER_LANGUAGE CXX)
+if(WIN32)
+    target_link_libraries(hdfury PRIVATE dbghelp user32 gdi32 winmm)
+endif()
+
+# Flags. clang-cl reports CMAKE_CXX_COMPILER_ID Clang with an MSVC front end;
+# the GNU-style flags below go through its /clang: passthrough there.
+if(MSVC)
+    target_compile_options(hdfury PRIVATE /W3 /wd4100 /wd4244 /wd4267 /Zc:__cplusplus
+        /clang:-fno-strict-aliasing /clang:-fwrapv)
+    target_compile_definitions(hdfury PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(hdfury PRIVATE -Wall -Wextra -Wno-unused-parameter
+        -fno-strict-aliasing -fwrapv)
+endif()
+
+# Lifted PPU translation units: generated, huge (~600k lines each).
+#   - warnings off (nobody acts on them, and they bury real diagnostics)
+#   - no FP contraction: a PPC fmadd is spelt as one where the lifter means one
+#   - /bigobj: one lifted file passes the default COFF section limit
+#   - always at least -O1, even in Debug: -O0 makes every inline helper a real
+#     call and the game unplayably slow; debug the scaffold and runtime instead.
+#   - -fwrapv: the lift spells PPC arithmetic as signed C arithmetic, which must wrap
+if(MSVC)
+    target_compile_options(hdfury_lifted PRIVATE
+        /w /bigobj /clang:-fno-strict-aliasing /clang:-fwrapv /clang:-ffp-contract=off /clang:-O1)
+else()
+    target_compile_options(hdfury_lifted PRIVATE
+        -w -fno-strict-aliasing -fwrapv -ffp-contract=off -O1)
+endif()
+
+# SPU sources: small and decode-hot, so full optimisation, and their bare
+# #include "spu_context.h" scoped to them alone.
+set_source_files_properties(${SPU_SOURCES} PROPERTIES
+    INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
+    COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT)
+if(MSVC)
+    set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "/clang:-O2")
+else()
+    set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2")
+endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PortExtensions.cmake")
+port_apply_extensions(hdfury)
+
+install(TARGETS hdfury RUNTIME DESTINATION bin)

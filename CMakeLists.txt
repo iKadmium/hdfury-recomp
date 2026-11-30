@@ -20,3 +20,11 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/apply-patches.sh)
 
 add_subdirectory("${PS3RECOMP_DIR}" ps3recomp)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The game itself; skipped when data/elf/EBOOT.elf is absent (e.g. in CI).
+add_subdirectory(game)
