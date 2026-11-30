@@ -19,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         glslang-tools glslang-dev spirv-tools \
         libsdl2-dev libsdl3-dev \
         libx11-dev libxext-dev libxrandr-dev libwayland-dev libxkbcommon-dev \
-        gdb \
+        gdb time \
     && rm -rf /var/lib/apt/lists/*
 
 # Unversioned LLVM tool names (clang, clang-cl, lld-link, llvm-lib, llvm-rc, llvm-mt ...).
