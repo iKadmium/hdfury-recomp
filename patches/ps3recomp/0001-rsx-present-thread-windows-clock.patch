@@ -1,0 +1,27 @@
+diff --git a/libs/video/rsx_present_thread.h b/libs/video/rsx_present_thread.h
+index d138a60e..cbc3661d 100644
+--- a/libs/video/rsx_present_thread.h
++++ b/libs/video/rsx_present_thread.h
+@@ -109,6 +109,22 @@ static inline void rsx_present_thread_destroy(rsx_present_thread *pt) { (void)pt
+ static inline void rsx_present_thread_get_stats(rsx_present_thread *pt, rsx_present_thread_stats *out)
+ { (void)pt; if (out) memset(out, 0, sizeof *out); }
+ 
++/* The backends time their present stages with this clock even without the
++ * thread (the Vulkan backend's show hook does), so Windows needs it too. */
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++static inline uint64_t rsx_present_thread_now(void)
++{
++    static LARGE_INTEGER freq;
++    LARGE_INTEGER t;
++    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&t);
++    return (uint64_t)(t.QuadPart / freq.QuadPart) * 1000000000ull
++         + (uint64_t)(t.QuadPart % freq.QuadPart) * 1000000000ull / (uint64_t)freq.QuadPart;
++}
++
+ #else
+ 
+ #include <pthread.h>

@@ -1,0 +1,5 @@
+# clangd runs inside the dev container, where build trees live (Docker volume).
+# Configure linux-x64-debug once (tools/dev.sh cmake --preset linux-x64-debug)
+# to generate the compilation database.
+CompileFlags:
+  CompilationDatabase: build/linux-x64-debug

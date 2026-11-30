@@ -1,0 +1,64 @@
+# Toolchain CI: builds the dev container, then the ps3recomp runtime for
+# Windows x64 (cross-compiled) and Linux x64, and runs the Vulkan smoke test
+# on lavapipe. It never has game data, so nothing game-specific runs here.
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [linux-x64-debug, windows-x64-debug]
+    env:
+      HDFURY_SKIP_IMAGE_BUILD: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build dev container
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: .devcontainer/Dockerfile
+          tags: hdfury/dev:latest
+          load: true
+          cache-from: type=gha,scope=dev-image
+          cache-to: type=gha,scope=dev-image,mode=max
+
+      # The container user (uid 1000) must be able to write the checkout:
+      # configure applies patches/ps3recomp to the submodule.
+      - name: Make checkout writable
+        run: chmod -R a+rwX .
+
+      - name: Configure
+        run: tools/dev.sh cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: tools/dev.sh cmake --build --preset ${{ matrix.preset }} --target test_vulkan_backend_smoke
+
+      - name: Vulkan smoke test (lavapipe)
+        if: startsWith(matrix.preset, 'linux-')
+        run: >
+          tools/dev.sh env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+          build/${{ matrix.preset }}/ps3recomp/test_vulkan_backend_smoke
+
+      - name: Copy Windows binaries out of the build volume
+        if: startsWith(matrix.preset, 'windows-')
+        run: |
+          mkdir -p artifacts
+          docker run --rm -v hdfury-recomp-build:/b:ro -v "$PWD/artifacts:/out" --user root hdfury/dev \
+            sh -c 'cp /b/${{ matrix.preset }}/ps3recomp/*.exe /out/'
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(matrix.preset, 'windows-')
+        with:
+          name: ${{ matrix.preset }}-smoke
+          path: artifacts/*.exe
