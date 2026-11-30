@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libsdl2-dev libsdl3-dev \
         libx11-dev libxext-dev libxrandr-dev libwayland-dev libxkbcommon-dev \
         gdb time \
+        libc6-dev-arm64-cross libstdc++-14-dev-arm64-cross \
     && rm -rf /var/lib/apt/lists/*
 
 # Unversioned LLVM tool names (clang, clang-cl, lld-link, llvm-lib, llvm-rc, llvm-mt ...).

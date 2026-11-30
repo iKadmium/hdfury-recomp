@@ -105,13 +105,98 @@ to **02.51**) into native executables, built on
      fall from ~118/s to 0–2/s and the countdown never begins. Measured with
      `HDFURY_FPS=1`, `PS3_SAMPLE=<ms>`, `SPU_INTERP_STATS=<s>` and
      `tools/drive-to-race.sh`:
-     the window/GPU are not the cause (0–5% of time in present); the main
-     thread mostly waits, while five threads (the SPU workers) are busy in the
-     runtime, and the SPU interpreter is back at ~14M steps/s running job
-     module 211's code (LS 0xD000–0xD7FF). Job code rejoins lifted code when
-     its module is resident, so the leading theory is that something evicts
-     the module from a context mid-job (e.g. a job DMAing data over its own
-     code span). Next: log residency changes in the slow phase.
+     the window/GPU are not the cause (0–5% of time in present), and the RSX
+     walker never parks.
+     - Ruled out: module eviction. Residency counters show every module that
+       loads is resident and verified, with no evictions or rejections.
+     - Found and fixed: job module 203 (`f976d268e0cf`, 66 KB) calls most of
+       its functions through computed pointers, so its lifted span stopped at
+       `0x82C8` and everything after ran interpreted. Those functions start
+       with a load-address probe (`ila rX,+8; brsl rY,+8`), which
+       `lift_jobmods --pc-probe-entries` (patch 0004) seeds; the span now
+       reaches `0x13344`.
+     - Found and fixed: interrupts taken at a mid-block pc (the interpreter
+       yields anywhere) resumed in the interpreter forever. They are now held
+       for up to 64 drain hops until pc is a lifted entry (patch 0005).
+     - Together these halve interpreted SPU work in the slow phase (22M → 10M
+       steps/s), but the collapse is unchanged.
+     - In the slow phase the main thread is 100% in game code, busy-polling
+       `cellSpursGetWorkloadInfo` (`func_00479C50`) until the frame's SPU jobs
+       finish.
+     - Found and fixed: most job modules had code past their lifted span
+       (e.g. 208 stopped at `0x4270` of `0x5EC0`, 209 had 20 KB unlifted), and
+       those functions are reached only through pointers. They are laid out
+       back to back, so `lift_jobmods --linear-entries` (patch 0004) seeds the
+       first instruction after each `bi $r0`, stopping at the module's data
+       tail. No job code runs interpreted any more: interpreted SPU work in a
+       race is ~2M steps/s, all of it the mixer's DSP plugins.
+     - ⚠️ **The collapse is still there**, unchanged in shape: ~48 presents/s
+       for ~55 s of the intro flyover, then 1–3/s; the countdown never starts.
+       So SPU interpretation is not the cause. Ruled out: RSX parks, module
+       eviction, SPU→PPU mailbox calls (none occur).
+     - Ruled out: audio pacing. With the mixer's runtime-loaded DSP plugins
+       skipped (a temporary experiment), the mixer runs ~95 cycles/s instead
+       of ~1, the slow phase improves from 1–2 to 5–6 fps, but the countdown
+       still never starts. So the slow mixer costs a few fps, not the hang.
+     - Ruled out: Debug build. `windows-x64-release` (runtime optimised; a full
+       build takes ~24 min) runs the intro at ~55/s and collapses at the same
+       point to 3–4/s.
+     - Ruled out: the FIOS LFQueue. `HDFURY_LFQ_STATS=<s>`: ~240 requests
+       per 5 s while loading, ~10 µs queued→popped, ~3 ms per request; no
+       file I/O at all once the race is running.
+     - **Cause found: SPU compute.** The PPU main thread spins in
+       `func_00479C50` until every SPU's progress counter on an 8-job list
+       reaches the target. Once the flyover ends, only one SPU is ever on that
+       list and the counter crawls. `SPU_PROF=<s>` (local patch 0006, a
+       host-RIP sampler of the SPU threads, symbolized offline) shows the SPU
+       threads 100% busy, with no time in OS waits. Most of it goes to job
+       module 203 (`jobmod_f976d268e0cf`, entry 0x4030; vector float maths,
+       probably Edge-style geometry) and the helpers it calls (`spu_shufb`,
+       the exact-float helpers `spu__sse_mag`/`spu__sf_split`/`frest_ref`/
+       `csflt_ref`, `spu_fcgt`), plus ~4% `__security_check_cookie`, and
+       ~10% interpreter (the mixer's DSP plugins).
+     - Module 203 runs **no jobs at all during the flyover** and ~2,000 per
+       second (~1,000 per frame) as soon as the race view starts; each costs
+       ~2.5 ms of host time. So the collapse is the game switching on a heavy
+       SPU workload that the lifted SPU code is far too slow for, not a hang.
+       (An earlier pc-based sampler called the SPUs "under-fed": it counted
+       long lifted loops, whose pc never changes, as stalled. That was wrong.)
+     - Measured: module 201's 128×64 tile loop costs ~2,500 host cycles per
+       iteration (~110 SPU instructions, so ~23 cycles each; a real SPU does
+       ~1). Cutting it short did not change fps (it is a small share).
+     - Speed-ups so far, slow phase in the Release build:
+
+       | Change | Slow phase |
+       |---|---|
+       | Release, as before | 3–4 fps |
+       | + lifted SPU code built with `/GS-` | 6–8 fps |
+       | + `HDFURY_SPU_FAST_FLOAT` (patch 0007) | 28–30, then 40–55 fps |
+
+       The hot module-203 function compiles to ~23 x86 instructions per SPU
+       instruction; a bit-exact `spu_fma` alone is ~150, the fast one ~11 (also
+       ~10 on AArch64 NEON). Tried and backed out: a pass keeping SPU registers
+       in C locals. The compiler keeps the `u128` union locals in memory, so it
+       made the hot function bigger (4,182 → 5,276 instructions).
+     - **New blocker, reached sooner now:** ~60–100 s into the race, after the
+       game adds the `Wws_Job/MagstripWake` workload and plays "welcome", the
+       RSX walker parks on a self-jump hole that no SPU job patches. With the
+       10 s grace it cycles: ~10 s at 0 fps, a burst of frames, then parks
+       again, and later stops for good. The exact-float build stalls at the same
+       point (it just takes minutes longer to get there), so this is not caused
+       by fast float. Meanwhile the main thread is in `sys_timer_usleep`
+       (waiting for the GPU) and the SPU threads are mostly idle. Next: find
+       which job should patch that hole and why it never runs (candidates:
+       the MagstripWake workload; a claimed-but-never-staged job, see
+       `SPURS_PM_CLAIMLOG`).
+     - Still open: the white-out below the horizon (phase 4); an x86-64-v3
+       (AVX2+FMA) build of the SPU code, to measure before deciding whether to
+       require it; more host workers than the game's 5 SPUs (risky: the job
+       list has per-SPU slots); a Vulkan-compute version of the geometry jobs
+       if module 203 turns out to be Sony's Edge library (an enhancement, after
+       the general SPU path is fast).
+     - ARM64 matters (Snapdragon 8 Gen 4 at native resolution first, a locked
+       1080p60 on a Snapdragon 8 Gen 2 as the stretch goal), so every
+       optimisation needs a NEON or portable path.
      Note: "presents/s" counts handoffs to the window, not distinct game
      frames; the menus feel like 5–10 fps on the user's machine, so a
      game-frame counter is needed too.
@@ -146,4 +231,17 @@ to **02.51**) into native executables, built on
   `<hdd0>/game/<id>/PARAM.SFO` has category `GD` (`BootCheck` patch attribute,
   `PatchCheck` succeeds), so the update's archives mount.
 - `0004-lift-jobmods-return-entries.patch`: `lift_jobmods.py --return-entries`
-  passes `--return-entries` to the SPU lifter for every job module.
+  passes `--return-entries` to the SPU lifter for every job module, and
+  `--pc-probe-entries` seeds functions that start with a load-address probe
+  (reached only through computed pointers), and `--linear-entries` seeds the
+  instruction after every return up to the data tail; both extend a module's
+  code span over functions reached only through pointers.
+- `0005-spu-interrupt-at-lifted-entry.patch`: the SPU drain holds a pending
+  interrupt for up to 64 hops until pc is a lifted entry, so the iret resumes
+  in lifted code instead of the interpreter.
+- `0006-spu-prof-sampler.patch`: `SPU_PROF=<s>`, a host-RIP sampler of the SPU
+  threads (Windows), reported as RVAs to symbolize offline against hdfury.exe.
+- `0007-spu-fast-float.patch`: `SPU_FAST_FLOAT` turns single-precision SPU
+  float helpers into the host's IEEE operations (SSE4.1 or NEON; FMA where the
+  target has it), with denormal results flushed to zero. The exact helpers
+  stay for everything compiled without it (interpreter, runtime).

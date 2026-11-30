@@ -4,19 +4,21 @@
 # save (data/hdd0), so the boot goes straight to the main menu; the default
 # selections take Main Menu -> Campaign -> ... -> InGame.
 #   tools/drive-to-race.sh [seconds to keep running after InGame]  (default 60)
+# PRESET=<preset> picks the build (default windows-x64-debug).
 # Extra runtime diagnostics can be passed in the environment. Log:
-# out/windows-x64-debug/race.log
+# out/<preset>/race.log
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="$ROOT/out/windows-x64-debug"
-HOST_OUT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))/out/windows-x64-debug"
+PRESET="${PRESET:-windows-x64-debug}"
+OUT="$ROOT/out/$PRESET"
+HOST_OUT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))/out/$PRESET"
 LOG="$OUT/race.log"
 PAD="$OUT/pad.txt"
 AFTER="${1:-60}"
 
 mkdir -p "$OUT"; : > "$PAD"; rm -f "$LOG"
 PAD_FILE="$HOST_OUT/pad.txt" HDFURY_LOG="$HOST_OUT/race.log" PS3RECOMP_VK_WINDOW="${PS3RECOMP_VK_WINDOW:-0}" \
-    bash "$ROOT/tools/run-windows.sh" >/dev/null 2>&1 &
+    bash "$ROOT/tools/run-windows.sh" "$PRESET" >/dev/null 2>&1 &
 PID=$!
 
 last=""
