@@ -164,14 +164,39 @@ to **02.51**) into native executables, built on
      - Measured: module 201's 128×64 tile loop costs ~2,500 host cycles per
        iteration (~110 SPU instructions, so ~23 cycles each; a real SPU does
        ~1). Cutting it short did not change fps (it is a small share).
-     - Levers, roughly by payoff: (1) faster lifted SPU code: keep SPU
-       registers in host locals instead of `ctx->gpr` memory, which every LS
-       write forces the compiler to reload (a lifter change); (2) an
-       approximate-float mode for SPU float ops (ps3recomp emulates them
-       bit-exactly; most games don't need that); (3) SPU sources built with
-       `/GS-` and a newer x86-64 level; (4) Release builds (~2× here);
-       (5) more host workers than the game's 5 SPUs (risky: the job list has
-       per-SPU slots).
+     - Speed-ups so far, slow phase in the Release build:
+
+       | Change | Slow phase |
+       |---|---|
+       | Release, as before | 3–4 fps |
+       | + lifted SPU code built with `/GS-` | 6–8 fps |
+       | + `HDFURY_SPU_FAST_FLOAT` (patch 0007) | 28–30, then 40–55 fps |
+
+       The hot module-203 function compiles to ~23 x86 instructions per SPU
+       instruction; a bit-exact `spu_fma` alone is ~150, the fast one ~11 (also
+       ~10 on AArch64 NEON). Tried and backed out: a pass keeping SPU registers
+       in C locals. The compiler keeps the `u128` union locals in memory, so it
+       made the hot function bigger (4,182 → 5,276 instructions).
+     - **New blocker, reached sooner now:** ~60–100 s into the race, after the
+       game adds the `Wws_Job/MagstripWake` workload and plays "welcome", the
+       RSX walker parks on a self-jump hole that no SPU job patches. With the
+       10 s grace it cycles: ~10 s at 0 fps, a burst of frames, then parks
+       again, and later stops for good. The exact-float build stalls at the same
+       point (it just takes minutes longer to get there), so this is not caused
+       by fast float. Meanwhile the main thread is in `sys_timer_usleep`
+       (waiting for the GPU) and the SPU threads are mostly idle. Next: find
+       which job should patch that hole and why it never runs (candidates:
+       the MagstripWake workload; a claimed-but-never-staged job, see
+       `SPURS_PM_CLAIMLOG`).
+     - Still open: the white-out below the horizon (phase 4); an x86-64-v3
+       (AVX2+FMA) build of the SPU code, to measure before deciding whether to
+       require it; more host workers than the game's 5 SPUs (risky: the job
+       list has per-SPU slots); a Vulkan-compute version of the geometry jobs
+       if module 203 turns out to be Sony's Edge library (an enhancement, after
+       the general SPU path is fast).
+     - ARM64 matters (Snapdragon 8 Gen 4 at native resolution first, a locked
+       1080p60 on a Snapdragon 8 Gen 2 as the stretch goal), so every
+       optimisation needs a NEON or portable path.
      Note: "presents/s" counts handoffs to the window, not distinct game
      frames; the menus feel like 5–10 fps on the user's machine, so a
      game-frame counter is needed too.
@@ -214,3 +239,9 @@ to **02.51**) into native executables, built on
 - `0005-spu-interrupt-at-lifted-entry.patch`: the SPU drain holds a pending
   interrupt for up to 64 hops until pc is a lifted entry, so the iret resumes
   in lifted code instead of the interpreter.
+- `0006-spu-prof-sampler.patch`: `SPU_PROF=<s>`, a host-RIP sampler of the SPU
+  threads (Windows), reported as RVAs to symbolize offline against hdfury.exe.
+- `0007-spu-fast-float.patch`: `SPU_FAST_FLOAT` turns single-precision SPU
+  float helpers into the host's IEEE operations (SSE4.1 or NEON; FMA where the
+  target has it), with denormal results flushed to zero. The exact helpers
+  stay for everything compiled without it (interpreter, runtime).
