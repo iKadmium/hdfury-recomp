@@ -57,6 +57,12 @@ set(PS3RECOMP_SPU_ALLOW_DATA_WORDS ON)
 set(HDFURY_SPU_BLOBS "0x6F7380:11648:0xA00" CACHE STRING
     "Raw SPU blobs in the EBOOT to lift, as vaddr:size:ls_base;...")
 set(_spu_inputs "${GAME_ELF}")
+
+# The Wws_Job policy module resumes jobs at saved mid-function addresses (after
+# a DMA-list stall interrupt, or a yield); lift every call's return address as
+# an entry so those resumes stay in lifted code instead of the interpreter.
+set(PS3RECOMP_SPU_RETURN_ENTRIES
+    spu_57c32470defd573ccf1bed058cd0edd99a195a11300fc27cf108834c3dc01947)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/spu_blobs")
 foreach(blob IN LISTS HDFURY_SPU_BLOBS)
     string(REPLACE ":" ";" _b "${blob}")
@@ -138,7 +144,11 @@ endforeach()
 # Cached like the PPU lift: re-run only when the ELF or the tools change.
 # ---------------------------------------------------------------------------
 set(_jobmods_dir "${CMAKE_CURRENT_BINARY_DIR}/jobmods")
+# --return-entries: jobs stall on DMA lists and are resumed mid-function at the
+# saved address; each call's return address must be a lifted entry for that.
+set(_jm_args --return-entries)
 file(SHA256 "${GAME_ELF}" _jm_stamp)
+string(APPEND _jm_stamp " ${_jm_args}")
 foreach(_tool IN ITEMS lift_jobmods.py spu_lifter.py wrap_spu_elf.py find_spu_functions.py spu_disasm.py)
     file(SHA256 "${PS3RECOMP_DIR}/tools/${_tool}" _h)
     string(APPEND _jm_stamp " ${_h}")
@@ -154,7 +164,7 @@ if(NOT _jm_old STREQUAL _jm_stamp)
     file(MAKE_DIRECTORY "${_jobmods_dir}")
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/lift_jobmods.py"
-                --engine-elf "${GAME_ELF}" --out "${_jobmods_dir}"
+                --engine-elf "${GAME_ELF}" --out "${_jobmods_dir}" ${_jm_args}
         OUTPUT_FILE "${_jobmods_dir}/lift.log" ERROR_FILE "${_jobmods_dir}/lift.log"
         RESULT_VARIABLE _rc)
     if(NOT _rc EQUAL 0)

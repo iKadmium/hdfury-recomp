@@ -1,0 +1,41 @@
+diff --git a/tools/lift_jobmods.py b/tools/lift_jobmods.py
+index f8783799..89d1f96b 100644
+--- a/tools/lift_jobmods.py
++++ b/tools/lift_jobmods.py
+@@ -268,6 +268,8 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
+         cmd += ["--code-end", hex(end)]
+     if merge_chunks:
+         cmd += ["--merge-chunks"]
++    if RETURN_ENTRIES:
++        cmd += ["--return-entries"]
+     inside = module_seeds(raw, base)
+     if code_end:
+         inside = [a for a in inside if int(a, 0) < code_end]
+@@ -329,7 +331,12 @@ def find_engine_modules(elf):
+     return sorted(out)
+ 
+ 
++# Set by --return-entries: every call's return address becomes a lifted entry.
++RETURN_ENTRIES = False
++
++
+ def main():
++    global RETURN_ENTRIES
+     ap = argparse.ArgumentParser(description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+     src = ap.add_mutually_exclusive_group(required=True)
+@@ -349,7 +356,14 @@ def main():
+                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks "
+                          "between call targets becomes one C function with gotos "
+                          "instead of chunks linked by trampolines.")
++    ap.add_argument("--return-entries", action="store_true",
++                    help="Pass --return-entries to spu_lifter.py: every call's "
++                         "return address is also an entry. Jobs that stall on a "
++                         "DMA list take an SPU interrupt and are resumed at the "
++                         "saved address, mid-function; without an entry there the "
++                         "rest of the job runs in the SPU interpreter.")
+     args = ap.parse_args()
++    RETURN_ENTRIES = args.return_entries
+     OUTDIR  = args.out
+     register_c = args.register or os.path.join(OUTDIR, "jobmods_register.c")
+ 
