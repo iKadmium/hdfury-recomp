@@ -1,0 +1,145 @@
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -159,8 +159,10 @@
+     spu_task_launch_check_inline(ctx, (void*)fn, recent);
+ }
+ 
++void spu_prof_note(spu_context* ctx);   /* SPU_PROF sampler, end of file */
+ void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*))
+ {
++    spu_prof_note(ctx);
+     spu_drain_hop_inline(ctx, fn, &t_recent);
+ }
+ 
+@@ -544,6 +546,7 @@
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+ {
+     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
++    spu_prof_note(ctx);
+     spu_depth_guard_check(ctx);
+     /* On the way out, the enclosing drain's return pc is the innermost one
+      * again. It used to be 0 until that drain's next step re-set it, and with
+@@ -649,3 +652,123 @@
+     }
+ #undef SPU_DRAIN_POP_IRQ
+ }
++
++/* ===========================================================================
++ * SPU_PROF=<seconds> -- sampling profiler for SPU contexts (hdfury-recomp).
++ *
++ * Every context that enters a drain is registered once; a sampler thread reads
++ * each registered context's pc (set at every transfer, so function-level) about
++ * once a millisecond. A sample is "busy" if the context's pc or step count moved
++ * since the previous sample, else "stalled" (blocked in a channel/DMA wait, or
++ * idle between runs). Time is credited to the job module resident at pc, else
++ * to the context's own image. Every <seconds> it prints per-context busy share,
++ * per-image busy/stalled samples and the top functions, then resets.
++ * ========================================================================= */
++#include "../platform/win32_compat.h"
++
++#define SPROF_CTX_MAX 64
++#define SPROF_TAB     8192
++static spu_context* volatile s_sprof_ctx[SPROF_CTX_MAX];
++static volatile long s_sprof_n;
++static int s_sprof_secs = -1;
++static _Thread_local spu_context* t_sprof_last;
++
++typedef struct { uint32_t key_pc; int32_t key_img; uint32_t busy, stall; } sprof_ent;
++static sprof_ent s_sprof_tab[SPROF_TAB];
++static struct { uint32_t pc, steps; uint32_t busy, stall; } s_sprof_prev[SPROF_CTX_MAX];
++
++static int sprof_owner(spu_context* c, uint32_t pc)
++{
++    for (unsigned s = 0; s < 4; s++) {
++        int id = c->resident_code[s].image_id;
++        if (id && pc >= c->resident_code[s].lsa && pc - c->resident_code[s].lsa < c->resident_code[s].size)
++            return id;
++    }
++    return c->image_id;
++}
++
++static sprof_ent* sprof_slot(int img, uint32_t pc)
++{
++    uint32_t h = ((uint32_t)img * 2654435761u) ^ (pc * 40503u);
++    for (unsigned i = 0; i < SPROF_TAB; i++) {
++        sprof_ent* e = &s_sprof_tab[(h + i) & (SPROF_TAB - 1)];
++        if (!e->busy && !e->stall) { e->key_img = img; e->key_pc = pc; return e; }
++        if (e->key_img == img && e->key_pc == pc) return e;
++    }
++    return NULL;
++}
++
++static int sprof_cmp(const void* a, const void* b)
++{
++    const sprof_ent* x = (const sprof_ent*)a; const sprof_ent* y = (const sprof_ent*)b;
++    uint32_t tx = x->busy + x->stall, ty = y->busy + y->stall;
++    return tx < ty ? 1 : tx > ty ? -1 : 0;
++}
++
++static void sprof_report(unsigned long long ms)
++{
++    long n = s_sprof_n;
++    fprintf(stderr, "[spu-prof] --- %llu ms, %ld contexts ---\n", ms, n);
++    for (long i = 0; i < n; i++) {
++        unsigned b = s_sprof_prev[i].busy, s = s_sprof_prev[i].stall;
++        if (b + s)
++            fprintf(stderr, "[spu-prof] ctx %2ld img=%-10d busy %5.1f%%  stalled %5.1f%%\n", i,
++                    s_sprof_ctx[i]->image_id, 100.0 * b / (b + s), 100.0 * s / (b + s));
++        s_sprof_prev[i].busy = s_sprof_prev[i].stall = 0;
++    }
++    /* per-image totals */
++    struct { int img; uint32_t busy, stall; } imgs[64]; int ni = 0;
++    for (unsigned i = 0; i < SPROF_TAB; i++) {
++        sprof_ent* e = &s_sprof_tab[i];
++        if (!e->busy && !e->stall) continue;
++        int k = 0; while (k < ni && imgs[k].img != e->key_img) k++;
++        if (k == ni && ni < 64) { imgs[ni].img = e->key_img; imgs[ni].busy = imgs[ni].stall = 0; ni++; }
++        if (k < ni) { imgs[k].busy += e->busy; imgs[k].stall += e->stall; }
++    }
++    for (int k = 0; k < ni; k++)
++        fprintf(stderr, "[spu-prof] image %-10d busy %7u  stalled %7u\n", imgs[k].img, imgs[k].busy, imgs[k].stall);
++    static sprof_ent sorted[SPROF_TAB];
++    memcpy(sorted, s_sprof_tab, sizeof sorted);
++    qsort(sorted, SPROF_TAB, sizeof sorted[0], sprof_cmp);
++    for (int i = 0; i < 30 && (sorted[i].busy || sorted[i].stall); i++)
++        fprintf(stderr, "[spu-prof]   img=%-10d pc=0x%05X  busy %6u  stalled %6u\n",
++                sorted[i].key_img, sorted[i].key_pc, sorted[i].busy, sorted[i].stall);
++    memset(s_sprof_tab, 0, sizeof s_sprof_tab);
++    fflush(stderr);
++}
++
++static DWORD WINAPI sprof_thread(LPVOID unused)
++{
++    (void)unused;
++    unsigned long long last = GetTickCount64();
++    for (;;) {
++        Sleep(1);
++        long n = s_sprof_n;
++        for (long i = 0; i < n; i++) {
++            spu_context* c = s_sprof_ctx[i];
++            uint32_t pc = c->pc & SPU_LS_MASK, steps = c->steps;
++            int busy = pc != s_sprof_prev[i].pc || steps != s_sprof_prev[i].steps;
++            s_sprof_prev[i].pc = pc; s_sprof_prev[i].steps = steps;
++            if (busy) s_sprof_prev[i].busy++; else s_sprof_prev[i].stall++;
++            sprof_ent* e = sprof_slot(sprof_owner(c, pc), pc);
++            if (e) { if (busy) e->busy++; else e->stall++; }
++        }
++        unsigned long long now = GetTickCount64();
++        if (now - last >= (unsigned long long)s_sprof_secs * 1000ull) { sprof_report(now - last); last = now; }
++    }
++    return 0;
++}
++
++void spu_prof_note(spu_context* ctx)
++{
++    if (s_sprof_secs < 0) {
++        const char* e = getenv("SPU_PROF");
++        s_sprof_secs = e ? atoi(e) : 0;
++        if (s_sprof_secs > 0) CreateThread(NULL, 0, sprof_thread, NULL, 0, NULL);
++    }
++    if (s_sprof_secs <= 0 || t_sprof_last == ctx) return;
++    t_sprof_last = ctx;
++    long n = s_sprof_n;
++    for (long i = 0; i < n; i++) if (s_sprof_ctx[i] == ctx) return;
++    if (n < SPROF_CTX_MAX) { s_sprof_ctx[n] = ctx; s_sprof_n = n + 1; }
++}
