@@ -133,11 +133,21 @@ to **02.51**) into native executables, built on
      - ⚠️ **The collapse is still there**, unchanged in shape: ~48 presents/s
        for ~55 s of the intro flyover, then 1–3/s; the countdown never starts.
        So SPU interpretation is not the cause. Ruled out: RSX parks, module
-       eviction, SPU→PPU mailbox calls (none occur). Unexplained so far. The
-       audio mixer runs ~1 cycle/s (real time needs ~190/s); if the game paces
-       the end of the flyover or the countdown on audio progress, that would
-       stall it. Next: test that hypothesis, e.g. by translating the mixer's
-       runtime-loaded DSP plugins or by faking the mixer's progress.
+       eviction, SPU→PPU mailbox calls (none occur).
+     - Ruled out: audio pacing. With the mixer's runtime-loaded DSP plugins
+       skipped (a temporary experiment), the mixer runs ~95 cycles/s instead
+       of ~1, the slow phase improves from 1–2 to 5–6 fps, but the countdown
+       still never starts. So the slow mixer costs a few fps, not the hang.
+     - Ruled out: Debug build. `windows-x64-release` (runtime optimised; a full
+       build takes ~24 min) runs the intro at ~55/s and collapses at the same
+       point to 3–4/s.
+     - Open. Leading candidates: (a) raw SPU job throughput once the race view
+       is up (the debug profile showed the five SPU workers ~65% busy in
+       lifted SPU code, ~25% waiting) -- the lifted SPU code may simply be
+       several times slower than a real SPU; (b) per-job scheduling latency
+       in the SPURS HLE (module 203 alone loads ~1,700 times/s in the slow
+       phase, i.e. hundreds of jobs per frame). Next: an exact SPU-side
+       profile (per job module and function) and a jobs-per-second counter.
      Note: "presents/s" counts handoffs to the window, not distinct game
      frames; the menus feel like 5–10 fps on the user's machine, so a
      game-frame counter is needed too.
