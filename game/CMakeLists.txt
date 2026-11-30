@@ -128,9 +128,50 @@ foreach(hook IN LISTS HDFURY_SPU_HOOKS)
         message(FATAL_ERROR "SPU hook ${hook}: image ${_himg} was not generated")
     endif()
 endforeach()
+# ---------------------------------------------------------------------------
+# SPURS job modules linked into the EBOOT (Wws_Job jobs: Edge geometry, the MP3
+# decoder, ...). They are streamed into the job code buffer at LS 0x4000 by the
+# Wws_Job policy module, so the image scan above never sees them;
+# lift_jobmods --engine-elf finds them in the PPU ELF's segments and registers
+# each as a verified streamed region keyed by its source EA (constructor in
+# jobmods_register.c). Unlifted, they ran in the SPU interpreter.
+# Cached like the PPU lift: re-run only when the ELF or the tools change.
+# ---------------------------------------------------------------------------
+set(_jobmods_dir "${CMAKE_CURRENT_BINARY_DIR}/jobmods")
+file(SHA256 "${GAME_ELF}" _jm_stamp)
+foreach(_tool IN ITEMS lift_jobmods.py spu_lifter.py wrap_spu_elf.py find_spu_functions.py spu_disasm.py)
+    file(SHA256 "${PS3RECOMP_DIR}/tools/${_tool}" _h)
+    string(APPEND _jm_stamp " ${_h}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PS3RECOMP_DIR}/tools/${_tool}")
+endforeach()
+set(_jm_old "")
+if(EXISTS "${_jobmods_dir}/lift.stamp")
+    file(READ "${_jobmods_dir}/lift.stamp" _jm_old)
+endif()
+if(NOT _jm_old STREQUAL _jm_stamp)
+    message(STATUS "Game:            lifting SPURS job modules from the EBOOT")
+    file(REMOVE_RECURSE "${_jobmods_dir}")
+    file(MAKE_DIRECTORY "${_jobmods_dir}")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/lift_jobmods.py"
+                --engine-elf "${GAME_ELF}" --out "${_jobmods_dir}"
+        OUTPUT_FILE "${_jobmods_dir}/lift.log" ERROR_FILE "${_jobmods_dir}/lift.log"
+        RESULT_VARIABLE _rc)
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "lift_jobmods failed; see ${_jobmods_dir}/lift.log")
+    endif()
+    file(WRITE "${_jobmods_dir}/lift.stamp" "${_jm_stamp}")
+endif()
+file(GLOB _jobmod_sources "${_jobmods_dir}/*/spu_recomp.c")
+list(APPEND _jobmod_sources "${_jobmods_dir}/jobmods_register.c")
+list(LENGTH _jobmod_sources _n)
+math(EXPR _n "${_n} - 1")
+message(STATUS "Game:            ${_n} SPURS job module(s)")
+
 # spu_dispatch_mt.c is the musttail indirect-branch path; it must be built by
 # clang as part of the port, not the runtime library.
-set(SPU_SOURCES ${SPU_GENERATED_SOURCES} "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+set(SPU_SOURCES ${SPU_GENERATED_SOURCES} ${_jobmod_sources}
+    "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
 list(LENGTH SPU_GENERATED_SOURCES _n)
 message(STATUS "Game:            ${_n} generated SPU source(s)")
 
