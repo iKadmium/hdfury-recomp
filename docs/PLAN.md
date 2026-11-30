@@ -16,6 +16,7 @@ to **02.51**) into native executables, built on
 | Stack | C++20, CMake + Ninja, SDL3. |
 | Input and audio | New SDL3 backends for ps3recomp's `cellPad` and `cellAudio`, used on every platform. They replace XInput/WASAPI on Windows and SDL2 elsewhere, giving full SDL3 gamepad support (Steam Controller, DualSense gyro, Switch Pro). Not sdl2-compat. Aim to upstream them. |
 | Scope | Enhanced port: resolution, frame rate, widescreen, etc. Nothing beyond the base game until it plays. No online play. |
+| Distribution | Prebuilt executables (decided 2026-11-30); users compile no code. Users still supply their disc and the update chain, so releases need a user-facing version of the decrypt and patch step that `tools/prepare-game.sh` does. The repo itself stays free of derived code: binaries are built and released separately. |
 | Game data | Never committed. Everything derived from the disc (extracted files, decrypted ELFs, lifted C/C++) stays local under `data/` or `build/`. |
 
 ## Phases
@@ -39,9 +40,21 @@ to **02.51**) into native executables, built on
    First run: the game initialises its heaps, SPURS (two instances), 12 system
    modules and cellGcm at 1280×720, issues RSX commands, then spins on
    `SetFlipMode`. Phase 3 picks up from there.
-3. **First boot:** fill in the missing HLE modules and syscalls until the game
-   reaches its main loop. Every unimplemented call is logged. RPCS3 serves as the
-   behaviour reference.
+3. **First boot (in progress):** fill in the missing HLE modules and syscalls
+   until the game reaches its main loop. Every unimplemented call is logged.
+   RPCS3 serves as the behaviour reference.
+   - ✅ VFS: `hdfury <EBOOT.elf> <disc root> <hdd0 root>`, i.e.
+     `data/extracted/disc` and `data/hdd0`. The title ID now comes from
+     PARAM.SFO (`BCES00664`, category DG).
+   - ✅ The game's one-time HDD install (`BCES00664DATA`, ~2 GB) completes, and
+     it mounts `data00`–`06`.
+   - ✅ All 18 SPU programs registered. The audio mixer keeps strings and float
+     tables in .text, which needed `--allow-data-words` (patch 0002).
+   - ⏳ The main thread blocks on SPURS event flag `0x01390700`. The audio mixer
+     task dispatches but returns immediately instead of looping.
+   - ⏳ The patch folder isn't mounted (`g_patchUsrdirPath` is empty), so
+     `data07`/`data08` from 02.51 aren't used yet.
+   - ⏳ One unresolved NID (`0x42B23552`).
 4. **Graphics:** RSX → Vulkan to the title screen, then a race. Turn on guest
    shader programs (`PS3RECOMP_VK_GUEST_PROGRAMS`) and fix whatever breaks.
 5. **Audio and input:** SDL3 `cellPad` and `cellAudio` backends, selected by
@@ -52,14 +65,6 @@ to **02.51**) into native executables, built on
 
 ## Open questions
 
-- **Distribution model.** Either (a) release prebuilt executables that contain
-  the translated game code, so users compile nothing but each release carries
-  code derived from the game's executable, or (b) release only tools and runtime
-  and translate and compile on the user's machine: nothing derived is
-  distributed, but every user needs the toolchain and a long build. Either way,
-  users supply their disc and the update chain, and need the decrypt and patch
-  step that `tools/prepare-game.sh` does today. The build pipeline is the same
-  for both; only packaging differs. Needs a decision before the first release.
 - **Maturity of the Vulkan backend.** Guest shaders are still opt-in upstream.
   Expect fixes in phase 4, and send them upstream.
 
@@ -67,6 +72,8 @@ to **02.51**) into native executables, built on
 
 - `0001-rsx-present-thread-windows-clock.patch`: the Vulkan backend wouldn't
   compile on Windows (`rsx_present_thread_now` was undefined there).
-- `0002-spu-cmake-allow-partial.patch`: adds `PS3RECOMP_SPU_ALLOW_PARTIAL` to
-  `PS3RecompSPU.cmake`, so cleanly translated SPU programs are registered even
-  when another one fails.
+- `0002-spu-allow-partial-and-data-words.patch`: `PS3RecompSPU.cmake` options
+  `PS3RECOMP_SPU_ALLOW_PARTIAL` and `PS3RECOMP_SPU_ALLOW_DATA_WORDS`. The new
+  `build_spu_workloads --allow-data-words` accepts a program whose only
+  untranslatable items are data words in .text (they trap and log if executed),
+  plus the bogus branch targets outside the image that such words decode to.
