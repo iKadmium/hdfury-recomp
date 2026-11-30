@@ -141,17 +141,37 @@ to **02.51**) into native executables, built on
      - Ruled out: Debug build. `windows-x64-release` (runtime optimised; a full
        build takes ~24 min) runs the intro at ~55/s and collapses at the same
        point to 3–4/s.
-     - Ruled out: SPU compute speed. `SPU_PROF=<s>` (local patch 0006)
-       samples every SPU context's pc once a millisecond. In the slow phase
-       the SPU contexts add up to roughly 4 of 6 SPUs busy (mixer ~1, job
-       module 203 most of the rest); the policy-module contexts spend most of
-       their time idle at PM pc 0x9C0, waiting for work. Building the SPU code
-       with AVX2+FMA changed nothing (still 1–3 fps in Debug), and neither did
-       `PS3RECOMP_SPURS_WORKER_WAKE=1`.
-     - So the SPUs are under-fed, not overloaded, while the PPU main thread is
-       100% busy (polling `cellSpursGetWorkloadInfo` in `func_00479C50`, plus
-       game code). Next: find what that loop waits for (which workload, which
-       condition) and the latency from a job being pushed to it running.
+     - Ruled out: the FIOS LFQueue. `HDFURY_LFQ_STATS=<s>`: ~240 requests
+       per 5 s while loading, ~10 µs queued→popped, ~3 ms per request; no
+       file I/O at all once the race is running.
+     - **Cause found: SPU compute.** The PPU main thread spins in
+       `func_00479C50` until every SPU's progress counter on an 8-job list
+       reaches the target. Once the flyover ends, only one SPU is ever on that
+       list and the counter crawls. `SPU_PROF=<s>` (local patch 0006, a
+       host-RIP sampler of the SPU threads, symbolized offline) shows the SPU
+       threads 100% busy, with no time in OS waits. Most of it goes to job
+       module 203 (`jobmod_f976d268e0cf`, entry 0x4030; vector float maths,
+       probably Edge-style geometry) and the helpers it calls (`spu_shufb`,
+       the exact-float helpers `spu__sse_mag`/`spu__sf_split`/`frest_ref`/
+       `csflt_ref`, `spu_fcgt`), plus ~4% `__security_check_cookie`, and
+       ~10% interpreter (the mixer's DSP plugins).
+     - Module 203 runs **no jobs at all during the flyover** and ~2,000 per
+       second (~1,000 per frame) as soon as the race view starts; each costs
+       ~2.5 ms of host time. So the collapse is the game switching on a heavy
+       SPU workload that the lifted SPU code is far too slow for, not a hang.
+       (An earlier pc-based sampler called the SPUs "under-fed": it counted
+       long lifted loops, whose pc never changes, as stalled. That was wrong.)
+     - Measured: module 201's 128×64 tile loop costs ~2,500 host cycles per
+       iteration (~110 SPU instructions, so ~23 cycles each; a real SPU does
+       ~1). Cutting it short did not change fps (it is a small share).
+     - Levers, roughly by payoff: (1) faster lifted SPU code: keep SPU
+       registers in host locals instead of `ctx->gpr` memory, which every LS
+       write forces the compiler to reload (a lifter change); (2) an
+       approximate-float mode for SPU float ops (ps3recomp emulates them
+       bit-exactly; most games don't need that); (3) SPU sources built with
+       `/GS-` and a newer x86-64 level; (4) Release builds (~2× here);
+       (5) more host workers than the game's 5 SPUs (risky: the job list has
+       per-SPU slots).
      Note: "presents/s" counts handoffs to the window, not distinct game
      frames; the menus feel like 5–10 fps on the user's machine, so a
      game-frame counter is needed too.
