@@ -198,9 +198,15 @@ extern "C" unsigned ppu_boot_frames_presented(void)
     return (unsigned)g_frames_presented;
 }
 
+/* HDFURY_FPS=1: once a second, presents per second and how much of that second
+ * the present call itself took (it blocks on the GPU and the swapchain). */
+static ULONGLONG g_present_ms_total = 0;
+
 static void present_guest_frame(void)
 {
+    const ULONGLONG t0 = GetTickCount64();
     rsx_backend_present();
+    g_present_ms_total += GetTickCount64() - t0;
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -275,6 +281,21 @@ static DWORD WINAPI frame_clock(LPVOID)
                 last_flip = fc;
             } else if (fc == 0) {
                 rsx_backend_present();
+            }
+        }
+
+        static int fps_on = -1;
+        if (fps_on < 0) fps_on = getenv("HDFURY_FPS") ? 1 : 0;
+        if (fps_on) {
+            static ULONGLONG last_ms = 0; static LONG last_frames = 0; static ULONGLONG last_present_ms = 0;
+            const ULONGLONG t = GetTickCount64();
+            if (!last_ms) last_ms = t;
+            if (t - last_ms >= 1000) {
+                const LONG f = g_frames_presented;
+                fprintf(stderr, "[fps] %.1f presents/s, %.0f%% of the time inside present\n",
+                        (f - last_frames) * 1000.0 / (double)(t - last_ms),
+                        100.0 * (double)(g_present_ms_total - last_present_ms) / (double)(t - last_ms));
+                last_ms = t; last_frames = f; last_present_ms = g_present_ms_total;
             }
         }
     }
@@ -569,6 +590,10 @@ int main(int argc, char** argv)
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
     if (const char* wd = getenv("HDFURY_WATCHDOG"))
         CreateThread(NULL, 0, hdfury_watchdog, (LPVOID)wd, 0, NULL);
+    /* PS3_SAMPLE=<ms>: guest-PC sampling profiler (ppu_loader.cpp); prints the
+     * hottest lifted functions every few seconds. PS3_SAMPLE_MAIN=1 samples the
+     * main guest thread only. Off unless PS3_SAMPLE is set. */
+    { extern void ps3_sampler_start(void); ps3_sampler_start(); }
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
