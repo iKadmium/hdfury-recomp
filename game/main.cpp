@@ -492,6 +492,14 @@ int main(int argc, char** argv)
     /* Open a window. The Vulkan backend renders offscreen and only blits to a
      * swapchain when this is set (PS3RECOMP_VK_WINDOW=0 for headless runs). */
     if (!getenv("PS3RECOMP_VK_WINDOW")) set_env("PS3RECOMP_VK_WINDOW", "1");
+    /* In a race, Edge geometry SPU jobs fill command-buffer holes the PPU
+     * reserves as self-JUMPs. The RSX would simply wait for the patch; the
+     * runtime's walker gives up after GCM_PARK_GRACE_MS (default 50 ms) and
+     * resyncs to put, dropping the frame's geometry and its fence -- the race
+     * froze right after loading. The jobs currently run in the SPU interpreter
+     * and take longer than that, so wait like the hardware does (10 s is only
+     * a backstop for a hole that is never patched). */
+    if (!getenv("GCM_PARK_GRACE_MS")) set_env("GCM_PARK_GRACE_MS", "10000");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
