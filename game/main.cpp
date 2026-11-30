@@ -212,8 +212,7 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (!title || !*title) title = "WipEout HD Fury (recomp)";
 
     int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
-    fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
-            rsx_ok ? "OK -- window open" : "FAILED");
+    fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME, rsx_ok ? "OK" : "FAILED");
 
     unsigned  last_flip = 0;
     ULONGLONG next_tick = GetTickCount64();
@@ -490,6 +489,9 @@ int main(int argc, char** argv)
      * glslang) instead of the Vulkan backend's fixed-function fallback, which
      * draws nothing recognisable for this game. Still opt-in upstream. */
     if (!getenv("PS3RECOMP_VK_GUEST_PROGRAMS")) set_env("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
+    /* Open a window. The Vulkan backend renders offscreen and only blits to a
+     * swapchain when this is set (PS3RECOMP_VK_WINDOW=0 for headless runs). */
+    if (!getenv("PS3RECOMP_VK_WINDOW")) set_env("PS3RECOMP_VK_WINDOW", "1");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
