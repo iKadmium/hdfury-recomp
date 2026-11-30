@@ -593,7 +593,9 @@ int main(int argc, char** argv)
     /* PS3_SAMPLE=<ms>: guest-PC sampling profiler (ppu_loader.cpp); prints the
      * hottest lifted functions every few seconds. PS3_SAMPLE_MAIN=1 samples the
      * main guest thread only. Off unless PS3_SAMPLE is set. */
+#ifdef _WIN32   /* ps3recomp builds the PPU sampler, stub included, only on Windows */
     { extern void ps3_sampler_start(void); ps3_sampler_start(); }
+#endif
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
