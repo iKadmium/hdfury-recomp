@@ -35,6 +35,10 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 
 #include "spu_context.h"   /* C++-aware itself: not inside extern "C" */
 
@@ -58,11 +62,17 @@ constexpr uint64_t kErrBusy = 0x8041010Au;   /* CELL_SYNC_ERROR_BUSY */
 struct Queue {
     uint32_t size = 0, depth = 0;
     std::deque<std::vector<uint8_t>> items;
+    std::deque<std::chrono::steady_clock::time_point> stamps;   /* push time per item */
     std::condition_variable not_empty, not_full;
 };
 
 std::mutex g_mu;
 std::unordered_map<uint32_t, Queue> g_queues;
+
+/* HDFURY_LFQ_STATS=<s>: per-interval push/pop counts and latencies. */
+std::atomic<uint64_t> st_push, st_pop, st_wait_us, st_wait_max_us, st_full, st_empty_waits, st_task_us, st_task_max_us;
+_Thread_local std::chrono::steady_clock::time_point t_last_pop_done;
+void st_max(std::atomic<uint64_t>& m, uint64_t v) { uint64_t o = m; while (v > o && !m.compare_exchange_weak(o, v)) {} }
 
 /* The queue for a guest address, created on first use from the line that
  * _cellSpursLFQueueInitialize wrote. Caller holds g_mu. */
@@ -89,10 +99,13 @@ uint64_t lfqueue_push_body(uint64_t queue_ea, uint64_t data_ea, uint64_t is_bloc
     std::unique_lock<std::mutex> lock(g_mu);
     Queue& q = queue_for(ea);
     if (q.items.size() >= q.depth) {
+        st_full++;
         if (!(is_blocking & 1)) return kErrBusy;
         q.not_full.wait(lock, [&] { return q.items.size() < q.depth; });
     }
     q.items.emplace_back(vm_base + src, vm_base + src + q.size);
+    q.stamps.push_back(std::chrono::steady_clock::now());
+    st_push++;
     static int logged;
     if (logged < 8) {
         logged++;
@@ -160,13 +173,29 @@ extern "C" int hdfury_spu_lfq_pop_begin(spu_context* ctx)
     if (!decode(ctx, &ea, &req, &dst)) return 0;
     const bool blocking = ctx->gpr[5]._u32[0] != 0;
 
+    /* Time the task spent serving the previous request: from its last pop to
+     * this call. */
+    const auto entered = std::chrono::steady_clock::now();
+    if (t_last_pop_done.time_since_epoch().count()) {
+        uint64_t t = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(entered - t_last_pop_done).count();
+        st_task_us += t; st_max(st_task_max_us, t);
+    }
+
     std::unique_lock<std::mutex> lock(g_mu);
     Queue& q = queue_for(ea);
     if (q.items.empty()) {
         if (!blocking) { set_r3(ctx, 0x80410901u); return 1; }   /* CELL_SPURS_TASK_ERROR_AGAIN */
+        st_empty_waits++;
         q.not_empty.wait(lock, [&] { return !q.items.empty(); });
     }
     std::vector<uint8_t> item = std::move(q.items.front());
+    {
+        auto now = std::chrono::steady_clock::now();
+        uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(now - q.stamps.front()).count();
+        q.stamps.pop_front();
+        st_pop++; st_wait_us += us; st_max(st_wait_max_us, us);
+        t_last_pop_done = now;
+    }
     q.items.pop_front();
     q.not_full.notify_one();
     lock.unlock();
@@ -198,4 +227,24 @@ extern "C" int hdfury_spu_lfq_pop_end(spu_context* ctx)
 extern "C" void hdfury_register_lfqueue(void)
 {
     ps3_hle_register(0x8A85674Du, "_cellSpursLFQueuePushBody", (void*)lfqueue_push_body);
+    const char* e = getenv("HDFURY_LFQ_STATS");
+    const int secs = e ? atoi(e) : 0;
+    if (secs > 0)
+        std::thread([secs] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(secs));
+                uint64_t push = st_push.exchange(0), pop = st_pop.exchange(0);
+                uint64_t wait = st_wait_us.exchange(0), wmax = st_wait_max_us.exchange(0);
+                uint64_t task = st_task_us.exchange(0), tmax = st_task_max_us.exchange(0);
+                uint64_t full = st_full.exchange(0), idle = st_empty_waits.exchange(0);
+                fprintf(stderr,
+                        "[lfq] %llu push %llu pop | queued->popped avg %llu us max %llu | "
+                        "task per request avg %llu us max %llu | full %llu, task idle-waits %llu\n",
+                        (unsigned long long)push, (unsigned long long)pop,
+                        (unsigned long long)(pop ? wait / pop : 0), (unsigned long long)wmax,
+                        (unsigned long long)(pop ? task / pop : 0), (unsigned long long)tmax,
+                        (unsigned long long)full, (unsigned long long)idle);
+                fflush(stderr);
+            }
+        }).detach();
 }
