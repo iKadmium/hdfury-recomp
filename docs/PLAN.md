@@ -50,11 +50,22 @@ to **02.51**) into native executables, built on
      it mounts `data00`–`06`.
    - ✅ All 18 SPU programs registered. The audio mixer keeps strings and float
      tables in .text, which needed `--allow-data-words` (patch 0002).
-   - ⏳ The main thread blocks on SPURS event flag `0x01390700`. The audio mixer
-     task dispatches but returns immediately instead of looping.
+   - ✅ The Wws_Job SPURS policy module (a raw blob at `0x6F7380`, 11,648 B) is
+     extracted, translated and registered (`tools/extract_spu_blob.py`,
+     `HDFURY_SPU_BLOBS`). All five Wws_Job workloads now resolve it.
+   - ✅ The audio mixer loops: its run-time DSP plugins run in the SPU
+     interpreter (`SPU_INTERP_UNLIFTED=1`, now the game's default), and the
+     wait on flag `0x01390700` is gone. ⚠️ A mixer cycle takes about 125–200 ms,
+     far too slow for real-time audio; translating the plugins is a phase 5 job.
+   - ⏳ FIOS deadlocks: `_cellSpursLFQueuePushBody` (NID `0x8A85674D`) isn't
+     implemented in ps3recomp and is faked as success. A FIOS media thread
+     pushes into an LFQueue, the SPU task waiting on that queue is never woken,
+     and FIOS blocks forever on flag `0x131B9980`. Next: implement LFQueue push.
+   - ⏳ Wws_Job *jobs* (EdgeGeom, LibMP3, LiveRcsBlackBox) are probably still
+     untranslated; `lift_jobmods.py --engine-elf` is the likely route.
    - ⏳ The patch folder isn't mounted (`g_patchUsrdirPath` is empty), so
      `data07`/`data08` from 02.51 aren't used yet.
-   - ⏳ One unresolved NID (`0x42B23552`).
+   - ⏳ One other unresolved NID (`0x42B23552`).
 4. **Graphics:** RSX → Vulkan to the title screen, then a race. Turn on guest
    shader programs (`PS3RECOMP_VK_GUEST_PROGRAMS`) and fix whatever breaks.
 5. **Audio and input:** SDL3 `cellPad` and `cellAudio` backends, selected by
