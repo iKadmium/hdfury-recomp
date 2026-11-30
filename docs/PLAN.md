@@ -57,15 +57,22 @@ to **02.51**) into native executables, built on
      interpreter (`SPU_INTERP_UNLIFTED=1`, now the game's default), and the
      wait on flag `0x01390700` is gone. ⚠️ A mixer cycle takes about 125–200 ms,
      far too slow for real-time audio; translating the plugins is a phase 5 job.
-   - ⏳ FIOS deadlocks: `_cellSpursLFQueuePushBody` (NID `0x8A85674D`) isn't
-     implemented in ps3recomp and is faked as success. A FIOS media thread
-     pushes into an LFQueue, the SPU task waiting on that queue is never woken,
-     and FIOS blocks forever on flag `0x131B9980`. Next: implement LFQueue push.
+   - ✅ FIOS no longer deadlocks. The game feeds an SPU task through a
+     CellSpursLFQueue, and ps3recomp had only the queue's initializer.
+     `game/spurs_lfqueue.cpp` owns both ends through a host ring buffer:
+     `_cellSpursLFQueuePushBody` (NID `0x8A85674D`) on the PPU, and hooks on the
+     task's two-step pop (begin at LS `0x94B0`, end at `0x9398`), inserted into
+     the generated SPU source at configure time (`HDFURY_SPU_HOOKS`).
+   - ✅ The game reaches its front end. It loads all PSARCs, then runs
+     "Language Selection" → "PreFMVConnect" → "Studio Logo" → "EpilepsyWarning",
+     checks saves (none) and installs trophies. The Vulkan frame dump is still
+     black (guest shaders are off; that's phase 4).
+   - ⏳ 48 `FileSystem::Open FAILED for '...stringtable.xml'`: probably in the
+     unmounted 02.51 patch archives. The patch folder isn't mounted
+     (`g_patchUsrdirPath` is empty), so `data07`/`data08` aren't used.
    - ⏳ Wws_Job *jobs* (EdgeGeom, LibMP3, LiveRcsBlackBox) are probably still
      untranslated; `lift_jobmods.py --engine-elf` is the likely route.
-   - ⏳ The patch folder isn't mounted (`g_patchUsrdirPath` is empty), so
-     `data07`/`data08` from 02.51 aren't used yet.
-   - ⏳ One other unresolved NID (`0x42B23552`).
+   - ⏳ Unresolved NIDs: `0x42B23552`, `0xC81CCF8A`, `0xADC0A4B2`, `0x9638F766`.
 4. **Graphics:** RSX → Vulkan to the title screen, then a race. Turn on guest
    shader programs (`PS3RECOMP_VK_GUEST_PROGRAMS`) and fix whatever breaks.
 5. **Audio and input:** SDL3 `cellPad` and `cellAudio` backends, selected by
