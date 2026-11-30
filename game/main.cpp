@@ -455,6 +455,12 @@ int main(int argc, char** argv)
      * runtime, so they must be in place before anything touches the VFS. */
     if (argc > 2) set_env("PS3_VFS_ROOT", argv[2]);
     if (argc > 3) set_env("PS3_HDD0_ROOT", argv[3]);
+    /* The audio mixer SPU task relocates DSP plugins into local store at run
+     * time and calls them (LS 0x37xxx-0x39xxx). No lift can exist for those,
+     * so run them in the SPU interpreter, which hands back to the lifted mixer
+     * when the plugin returns. Without it the mixer ends on its first plugin
+     * call and never sets the event flag the main thread waits on. */
+    if (!getenv("SPU_INTERP_UNLIFTED")) set_env("SPU_INTERP_UNLIFTED", "1");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
