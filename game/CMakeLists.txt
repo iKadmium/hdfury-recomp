@@ -78,6 +78,56 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/tools/extract_spu_blob.py")
 
 ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${_spu_inputs})
+
+# Port-owned replacements for lifted SPU routines, as image:func_addr:hook.
+# Each hook is called first thing in the lifted function; when it returns
+# nonzero the function returns through the link register (SPU_RET) and the
+# lifted body never runs. Inserted into the generated source at configure time.
+#   - FIOS task (image spu_3f06...): its two-step CellSpursLFQueue pop,
+#     begin at LS 0x94B0 and end at 0x9398, paired with our
+#     _cellSpursLFQueuePushBody (spurs_lfqueue.cpp)
+set(_fios spu_3f06153c7889669635cedcedfb0e8ee50758c16428856d2369da59647b35e72b)
+set(HDFURY_SPU_HOOKS
+    "${_fios}:000094B0:hdfury_spu_lfq_pop_begin"
+    "${_fios}:00009398:hdfury_spu_lfq_pop_end")
+# Every generated source is first stripped of hooks from earlier configures, so
+# the list above is the whole truth; a file is rewritten only if it changes.
+file(GLOB _spu_srcs "${CMAKE_CURRENT_BINARY_DIR}/generated_spu/*/spu_recomp.c")
+set(_hook_re "\n    { extern int [A-Za-z0-9_]+\\(spu_context\\*\\); if \\([A-Za-z0-9_]+\\(ctx\\)\\) { SPU_RET\\(ctx\\); } } /\\* hdfury hook \\*/")
+foreach(_src IN LISTS _spu_srcs)
+    file(READ "${_src}" _orig)
+    string(REGEX REPLACE "${_hook_re}" "" _text "${_orig}")
+    get_filename_component(_img "${_src}" DIRECTORY)
+    get_filename_component(_img "${_img}" NAME)
+    foreach(hook IN LISTS HDFURY_SPU_HOOKS)
+        string(REPLACE ":" ";" _h "${hook}")
+        list(GET _h 0 _himg)
+        if(NOT _himg STREQUAL _img)
+            continue()
+        endif()
+        list(GET _h 1 _addr)
+        list(GET _h 2 _fn)
+        set(_sig "void ${_img}_spu_func_${_addr}(spu_context* ctx) {")
+        string(FIND "${_text}" "${_sig}" _at)
+        if(_at EQUAL -1)
+            message(FATAL_ERROR "SPU hook ${hook}: function not found in ${_src}")
+        endif()
+        string(REPLACE "${_sig}"
+            "${_sig}\n    { extern int ${_fn}(spu_context*); if (${_fn}(ctx)) { SPU_RET(ctx); } } /* hdfury hook */"
+            _text "${_text}")
+        message(STATUS "Game:            SPU hook ${_fn} at ${_img}+0x${_addr}")
+    endforeach()
+    if(NOT _text STREQUAL _orig)
+        file(WRITE "${_src}" "${_text}")
+    endif()
+endforeach()
+foreach(hook IN LISTS HDFURY_SPU_HOOKS)
+    string(REPLACE ":" ";" _h "${hook}")
+    list(GET _h 0 _himg)
+    if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/generated_spu/${_himg}/spu_recomp.c")
+        message(FATAL_ERROR "SPU hook ${hook}: image ${_himg} was not generated")
+    endif()
+endforeach()
 # spu_dispatch_mt.c is the musttail indirect-branch path; it must be built by
 # clang as part of the port, not the runtime library.
 set(SPU_SOURCES ${SPU_GENERATED_SOURCES} "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
@@ -97,6 +147,7 @@ set(PS3RECOMP_SCAFFOLD
 add_executable(hdfury
     main.cpp
     stubs.cpp
+    spurs_lfqueue.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
