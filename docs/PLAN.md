@@ -93,10 +93,14 @@ to **02.51**) into native executables, built on
      `PAD_FILE` (closed-loop pad input) to reproduce this without a person.
    - ✅ The 12 SPURS job modules linked into the EBOOT (Edge geometry, the MP3
      decoder, …) are lifted at configure time (`lift_jobmods --engine-elf`).
-     ⚠️ They still run **interpreted**: `SPU_INTERP_STATS` shows the Wws_Job
-     policy image interpreting the job buffer at LS 0x4000+, so the verified
-     regions are not matching when jobs are loaded (likely the list-DMA load
-     path). Fixing that is the big SPU performance item.
+     They load, match and verify correctly (by source EA at LS 0x4000), but
+     most of their time used to run in the interpreter anyway: the job manager
+     takes SPU interrupts (DMA-list stall-and-notify), and resuming at `srr0` or
+     returning to a caller lands mid-function, where there was no lifted entry.
+     Lifting with `--return-entries` (job modules via patch 0004, and the policy
+     module via `PS3RECOMP_SPU_RETURN_ENTRIES`) cut interpreted SPU work in a
+     race from ~14M to ~2M steps/s. The game then flips at ~54 fps in a race
+     (headless, `PS3RECOMP_VK_FPS=1`), up from seconds per frame.
    - ⏳ ps3recomp's trophy code writes `gamedata/` relative to the working
      directory; it should live under the hdd0 root.
    - ⏳ Unresolved NIDs: `0x27FB339D` (new, in the race load), `0x42B23552`
@@ -124,3 +128,8 @@ to **02.51**) into native executables, built on
   `build_spu_workloads --allow-data-words` accepts a program whose only
   untranslatable items are data words in .text (they trap and log if executed),
   plus the bogus branch targets outside the image that such words decode to.
+- `0003-cellgame-patch-boot.patch`: boot as a patched disc title when
+  `<hdd0>/game/<id>/PARAM.SFO` has category `GD` (`BootCheck` patch attribute,
+  `PatchCheck` succeeds), so the update's archives mount.
+- `0004-lift-jobmods-return-entries.patch`: `lift_jobmods.py --return-entries`
+  passes `--return-entries` to the SPU lifter for every job module.
