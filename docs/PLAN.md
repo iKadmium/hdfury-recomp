@@ -99,8 +99,22 @@ to **02.51**) into native executables, built on
      returning to a caller lands mid-function, where there was no lifted entry.
      Lifting with `--return-entries` (job modules via patch 0004, and the policy
      module via `PS3RECOMP_SPU_RETURN_ENTRIES`) cut interpreted SPU work in a
-     race from ~14M to ~2M steps/s. The game then flips at ~54 fps in a race
-     (headless, `PS3RECOMP_VK_FPS=1`), up from seconds per frame.
+     race from ~14M to ~2M steps/s, but only for the first ~45 s of a race.
+   - ⏳ **Race performance (next, on its own branch).** About 45 s into a race
+     (probably where the intro ends and the countdown should start), presents
+     fall from ~118/s to 0–2/s and the countdown never begins. Measured with
+     `HDFURY_FPS=1`, `PS3_SAMPLE=<ms>`, `SPU_INTERP_STATS=<s>` and
+     `tools/drive-to-race.sh`:
+     the window/GPU are not the cause (0–5% of time in present); the main
+     thread mostly waits, while five threads (the SPU workers) are busy in the
+     runtime, and the SPU interpreter is back at ~14M steps/s running job
+     module 211's code (LS 0xD000–0xD7FF). Job code rejoins lifted code when
+     its module is resident, so the leading theory is that something evicts
+     the module from a context mid-job (e.g. a job DMAing data over its own
+     code span). Next: log residency changes in the slow phase.
+     Note: "presents/s" counts handoffs to the window, not distinct game
+     frames; the menus feel like 5–10 fps on the user's machine, so a
+     game-frame counter is needed too.
    - ⏳ ps3recomp's trophy code writes `gamedata/` relative to the working
      directory; it should live under the hdd0 root.
    - ⏳ Unresolved NIDs: `0x27FB339D` (new, in the race load), `0x42B23552`
