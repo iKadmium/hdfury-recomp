@@ -105,13 +105,28 @@ to **02.51**) into native executables, built on
      fall from ~118/s to 0–2/s and the countdown never begins. Measured with
      `HDFURY_FPS=1`, `PS3_SAMPLE=<ms>`, `SPU_INTERP_STATS=<s>` and
      `tools/drive-to-race.sh`:
-     the window/GPU are not the cause (0–5% of time in present); the main
-     thread mostly waits, while five threads (the SPU workers) are busy in the
-     runtime, and the SPU interpreter is back at ~14M steps/s running job
-     module 211's code (LS 0xD000–0xD7FF). Job code rejoins lifted code when
-     its module is resident, so the leading theory is that something evicts
-     the module from a context mid-job (e.g. a job DMAing data over its own
-     code span). Next: log residency changes in the slow phase.
+     the window/GPU are not the cause (0–5% of time in present), and the RSX
+     walker never parks.
+     - Ruled out: module eviction. Residency counters show every module that
+       loads is resident and verified, with no evictions or rejections.
+     - Found and fixed: job module 203 (`f976d268e0cf`, 66 KB) calls most of
+       its functions through computed pointers, so its lifted span stopped at
+       `0x82C8` and everything after ran interpreted. Those functions start
+       with a load-address probe (`ila rX,+8; brsl rY,+8`), which
+       `lift_jobmods --pc-probe-entries` (patch 0004) seeds; the span now
+       reaches `0x13344`.
+     - Found and fixed: interrupts taken at a mid-block pc (the interpreter
+       yields anywhere) resumed in the interpreter forever. They are now held
+       for up to 64 drain hops until pc is a lifted entry (patch 0005).
+     - Together these halve interpreted SPU work in the slow phase (22M → 10M
+       steps/s), but the collapse is unchanged.
+     - The real limiter: in the slow phase the main thread is 100% in game
+       code, busy-polling `cellSpursGetWorkloadInfo` (`func_00479C50`) until
+       the frame's SPU jobs finish. Frame rate there = SPU job throughput.
+       What is still interpreted: job code at LS `0x5800` under the policy
+       image (likely module 208, whose lifted span ends at `0x4270` while the
+       module runs to `0x5EC0`), interrupt resume points inside module 203
+       (`0x10D24`, `0x110DC`, `0x102B4`), and the mixer's DSP plugins.
      Note: "presents/s" counts handoffs to the window, not distinct game
      frames; the menus feel like 5–10 fps on the user's machine, so a
      game-frame counter is needed too.
@@ -146,4 +161,9 @@ to **02.51**) into native executables, built on
   `<hdd0>/game/<id>/PARAM.SFO` has category `GD` (`BootCheck` patch attribute,
   `PatchCheck` succeeds), so the update's archives mount.
 - `0004-lift-jobmods-return-entries.patch`: `lift_jobmods.py --return-entries`
-  passes `--return-entries` to the SPU lifter for every job module.
+  passes `--return-entries` to the SPU lifter for every job module, and
+  `--pc-probe-entries` seeds functions that start with a load-address probe
+  (reached only through computed pointers), extending a module's code span.
+- `0005-spu-interrupt-at-lifted-entry.patch`: the SPU drain holds a pending
+  interrupt for up to 64 hops until pc is a lifted entry, so the iret resumes
+  in lifted code instead of the interpreter.
