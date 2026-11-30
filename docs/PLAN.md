@@ -79,8 +79,12 @@ to **02.51**) into native executables, built on
      and waiting for ⓧ. The main thread runs its frame loop at ~20 fps,
      waiting on RSX fences each frame. `HDFURY_WATCHDOG=<s>` reports where every
      guest thread is parked.
-   - ⏳ Input: confirm a controller can get past the warning
-     (`tools/run-windows.sh`; ps3recomp's cellPad uses XInput on Windows).
+   - ✅ **Reaches the main menu with a real controller** (2026-11-30): an 8BitDo
+     Ultimate 2 in XInput mode gets past the health warning, then FirstPlay →
+     Save Warning → EULA → Update Announcement → Main Menu. The window opens by
+     default (`PS3RECOMP_VK_WINDOW`), and startup to the warning is slow.
+     Controllers that aren't XInput (e.g. the same pad in its Steam mode) wait
+     for the SDL3 input backend (phase 5).
    - ⏳ ps3recomp's trophy code writes `gamedata/` relative to the working
      directory; it should live under the hdd0 root.
    - ⏳ Wws_Job *jobs* (EdgeGeom, LibMP3, LiveRcsBlackBox) are probably still
