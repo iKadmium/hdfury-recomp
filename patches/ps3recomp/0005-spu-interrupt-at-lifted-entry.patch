@@ -1,0 +1,35 @@
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 077a1b91..7ee04fbb 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -6,6 +6,7 @@
+  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
+  * place -- later milestones only replace the bodies. */
+ #include "spu_context.h"
++#include "spu_interp.h"   /* spu_lifted_lookup: interrupt-at-entry deferral */
+ #include "spu_lockstep.h"
+ #include <setjmp.h>
+ /* setjmp/longjmp also save and restore the signal mask on POSIX: one
+@@ -578,6 +579,22 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+             ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
+             spu_drain_hop_inline(ctx, fn, recent);
+             if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
++                /* Take the interrupt at a lifted entry where one is near. The
++                 * interrupt saves srr0 = pc and iret resumes there: a pc in the
++                 * middle of a block (the SPU interpreter yields after a step
++                 * budget anywhere) has no lifted entry, so the resume runs in
++                 * the interpreter, which yields mid-block again, where the next
++                 * interrupt is taken -- a job that is interrupted often (WWS
++                 * stall-and-notify) never gets back to lifted code. Hold the
++                 * interrupt for a bounded number of hops until pc is an entry;
++                 * an interrupt is allowed to arrive late. Code with no lifted
++                 * entries at all still gets it once the bound runs out. */
++                static _Thread_local unsigned t_irq_defer;
++                if (t_irq_defer < 64 && !spu_lifted_lookup(ctx, ctx->pc & SPU_LS_MASK)) {
++                    t_irq_defer++;
++                    continue;
++                }
++                t_irq_defer = 0;
+                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
+                 if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
+                     /* Interrupt taken here: this loop is the frame the iret
