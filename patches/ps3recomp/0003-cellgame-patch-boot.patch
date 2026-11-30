@@ -1,0 +1,58 @@
+diff --git a/libs/system/cellGame.c b/libs/system/cellGame.c
+index 538c61df..08791172 100644
+--- a/libs/system/cellGame.c
++++ b/libs/system/cellGame.c
+@@ -360,15 +360,41 @@ const char* cellGame_get_hdd_title_id(void)
+  * answer stays the local NOTPATCH: the firmware's static non-patch literal
+  * (0x8002CB06, its INTERNAL value) was only proven on a successful lookup and
+  * the live boot value is unobserved, so that mapping awaits a console probe. */
++/* hdfury-recomp: a disc title whose installed update is present boots as a
++ * patch, the way a PS3 starts it from /dev_hdd0/game/<id>/USRDIR/EBOOT.BIN.
++ * "Installed update" = <hdd0>/game/<title id>/PARAM.SFO with CATEGORY "GD"
++ * (disc game patch). BootCheck then reports CELL_GAME_ATTRIBUTE_PATCH, and
++ * PatchCheck succeeds and opens a check session on the patch directory, so
++ * the next ContentPermit names /dev_hdd0/game/<id>[/USRDIR]. */
++static int patch_present(void)
++{
++    if (s_game_type != CELL_GAME_GAMETYPE_DISC) return 0;
++    char sfo[CELL_GAME_PATH_MAX], cat[16];
++    snprintf(sfo, sizeof sfo, "%s/%s/PARAM.SFO", content_root(), s_title_id);
++    return sfo_read_string(sfo, "CATEGORY", cat, sizeof cat) == 0 && strcmp(cat, "GD") == 0;
++}
++
+ s32 cellGamePatchCheck(CellGameContentSize* size, u32 reserved)
+ {
+-    (void)size;
+     if (reserved) {
+         printf("[cellGame] PatchCheck(reserved=0x%X) -> PARAM\n", reserved);
+         return CELL_GAME_ERROR_PARAM;
+     }
+-    printf("[cellGame] PatchCheck() -> not a patch\n");
+-    return CELL_GAME_ERROR_NOTPATCH;
++    if (!patch_present()) {
++        printf("[cellGame] PatchCheck() -> not a patch\n");
++        return CELL_GAME_ERROR_NOTPATCH;
++    }
++    uint32_t size_ea = (uint32_t)(uintptr_t)size;
++    if (size_ea) {
++        vm_write32(size_ea + 0, (u32)content_free_kb_reported());
++        vm_write32(size_ea + 4, (uint32_t)CELL_GAME_SIZEKB_NOTCALC);
++        vm_write32(size_ea + 8, 0);
++    }
++    s_check_is_disc = 0;
++    strncpy(s_check_dir, s_title_id, sizeof(s_check_dir) - 1);
++    s_check_dir[sizeof(s_check_dir) - 1] = '\0';
++    printf("[cellGame] PatchCheck() -> patch at /dev_hdd0/game/%s\n", s_title_id);
++    return CELL_OK;
+ }
+ 
+ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+@@ -400,7 +426,7 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+     uint32_t dir_ea  = (uint32_t)(uintptr_t)dirName;
+ 
+     if (type_ea) vm_write32(type_ea, (uint32_t)s_game_type);
+-    if (attr_ea) vm_write32(attr_ea, 0);
++    if (attr_ea) vm_write32(attr_ea, patch_present() ? CELL_GAME_ATTRIBUTE_PATCH : 0);
+ 
+     if (size_ea) {
+         vm_write32(size_ea + 0, (u32)content_free_kb_reported());
