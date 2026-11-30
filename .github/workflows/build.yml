@@ -24,14 +24,14 @@ jobs:
     env:
       HDFURY_SKIP_IMAGE_BUILD: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build dev container
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: .devcontainer/Dockerfile
@@ -64,7 +64,7 @@ jobs:
           docker run --rm -v hdfury-recomp-build:/b:ro -v "$PWD/artifacts:/out" --user root hdfury/dev \
             sh -c 'cp /b/${{ matrix.preset }}/ps3recomp/*.exe /out/'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: startsWith(matrix.preset, 'windows-')
         with:
           name: ${{ matrix.preset }}-smoke
