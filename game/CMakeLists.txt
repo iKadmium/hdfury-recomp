@@ -270,9 +270,18 @@ endif()
 # #include "spu_context.h" scoped to them alone. /GS- drops the stack-cookie
 # check clang-cl adds by default: ~4% of SPU-thread time, and the race slow
 # phase went from 3-4 to 6-8 fps in Release without it.
+# HDFURY_SPU_FAST_FLOAT: lifted SPU code does single-precision float maths with
+# the host's IEEE operations instead of ps3recomp's bit-exact SPU emulation
+# (local patch 0007; see the end of runtime/spu/spu_helpers.h). The
+# interpreter and runtime stay exact.
+option(HDFURY_SPU_FAST_FLOAT "Approximate SPU float maths in lifted SPU code" ON)
+set(_spu_defs SPU_USE_DISPATCH_MT)
+if(HDFURY_SPU_FAST_FLOAT)
+    list(APPEND _spu_defs SPU_FAST_FLOAT)
+endif()
 set_source_files_properties(${SPU_SOURCES} PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
-    COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT)
+    COMPILE_DEFINITIONS "${_spu_defs}")
 if(MSVC)
     set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "/clang:-O2;/GS-")
 else()
