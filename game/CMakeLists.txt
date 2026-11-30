@@ -48,7 +48,36 @@ include("${PS3RECOMP_DIR}/cmake/PS3RecompSPU.cmake")
 # OFF on purpose -- an unregistered async SPU task is dropped at run time and
 # whatever waits on it stalls, so a program that fails to lift must fail here.
 set(PS3RECOMP_SPU_ALLOW_DATA_WORDS ON)
-ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" "${GAME_ELF}")
+
+# Raw SPU blobs embedded in the EBOOT (not ELFs, so the image scan misses
+# them), as vaddr:size:ls_base. Each is wrapped as an SPU ELF and lifted with
+# the rest; the runtime matches it by the fingerprint of its raw bytes.
+#   - the Wws_Job SPURS policy module, passed to cellSpursAddWorkload as
+#     pm=0x006F7380 size=11648 for every Wws_Job workload; PMs load at LS 0xA00
+set(HDFURY_SPU_BLOBS "0x6F7380:11648:0xA00" CACHE STRING
+    "Raw SPU blobs in the EBOOT to lift, as vaddr:size:ls_base;...")
+set(_spu_inputs "${GAME_ELF}")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/spu_blobs")
+foreach(blob IN LISTS HDFURY_SPU_BLOBS)
+    string(REPLACE ":" ";" _b "${blob}")
+    list(GET _b 0 _vaddr)
+    list(GET _b 1 _size)
+    list(GET _b 2 _base)
+    set(_out "${CMAKE_CURRENT_BINARY_DIR}/spu_blobs/blob_${_vaddr}.elf")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/extract_spu_blob.py"
+                --ps3recomp-tools "${PS3RECOMP_DIR}/tools" --elf "${GAME_ELF}"
+                --vaddr ${_vaddr} --size ${_size} --base ${_base} --out "${_out}"
+        RESULT_VARIABLE _rc OUTPUT_QUIET)
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "extracting SPU blob ${blob} failed")
+    endif()
+    list(APPEND _spu_inputs "${_out}")
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/tools/extract_spu_blob.py")
+
+ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${_spu_inputs})
 # spu_dispatch_mt.c is the musttail indirect-branch path; it must be built by
 # clang as part of the port, not the runtime library.
 set(SPU_SOURCES ${SPU_GENERATED_SOURCES} "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
