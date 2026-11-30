@@ -42,9 +42,12 @@ add_custom_command(
 # SPU programs embedded in the EBOOT, lifted at configure time
 # ---------------------------------------------------------------------------
 include("${PS3RECOMP_DIR}/cmake/PS3RecompSPU.cmake")
-# 17 of the 18 programs lift cleanly; the largest (95 KB, mixed code and data)
-# does not. Register the 17; the 18th runs in the SPU interpreter.
-set(PS3RECOMP_SPU_ALLOW_PARTIAL ON)
+# The largest program (95 KB, the MultiStream-style audio mixer) keeps strings
+# and float tables inside .text; those words decode to no instruction. Accept
+# them as data: they trap and log if ever executed. Partial registration stays
+# OFF on purpose -- an unregistered async SPU task is dropped at run time and
+# whatever waits on it stalls, so a program that fails to lift must fail here.
+set(PS3RECOMP_SPU_ALLOW_DATA_WORDS ON)
 ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" "${GAME_ELF}")
 # spu_dispatch_mt.c is the musttail indirect-branch path; it must be built by
 # clang as part of the port, not the runtime library.
@@ -73,7 +76,16 @@ add_executable(hdfury
 # The lifted PPU code is its own object library so its compiles can run in a
 # smaller Ninja pool: each ~600k-line TU needs gigabytes of RAM, and a
 # full-width parallel build exhausts the Docker VM's memory.
-set(HDFURY_LIFT_JOBS 4 CACHE STRING "Parallel compiles of lifted PPU sources")
+# Default: as many as fit in memory at ~2.6 GB each, keeping 4 GB for the
+# linker and everything else.
+cmake_host_system_information(RESULT _mem_mb QUERY TOTAL_PHYSICAL_MEMORY)
+math(EXPR _lift_jobs "(${_mem_mb} - 4096) / 2600")
+if(_lift_jobs LESS 1)
+    set(_lift_jobs 1)
+endif()
+set(HDFURY_LIFT_JOBS ${_lift_jobs} CACHE STRING
+    "Parallel compiles of lifted PPU sources (default from host memory)")
+message(STATUS "Game:            lifted sources compile ${HDFURY_LIFT_JOBS} at a time (${_mem_mb} MB RAM)")
 set_property(GLOBAL APPEND PROPERTY JOB_POOLS hdfury_lift=${HDFURY_LIFT_JOBS})
 add_library(hdfury_lifted OBJECT ${PPU_RECOMP_SOURCES})
 set_target_properties(hdfury_lifted PROPERTIES JOB_POOL_COMPILE hdfury_lift)

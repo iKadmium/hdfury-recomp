@@ -1,0 +1,83 @@
+diff --git a/cmake/PS3RecompSPU.cmake b/cmake/PS3RecompSPU.cmake
+index 65dcf707..93eae3b6 100644
+--- a/cmake/PS3RecompSPU.cmake
++++ b/cmake/PS3RecompSPU.cmake
+@@ -11,6 +11,16 @@ function(ps3recomp_generate_spu output_dir)
+     if(PS3RECOMP_SPU_MERGE_CHUNKS)
+         list(APPEND command --merge-chunks)
+     endif()
++    # PS3RECOMP_SPU_ALLOW_PARTIAL=ON registers the programs that lifted cleanly
++    # even when others did not; those fall back to the SPU interpreter.
++    if(PS3RECOMP_SPU_ALLOW_PARTIAL)
++        list(APPEND command --allow-partial)
++    endif()
++    # PS3RECOMP_SPU_ALLOW_DATA_WORDS=ON accepts programs whose only unsupported
++    # items are '.word' (data in .text); see build_spu_workloads --allow-data-words.
++    if(PS3RECOMP_SPU_ALLOW_DATA_WORDS)
++        list(APPEND command --allow-data-words)
++    endif()
+     foreach(img IN LISTS PS3RECOMP_SPU_RETURN_ENTRIES)
+         list(APPEND command --return-entries "${img}")
+     endforeach()
+diff --git a/tools/build_spu_workloads.py b/tools/build_spu_workloads.py
+index e3b44aa6..f4b5b698 100644
+--- a/tools/build_spu_workloads.py
++++ b/tools/build_spu_workloads.py
+@@ -125,6 +125,9 @@ def main():
+     ap.add_argument("--relift", action="store_true", help="re-lift even if a prior lift exists")
+     ap.add_argument("--skip-lift", action="store_true",
+                     help="do not run the lifter; assume --lifted already populated (still fixes includes + emits registry)")
++    ap.add_argument("--allow-data-words", action="store_true",
++                    help="With --input, accept a program whose only unsupported items are "
++                         "'.word' (data embedded in .text); they trap and log if executed")
+     ap.add_argument("--allow-partial", action="store_true",
+                     help="With --input, emit supported registrations despite incomplete coverage")
+     ap.add_argument("--merge-chunks", action="store_true",
+diff --git a/tools/spu_program_pipeline.py b/tools/spu_program_pipeline.py
+index 69fc7594..aac710a0 100644
+--- a/tools/spu_program_pipeline.py
++++ b/tools/spu_program_pipeline.py
+@@ -207,21 +207,40 @@ def build_programs(args, registry_writer):
+                     raise ValueError('lifter failed; see ' + name + '/lift.log')
+                 diagnostics = json.loads((outdir / 'lift.json').read_text())
+                 program['diagnostics'] = diagnostics
+-                if diagnostics['unsupported']:
++                # '.word' is a word that decodes to no instruction: data embedded
++                # in .text (strings, float tables). The lifted body traps and logs
++                # if one is ever executed (spu_unsupported), so --allow-data-words
++                # accepts a program whose only unsupported items are those.
++                allow_data = getattr(args, 'allow_data_words', False)
++                unsupported = dict(diagnostics['unsupported'])
++                if allow_data:
++                    unsupported.pop('.word', None)
++                if unsupported:
+                     raise ValueError('unsupported instructions emitted by lifter')
+                 starts = {s for s, _ in diagnostics['functions']}
+                 if info['entry'] not in starts:
+                     raise ValueError('lifter did not generate the ELF entry')
+                 if any(not any(a <= s < e <= b for a, b in ranges) for s, e in diagnostics['functions']):
+                     raise ValueError('generated function extends beyond executable ranges')
+-                if (set(diagnostics['call_targets']) | set(diagnostics['branch_targets'])) - starts:
++                missing = (set(diagnostics['call_targets']) | set(diagnostics['branch_targets'])) - starts
++                if allow_data:
++                    # Data words can decode as branches to anywhere. A target
++                    # outside every executable range cannot be a real function
++                    # of this image; the lifter's stub for it hands control to
++                    # the indirect-branch dispatcher. Targets inside the image
++                    # still have to be generated.
++                    missing = {t for t in missing if any(a <= t < b for a, b in ranges)}
++                if missing:
+                     raise ValueError('direct branch/call targets lack generated function entries')
+                 for filename in ['spu_recomp.c', 'spu_recomp.h']:
+                     if not (outdir / filename).is_file():
+                         raise ValueError('lifter output missing ' + filename)
+                     debase_includes(str(outdir / filename))
+                 expected = f"{prefix}spu_func_{info['entry']:08X}("
+-                if '/* TODO spu:' in (outdir / 'spu_recomp.c').read_text():
++                todos = [line for line in (outdir / 'spu_recomp.c').read_text().splitlines()
++                         if '/* TODO spu:' in line
++                         and not (allow_data and '/* TODO spu: .word ' in line)]
++                if todos:
+                     raise ValueError('unresolved instruction or branch emitted by lifter')
+                 if expected not in (outdir / 'spu_recomp.h').read_text():
+                     raise ValueError('generated header is missing entry symbol')
