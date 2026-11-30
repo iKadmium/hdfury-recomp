@@ -120,13 +120,24 @@ to **02.51**) into native executables, built on
        for up to 64 drain hops until pc is a lifted entry (patch 0005).
      - Together these halve interpreted SPU work in the slow phase (22M → 10M
        steps/s), but the collapse is unchanged.
-     - The real limiter: in the slow phase the main thread is 100% in game
-       code, busy-polling `cellSpursGetWorkloadInfo` (`func_00479C50`) until
-       the frame's SPU jobs finish. Frame rate there = SPU job throughput.
-       What is still interpreted: job code at LS `0x5800` under the policy
-       image (likely module 208, whose lifted span ends at `0x4270` while the
-       module runs to `0x5EC0`), interrupt resume points inside module 203
-       (`0x10D24`, `0x110DC`, `0x102B4`), and the mixer's DSP plugins.
+     - In the slow phase the main thread is 100% in game code, busy-polling
+       `cellSpursGetWorkloadInfo` (`func_00479C50`) until the frame's SPU jobs
+       finish.
+     - Found and fixed: most job modules had code past their lifted span
+       (e.g. 208 stopped at `0x4270` of `0x5EC0`, 209 had 20 KB unlifted), and
+       those functions are reached only through pointers. They are laid out
+       back to back, so `lift_jobmods --linear-entries` (patch 0004) seeds the
+       first instruction after each `bi $r0`, stopping at the module's data
+       tail. No job code runs interpreted any more: interpreted SPU work in a
+       race is ~2M steps/s, all of it the mixer's DSP plugins.
+     - ⚠️ **The collapse is still there**, unchanged in shape: ~48 presents/s
+       for ~55 s of the intro flyover, then 1–3/s; the countdown never starts.
+       So SPU interpretation is not the cause. Ruled out: RSX parks, module
+       eviction, SPU→PPU mailbox calls (none occur). Unexplained so far. The
+       audio mixer runs ~1 cycle/s (real time needs ~190/s); if the game paces
+       the end of the flyover or the countdown on audio progress, that would
+       stall it. Next: test that hypothesis, e.g. by translating the mixer's
+       runtime-loaded DSP plugins or by faking the mixer's progress.
      Note: "presents/s" counts handoffs to the window, not distinct game
      frames; the menus feel like 5–10 fps on the user's machine, so a
      game-frame counter is needed too.
@@ -163,7 +174,9 @@ to **02.51**) into native executables, built on
 - `0004-lift-jobmods-return-entries.patch`: `lift_jobmods.py --return-entries`
   passes `--return-entries` to the SPU lifter for every job module, and
   `--pc-probe-entries` seeds functions that start with a load-address probe
-  (reached only through computed pointers), extending a module's code span.
+  (reached only through computed pointers), and `--linear-entries` seeds the
+  instruction after every return up to the data tail; both extend a module's
+  code span over functions reached only through pointers.
 - `0005-spu-interrupt-at-lifted-entry.patch`: the SPU drain holds a pending
   interrupt for up to 64 hops until pc is a lifted entry, so the iret resumes
   in lifted code instead of the interpreter.
