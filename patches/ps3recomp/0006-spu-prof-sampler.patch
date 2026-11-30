@@ -19,7 +19,7 @@
      spu_depth_guard_check(ctx);
      /* On the way out, the enclosing drain's return pc is the innermost one
       * again. It used to be 0 until that drain's next step re-set it, and with
-@@ -649,3 +652,94 @@
+@@ -649,3 +652,100 @@
      }
  #undef SPU_DRAIN_POP_IRQ
  }
@@ -37,8 +37,9 @@
 + * Lifted functions are named after their image and SPU address, so this gives
 + * true per-job-module attribution, including time inside long lifted loops
 + * (which a guest-pc sampler cannot see) and time blocked in the OS (addresses
-+ * outside the executable). Windows only.
++ * outside the executable). Windows only; a no-op elsewhere.
 + * ========================================================================= */
++#if defined(_WIN32)
 +#include "../platform/win32_compat.h"
 +
 +#define SPROF_THR_MAX 64
@@ -114,3 +115,8 @@
 +    if (n < SPROF_THR_MAX) s_sprof_tid[n] = GetCurrentThreadId();
 +    else _InterlockedDecrement(&s_sprof_n);
 +}
++#else
++/* Not yet available off Windows: the sampler reads thread RIPs with
++ * GetThreadContext. SPU_PROF is ignored there. */
++void spu_prof_note(spu_context* ctx) { (void)ctx; }
++#endif
