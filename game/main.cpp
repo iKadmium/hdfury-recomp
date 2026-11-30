@@ -431,12 +431,30 @@ static void port_extension_stop_once(void)
     if (auto stop = port_extension()->stop) stop();
 }
 
+extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cellGame.c */
+
+static void set_env(const char* name, const char* value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) {
-        printf("usage: %s <PPU ELF>\n", argv[0]);
+        printf("usage: %s <EBOOT.elf> [disc root] [hdd0 root]\n"
+               "  disc root: directory holding PS3_GAME (/dev_bdvd, /app_home)\n"
+               "  hdd0 root: directory holding game/<title id>/ (/dev_hdd0: patch, saves)\n"
+               "  ($PS3_VFS_ROOT / $PS3_HDD0_ROOT do the same)\n", argv[0]);
         return 2;
     }
+    /* Command-line roots win over the environment. Both are read lazily by the
+     * runtime, so they must be in place before anything touches the VFS. */
+    if (argc > 2) set_env("PS3_VFS_ROOT", argv[2]);
+    if (argc > 3) set_env("PS3_HDD0_ROOT", argv[3]);
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
@@ -465,6 +483,30 @@ int main(int argc, char** argv)
 
     derive_vfs_root(argv[1]);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
+    {
+        const char* hdd0 = getenv("PS3_HDD0_ROOT");
+        printf("[boot] HDD0 root: %s\n", hdd0 && *hdd0 ? hdd0 : "(under the VFS root)");
+    }
+
+    /* The real title id and category, from the disc's PARAM.SFO. cellGame,
+     * cellSaveData and trophies build /dev_hdd0/game/<id> paths from it; the
+     * template never called this, which left the BLES00000 placeholder.
+     * (Same lookup as ps3recomp's runtime/ppu/tests/boot_main.cpp.) */
+    {
+        static const char* const kSfoLayouts[] = {
+            "%s/PS3_GAME/PARAM.SFO",   /* vfs root = disc root  */
+            "%s/../PARAM.SFO",         /* vfs root = .../USRDIR */
+            "%s/PARAM.SFO",            /* vfs root = game dir   */
+        };
+        char sfo[1100];
+        int found = 0;
+        for (size_t i = 0; i < sizeof kSfoLayouts / sizeof kSfoLayouts[0] && !found; i++) {
+            snprintf(sfo, sizeof sfo, kSfoLayouts[i], ppu_vfs_root);
+            if (FILE* f = fopen(sfo, "rb")) { fclose(f); found = 1; }
+        }
+        if (!found) snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
+        cellGame_init_from_paramsfo(sfo);
+    }
 
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */

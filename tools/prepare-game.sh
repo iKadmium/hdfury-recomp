@@ -9,6 +9,7 @@
 #   data/extracted/disc/                 disc contents (PS3_GAME/...)
 #   data/rpcs3-config/.../game/BCES00664 installed 02.51 patch (USRDIR overlays the disc's)
 #   data/elf/EBOOT.elf                   decrypted 02.51 executable — the recompiler's input
+#   data/hdd0/game/BCES00664             the patch, as the recomp's /dev_hdd0 sees it
 #
 # Patches are incremental (02.51 requires 02.50, etc.), so all four are installed in order.
 # They come from Sony's update server: https://a0.ww.np.dl.playstation.net/tpl/np/BCES00664/BCES00664-ver.xml
@@ -55,6 +56,8 @@ docker run --rm -v "$D:/data" --entrypoint 7z "$IMAGE" x -y -bso0 -bsp0 \
 [ -f "$DATA/extracted/disc/PS3_GAME/USRDIR/EBOOT.BIN" ] || { echo "Disc extraction failed" >&2; exit 1; }
 
 echo "== Installing patches"
+# Start from a clean install: RPCS3 refuses a patch older than what is there.
+rm -rf "$DATA/rpcs3-config/rpcs3/dev_hdd0/game/BCES00664"
 for p in "${patches[@]}"; do
   out=$(rpcs3 --headless --installpkg "/data/updates/$p")
   echo "$out" | grep -q "Successfully installed" || { echo "$out" >&2; echo "Failed to install $p" >&2; exit 1; }
@@ -66,4 +69,14 @@ cp "$DATA/rpcs3-config/rpcs3/dev_hdd0/game/BCES00664/USRDIR/EBOOT.BIN" "$DATA/el
 rpcs3 --decrypt /data/elf/EBOOT.BIN >/dev/null
 [ "$(head -c 4 "$DATA/elf/EBOOT.elf" | od -An -tx1 | tr -d ' ')" = 7f454c46 ] || { echo "EBOOT decryption failed" >&2; exit 1; }
 
-echo "== Done: $DATA/elf/EBOOT.elf"
+echo "== Laying out /dev_hdd0"
+# The recomp's /dev_hdd0 (PS3_HDD0_ROOT): the installed patch under game/<id>,
+# beside which the game writes its saves and caches. Kept out of RPCS3's tree.
+rm -rf "$DATA/hdd0/game/BCES00664"
+mkdir -p "$DATA/hdd0/game"
+cp -r "$DATA/rpcs3-config/rpcs3/dev_hdd0/game/BCES00664" "$DATA/hdd0/game/BCES00664"
+
+echo "== Done"
+echo "   executable: $DATA/elf/EBOOT.elf"
+echo "   disc root:  $DATA/extracted/disc"
+echo "   hdd0 root:  $DATA/hdd0"
