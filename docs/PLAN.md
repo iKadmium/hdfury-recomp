@@ -85,11 +85,23 @@ to **02.51**) into native executables, built on
      default (`PS3RECOMP_VK_WINDOW`), and startup to the warning is slow.
      Controllers that aren't XInput (e.g. the same pad in its Steam mode) wait
      for the SDL3 input backend (phase 5).
+   - ✅ **A race loads and renders** (the track in 3D, ships on the grid). The
+     freeze after the loading bar: Edge geometry SPU jobs fill command-buffer
+     holes reserved as self-JUMPs, and the walker gave up after 50 ms
+     (`GCM_PARK_GRACE_MS`) and skipped them. The game now waits up to 10 s, like
+     the RSX would. `tools/drive-to-race.sh` drives the menus with
+     `PAD_FILE` (closed-loop pad input) to reproduce this without a person.
+   - ✅ The 12 SPURS job modules linked into the EBOOT (Edge geometry, the MP3
+     decoder, …) are lifted at configure time (`lift_jobmods --engine-elf`).
+     ⚠️ They still run **interpreted**: `SPU_INTERP_STATS` shows the Wws_Job
+     policy image interpreting the job buffer at LS 0x4000+, so the verified
+     regions are not matching when jobs are loaded (likely the list-DMA load
+     path). Fixing that is the big SPU performance item.
    - ⏳ ps3recomp's trophy code writes `gamedata/` relative to the working
      directory; it should live under the hdd0 root.
-   - ⏳ Wws_Job *jobs* (EdgeGeom, LibMP3, LiveRcsBlackBox) are probably still
-     untranslated; `lift_jobmods.py --engine-elf` is the likely route.
-   - ⏳ Unresolved NIDs: `0x42B23552`, `0xC81CCF8A`, `0xADC0A4B2`, `0x9638F766`.
+   - ⏳ Unresolved NIDs: `0x27FB339D` (new, in the race load), `0x42B23552`
+     (`sysPrxForUser`), `0xC81CCF8A` (`cellSearchUtility`), and `0xADC0A4B2`,
+     `0x9638F766` (`cellHttp`, online only).
 4. **Graphics:** RSX → Vulkan to the title screen, then a race. Turn on guest
    shader programs (`PS3RECOMP_VK_GUEST_PROGRAMS`) and fix whatever breaks.
 5. **Audio and input:** SDL3 `cellPad` and `cellAudio` backends, selected by
