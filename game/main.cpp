@@ -433,6 +433,31 @@ static void port_extension_stop_once(void)
 
 extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cellGame.c */
 
+/* HDFURY_WATCHDOG=<seconds>[,<seconds>...]: at each time, report where every
+ * guest thread is parked -- the HLE call it is inside (ppu_hle.cpp keeps
+ * g_hle_inflight per guest thread) and its last guest return address. A
+ * lightweight version of the hang watchdog in ps3recomp's boot harness. */
+extern "C" const char* g_hle_inflight[];   /* ppu_hle.cpp; 64 entries */
+extern "C" void ppu_report_guest_lrs(void); /* ppu_loader.cpp */
+
+static DWORD WINAPI hdfury_watchdog(LPVOID param)
+{
+    const char* spec = (const char*)param;
+    unsigned elapsed = 0;
+    while (spec && *spec) {
+        unsigned at = (unsigned)strtoul(spec, (char**)&spec, 10);
+        if (*spec == ',') spec++;
+        if (at > elapsed) { Sleep((at - elapsed) * 1000u); elapsed = at; }
+        fprintf(stderr, "[watchdog] %us: guest threads inside an HLE call:\n", elapsed);
+        for (unsigned t = 0; t < 64u; t++)
+            if (g_hle_inflight[t]) fprintf(stderr, "[watchdog]   guest tid %-3u in %s\n", t, g_hle_inflight[t]);
+        fprintf(stderr, "[watchdog] guest threads by last guest lr:\n");
+        ppu_report_guest_lrs();
+        fflush(stderr);
+    }
+    return 0;
+}
+
 static void set_env(const char* name, const char* value)
 {
 #ifdef _WIN32
@@ -461,6 +486,10 @@ int main(int argc, char** argv)
      * when the plugin returns. Without it the mixer ends on its first plugin
      * call and never sets the event flag the main thread waits on. */
     if (!getenv("SPU_INTERP_UNLIFTED")) set_env("SPU_INTERP_UNLIFTED", "1");
+    /* Run the title's own RSX vertex/fragment programs (HLSL -> SPIR-V through
+     * glslang) instead of the Vulkan backend's fixed-function fallback, which
+     * draws nothing recognisable for this game. Still opt-in upstream. */
+    if (!getenv("PS3RECOMP_VK_GUEST_PROGRAMS")) set_env("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
@@ -528,6 +557,8 @@ int main(int argc, char** argv)
     /* stop runs once at process exit, whichever path ends the run. */
     if (port_extension()->stop) std::atexit(port_extension_stop_once);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+    if (const char* wd = getenv("HDFURY_WATCHDOG"))
+        CreateThread(NULL, 0, hdfury_watchdog, (LPVOID)wd, 0, NULL);
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
