@@ -19,7 +19,7 @@
      spu_depth_guard_check(ctx);
      /* On the way out, the enclosing drain's return pc is the innermost one
       * again. It used to be 0 until that drain's next step re-set it, and with
-@@ -649,3 +652,87 @@
+@@ -649,3 +652,94 @@
      }
  #undef SPU_DRAIN_POP_IRQ
  }
@@ -45,7 +45,7 @@
 +#define SPROF_RIP_TAB 65536
 +static volatile DWORD s_sprof_tid[SPROF_THR_MAX];
 +static volatile long s_sprof_n;
-+static int s_sprof_secs = -1;
++static volatile int s_sprof_secs = -1;
 +static _Thread_local int t_sprof_registered;
 +static struct { uint64_t rip; uint32_t n; } s_rip_tab[SPROF_RIP_TAB];
 +static uint64_t s_rip_total;
@@ -97,9 +97,16 @@
 +{
 +    (void)ctx;
 +    if (s_sprof_secs < 0) {
-+        const char* e = getenv("SPU_PROF");
-+        s_sprof_secs = e ? atoi(e) : 0;
-+        if (s_sprof_secs > 0) CreateThread(NULL, 0, sprof_thread, NULL, 0, NULL);
++        /* First caller wins: several SPU threads arrive here at once. */
++        static volatile long s_once;
++        if (_InterlockedCompareExchange(&s_once, 1, 0) == 0) {
++            const char* e = getenv("SPU_PROF");
++            const int secs = e ? atoi(e) : 0;
++            if (secs > 0) { s_sprof_secs = secs; CreateThread(NULL, 0, sprof_thread, NULL, 0, NULL); }
++            else s_sprof_secs = 0;
++        } else {
++            while (s_sprof_secs < 0) Sleep(0);
++        }
 +    }
 +    if (s_sprof_secs <= 0 || t_sprof_registered) return;
 +    t_sprof_registered = 1;
