@@ -42,13 +42,146 @@ add_custom_command(
 # SPU programs embedded in the EBOOT, lifted at configure time
 # ---------------------------------------------------------------------------
 include("${PS3RECOMP_DIR}/cmake/PS3RecompSPU.cmake")
-# 17 of the 18 programs lift cleanly; the largest (95 KB, mixed code and data)
-# does not. Register the 17; the 18th runs in the SPU interpreter.
-set(PS3RECOMP_SPU_ALLOW_PARTIAL ON)
-ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" "${GAME_ELF}")
+# The largest program (95 KB, the MultiStream-style audio mixer) keeps strings
+# and float tables inside .text; those words decode to no instruction. Accept
+# them as data: they trap and log if ever executed. Partial registration stays
+# OFF on purpose -- an unregistered async SPU task is dropped at run time and
+# whatever waits on it stalls, so a program that fails to lift must fail here.
+set(PS3RECOMP_SPU_ALLOW_DATA_WORDS ON)
+
+# Raw SPU blobs embedded in the EBOOT (not ELFs, so the image scan misses
+# them), as vaddr:size:ls_base. Each is wrapped as an SPU ELF and lifted with
+# the rest; the runtime matches it by the fingerprint of its raw bytes.
+#   - the Wws_Job SPURS policy module, passed to cellSpursAddWorkload as
+#     pm=0x006F7380 size=11648 for every Wws_Job workload; PMs load at LS 0xA00
+set(HDFURY_SPU_BLOBS "0x6F7380:11648:0xA00" CACHE STRING
+    "Raw SPU blobs in the EBOOT to lift, as vaddr:size:ls_base;...")
+set(_spu_inputs "${GAME_ELF}")
+
+# The Wws_Job policy module resumes jobs at saved mid-function addresses (after
+# a DMA-list stall interrupt, or a yield); lift every call's return address as
+# an entry so those resumes stay in lifted code instead of the interpreter.
+set(PS3RECOMP_SPU_RETURN_ENTRIES
+    spu_57c32470defd573ccf1bed058cd0edd99a195a11300fc27cf108834c3dc01947)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/spu_blobs")
+foreach(blob IN LISTS HDFURY_SPU_BLOBS)
+    string(REPLACE ":" ";" _b "${blob}")
+    list(GET _b 0 _vaddr)
+    list(GET _b 1 _size)
+    list(GET _b 2 _base)
+    set(_out "${CMAKE_CURRENT_BINARY_DIR}/spu_blobs/blob_${_vaddr}.elf")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/extract_spu_blob.py"
+                --ps3recomp-tools "${PS3RECOMP_DIR}/tools" --elf "${GAME_ELF}"
+                --vaddr ${_vaddr} --size ${_size} --base ${_base} --out "${_out}"
+        RESULT_VARIABLE _rc OUTPUT_QUIET)
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "extracting SPU blob ${blob} failed")
+    endif()
+    list(APPEND _spu_inputs "${_out}")
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/tools/extract_spu_blob.py")
+
+ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${_spu_inputs})
+
+# Port-owned replacements for lifted SPU routines, as image:func_addr:hook.
+# Each hook is called first thing in the lifted function; when it returns
+# nonzero the function returns through the link register (SPU_RET) and the
+# lifted body never runs. Inserted into the generated source at configure time.
+#   - FIOS task (image spu_3f06...): its two-step CellSpursLFQueue pop,
+#     begin at LS 0x94B0 and end at 0x9398, paired with our
+#     _cellSpursLFQueuePushBody (spurs_lfqueue.cpp)
+set(_fios spu_3f06153c7889669635cedcedfb0e8ee50758c16428856d2369da59647b35e72b)
+set(HDFURY_SPU_HOOKS
+    "${_fios}:000094B0:hdfury_spu_lfq_pop_begin"
+    "${_fios}:00009398:hdfury_spu_lfq_pop_end")
+# Every generated source is first stripped of hooks from earlier configures, so
+# the list above is the whole truth; a file is rewritten only if it changes.
+file(GLOB _spu_srcs "${CMAKE_CURRENT_BINARY_DIR}/generated_spu/*/spu_recomp.c")
+set(_hook_re "\n    { extern int [A-Za-z0-9_]+\\(spu_context\\*\\); if \\([A-Za-z0-9_]+\\(ctx\\)\\) { SPU_RET\\(ctx\\); } } /\\* hdfury hook \\*/")
+foreach(_src IN LISTS _spu_srcs)
+    file(READ "${_src}" _orig)
+    string(REGEX REPLACE "${_hook_re}" "" _text "${_orig}")
+    get_filename_component(_img "${_src}" DIRECTORY)
+    get_filename_component(_img "${_img}" NAME)
+    foreach(hook IN LISTS HDFURY_SPU_HOOKS)
+        string(REPLACE ":" ";" _h "${hook}")
+        list(GET _h 0 _himg)
+        if(NOT _himg STREQUAL _img)
+            continue()
+        endif()
+        list(GET _h 1 _addr)
+        list(GET _h 2 _fn)
+        set(_sig "void ${_img}_spu_func_${_addr}(spu_context* ctx) {")
+        string(FIND "${_text}" "${_sig}" _at)
+        if(_at EQUAL -1)
+            message(FATAL_ERROR "SPU hook ${hook}: function not found in ${_src}")
+        endif()
+        string(REPLACE "${_sig}"
+            "${_sig}\n    { extern int ${_fn}(spu_context*); if (${_fn}(ctx)) { SPU_RET(ctx); } } /* hdfury hook */"
+            _text "${_text}")
+        message(STATUS "Game:            SPU hook ${_fn} at ${_img}+0x${_addr}")
+    endforeach()
+    if(NOT _text STREQUAL _orig)
+        file(WRITE "${_src}" "${_text}")
+    endif()
+endforeach()
+foreach(hook IN LISTS HDFURY_SPU_HOOKS)
+    string(REPLACE ":" ";" _h "${hook}")
+    list(GET _h 0 _himg)
+    if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/generated_spu/${_himg}/spu_recomp.c")
+        message(FATAL_ERROR "SPU hook ${hook}: image ${_himg} was not generated")
+    endif()
+endforeach()
+# ---------------------------------------------------------------------------
+# SPURS job modules linked into the EBOOT (Wws_Job jobs: Edge geometry, the MP3
+# decoder, ...). They are streamed into the job code buffer at LS 0x4000 by the
+# Wws_Job policy module, so the image scan above never sees them;
+# lift_jobmods --engine-elf finds them in the PPU ELF's segments and registers
+# each as a verified streamed region keyed by its source EA (constructor in
+# jobmods_register.c). Unlifted, they ran in the SPU interpreter.
+# Cached like the PPU lift: re-run only when the ELF or the tools change.
+# ---------------------------------------------------------------------------
+set(_jobmods_dir "${CMAKE_CURRENT_BINARY_DIR}/jobmods")
+# --return-entries: jobs stall on DMA lists and are resumed mid-function at the
+# saved address; each call's return address must be a lifted entry for that.
+set(_jm_args --return-entries)
+file(SHA256 "${GAME_ELF}" _jm_stamp)
+string(APPEND _jm_stamp " ${_jm_args}")
+foreach(_tool IN ITEMS lift_jobmods.py spu_lifter.py wrap_spu_elf.py find_spu_functions.py spu_disasm.py)
+    file(SHA256 "${PS3RECOMP_DIR}/tools/${_tool}" _h)
+    string(APPEND _jm_stamp " ${_h}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PS3RECOMP_DIR}/tools/${_tool}")
+endforeach()
+set(_jm_old "")
+if(EXISTS "${_jobmods_dir}/lift.stamp")
+    file(READ "${_jobmods_dir}/lift.stamp" _jm_old)
+endif()
+if(NOT _jm_old STREQUAL _jm_stamp)
+    message(STATUS "Game:            lifting SPURS job modules from the EBOOT")
+    file(REMOVE_RECURSE "${_jobmods_dir}")
+    file(MAKE_DIRECTORY "${_jobmods_dir}")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/lift_jobmods.py"
+                --engine-elf "${GAME_ELF}" --out "${_jobmods_dir}" ${_jm_args}
+        OUTPUT_FILE "${_jobmods_dir}/lift.log" ERROR_FILE "${_jobmods_dir}/lift.log"
+        RESULT_VARIABLE _rc)
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "lift_jobmods failed; see ${_jobmods_dir}/lift.log")
+    endif()
+    file(WRITE "${_jobmods_dir}/lift.stamp" "${_jm_stamp}")
+endif()
+file(GLOB _jobmod_sources "${_jobmods_dir}/*/spu_recomp.c")
+list(APPEND _jobmod_sources "${_jobmods_dir}/jobmods_register.c")
+list(LENGTH _jobmod_sources _n)
+math(EXPR _n "${_n} - 1")
+message(STATUS "Game:            ${_n} SPURS job module(s)")
+
 # spu_dispatch_mt.c is the musttail indirect-branch path; it must be built by
 # clang as part of the port, not the runtime library.
-set(SPU_SOURCES ${SPU_GENERATED_SOURCES} "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+set(SPU_SOURCES ${SPU_GENERATED_SOURCES} ${_jobmod_sources}
+    "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
 list(LENGTH SPU_GENERATED_SOURCES _n)
 message(STATUS "Game:            ${_n} generated SPU source(s)")
 
@@ -65,6 +198,7 @@ set(PS3RECOMP_SCAFFOLD
 add_executable(hdfury
     main.cpp
     stubs.cpp
+    spurs_lfqueue.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -73,7 +207,16 @@ add_executable(hdfury
 # The lifted PPU code is its own object library so its compiles can run in a
 # smaller Ninja pool: each ~600k-line TU needs gigabytes of RAM, and a
 # full-width parallel build exhausts the Docker VM's memory.
-set(HDFURY_LIFT_JOBS 4 CACHE STRING "Parallel compiles of lifted PPU sources")
+# Default: as many as fit in memory at ~2.6 GB each, keeping 4 GB for the
+# linker and everything else.
+cmake_host_system_information(RESULT _mem_mb QUERY TOTAL_PHYSICAL_MEMORY)
+math(EXPR _lift_jobs "(${_mem_mb} - 4096) / 2600")
+if(_lift_jobs LESS 1)
+    set(_lift_jobs 1)
+endif()
+set(HDFURY_LIFT_JOBS ${_lift_jobs} CACHE STRING
+    "Parallel compiles of lifted PPU sources (default from host memory)")
+message(STATUS "Game:            lifted sources compile ${HDFURY_LIFT_JOBS} at a time (${_mem_mb} MB RAM)")
 set_property(GLOBAL APPEND PROPERTY JOB_POOLS hdfury_lift=${HDFURY_LIFT_JOBS})
 add_library(hdfury_lifted OBJECT ${PPU_RECOMP_SOURCES})
 set_target_properties(hdfury_lifted PROPERTIES JOB_POOL_COMPILE hdfury_lift)

@@ -26,8 +26,13 @@
  * answers those modules instead.
  * -----------------------------------------------------------------------*/
 
+extern "C" void hdfury_register_lfqueue(void);   /* spurs_lfqueue.cpp */
+
 extern "C" void ps3_load_prx_modules(void)
 {
+    /* hdfury-recomp: HLE ps3recomp does not provide. Registered before
+     * ppu_hle_init, which only adds to the same table. */
+    hdfury_register_lfqueue();
 }
 
 /* ---------------------------------------------------------------------------

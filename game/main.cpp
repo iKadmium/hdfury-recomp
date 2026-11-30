@@ -198,9 +198,15 @@ extern "C" unsigned ppu_boot_frames_presented(void)
     return (unsigned)g_frames_presented;
 }
 
+/* HDFURY_FPS=1: once a second, presents per second and how much of that second
+ * the present call itself took (it blocks on the GPU and the swapchain). */
+static ULONGLONG g_present_ms_total = 0;
+
 static void present_guest_frame(void)
 {
+    const ULONGLONG t0 = GetTickCount64();
     rsx_backend_present();
+    g_present_ms_total += GetTickCount64() - t0;
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -212,8 +218,7 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (!title || !*title) title = "WipEout HD Fury (recomp)";
 
     int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
-    fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
-            rsx_ok ? "OK -- window open" : "FAILED");
+    fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME, rsx_ok ? "OK" : "FAILED");
 
     unsigned  last_flip = 0;
     ULONGLONG next_tick = GetTickCount64();
@@ -276,6 +281,21 @@ static DWORD WINAPI frame_clock(LPVOID)
                 last_flip = fc;
             } else if (fc == 0) {
                 rsx_backend_present();
+            }
+        }
+
+        static int fps_on = -1;
+        if (fps_on < 0) fps_on = getenv("HDFURY_FPS") ? 1 : 0;
+        if (fps_on) {
+            static ULONGLONG last_ms = 0; static LONG last_frames = 0; static ULONGLONG last_present_ms = 0;
+            const ULONGLONG t = GetTickCount64();
+            if (!last_ms) last_ms = t;
+            if (t - last_ms >= 1000) {
+                const LONG f = g_frames_presented;
+                fprintf(stderr, "[fps] %.1f presents/s, %.0f%% of the time inside present\n",
+                        (f - last_frames) * 1000.0 / (double)(t - last_ms),
+                        100.0 * (double)(g_present_ms_total - last_present_ms) / (double)(t - last_ms));
+                last_ms = t; last_frames = f; last_present_ms = g_present_ms_total;
             }
         }
     }
@@ -431,12 +451,76 @@ static void port_extension_stop_once(void)
     if (auto stop = port_extension()->stop) stop();
 }
 
+extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cellGame.c */
+
+/* HDFURY_WATCHDOG=<seconds>[,<seconds>...]: at each time, report where every
+ * guest thread is parked -- the HLE call it is inside (ppu_hle.cpp keeps
+ * g_hle_inflight per guest thread) and its last guest return address. A
+ * lightweight version of the hang watchdog in ps3recomp's boot harness. */
+extern "C" const char* g_hle_inflight[];   /* ppu_hle.cpp; 64 entries */
+extern "C" void ppu_report_guest_lrs(void); /* ppu_loader.cpp */
+
+static DWORD WINAPI hdfury_watchdog(LPVOID param)
+{
+    const char* spec = (const char*)param;
+    unsigned elapsed = 0;
+    while (spec && *spec) {
+        unsigned at = (unsigned)strtoul(spec, (char**)&spec, 10);
+        if (*spec == ',') spec++;
+        if (at > elapsed) { Sleep((at - elapsed) * 1000u); elapsed = at; }
+        fprintf(stderr, "[watchdog] %us: guest threads inside an HLE call:\n", elapsed);
+        for (unsigned t = 0; t < 64u; t++)
+            if (g_hle_inflight[t]) fprintf(stderr, "[watchdog]   guest tid %-3u in %s\n", t, g_hle_inflight[t]);
+        fprintf(stderr, "[watchdog] guest threads by last guest lr:\n");
+        ppu_report_guest_lrs();
+        fflush(stderr);
+    }
+    return 0;
+}
+
+static void set_env(const char* name, const char* value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) {
-        printf("usage: %s <PPU ELF>\n", argv[0]);
+        printf("usage: %s <EBOOT.elf> [disc root] [hdd0 root]\n"
+               "  disc root: directory holding PS3_GAME (/dev_bdvd, /app_home)\n"
+               "  hdd0 root: directory holding game/<title id>/ (/dev_hdd0: patch, saves)\n"
+               "  ($PS3_VFS_ROOT / $PS3_HDD0_ROOT do the same)\n", argv[0]);
         return 2;
     }
+    /* Command-line roots win over the environment. Both are read lazily by the
+     * runtime, so they must be in place before anything touches the VFS. */
+    if (argc > 2) set_env("PS3_VFS_ROOT", argv[2]);
+    if (argc > 3) set_env("PS3_HDD0_ROOT", argv[3]);
+    /* The audio mixer SPU task relocates DSP plugins into local store at run
+     * time and calls them (LS 0x37xxx-0x39xxx). No lift can exist for those,
+     * so run them in the SPU interpreter, which hands back to the lifted mixer
+     * when the plugin returns. Without it the mixer ends on its first plugin
+     * call and never sets the event flag the main thread waits on. */
+    if (!getenv("SPU_INTERP_UNLIFTED")) set_env("SPU_INTERP_UNLIFTED", "1");
+    /* Run the title's own RSX vertex/fragment programs (HLSL -> SPIR-V through
+     * glslang) instead of the Vulkan backend's fixed-function fallback, which
+     * draws nothing recognisable for this game. Still opt-in upstream. */
+    if (!getenv("PS3RECOMP_VK_GUEST_PROGRAMS")) set_env("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
+    /* Open a window. The Vulkan backend renders offscreen and only blits to a
+     * swapchain when this is set (PS3RECOMP_VK_WINDOW=0 for headless runs). */
+    if (!getenv("PS3RECOMP_VK_WINDOW")) set_env("PS3RECOMP_VK_WINDOW", "1");
+    /* In a race, Edge geometry SPU jobs fill command-buffer holes the PPU
+     * reserves as self-JUMPs. The RSX would simply wait for the patch; the
+     * runtime's walker gives up after GCM_PARK_GRACE_MS (default 50 ms) and
+     * resyncs to put, dropping the frame's geometry and its fence -- the race
+     * froze right after loading. The jobs currently run in the SPU interpreter
+     * and take longer than that, so wait like the hardware does (10 s is only
+     * a backstop for a hole that is never patched). */
+    if (!getenv("GCM_PARK_GRACE_MS")) set_env("GCM_PARK_GRACE_MS", "10000");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
@@ -465,6 +549,30 @@ int main(int argc, char** argv)
 
     derive_vfs_root(argv[1]);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
+    {
+        const char* hdd0 = getenv("PS3_HDD0_ROOT");
+        printf("[boot] HDD0 root: %s\n", hdd0 && *hdd0 ? hdd0 : "(under the VFS root)");
+    }
+
+    /* The real title id and category, from the disc's PARAM.SFO. cellGame,
+     * cellSaveData and trophies build /dev_hdd0/game/<id> paths from it; the
+     * template never called this, which left the BLES00000 placeholder.
+     * (Same lookup as ps3recomp's runtime/ppu/tests/boot_main.cpp.) */
+    {
+        static const char* const kSfoLayouts[] = {
+            "%s/PS3_GAME/PARAM.SFO",   /* vfs root = disc root  */
+            "%s/../PARAM.SFO",         /* vfs root = .../USRDIR */
+            "%s/PARAM.SFO",            /* vfs root = game dir   */
+        };
+        char sfo[1100];
+        int found = 0;
+        for (size_t i = 0; i < sizeof kSfoLayouts / sizeof kSfoLayouts[0] && !found; i++) {
+            snprintf(sfo, sizeof sfo, kSfoLayouts[i], ppu_vfs_root);
+            if (FILE* f = fopen(sfo, "rb")) { fclose(f); found = 1; }
+        }
+        if (!found) snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
+        cellGame_init_from_paramsfo(sfo);
+    }
 
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
@@ -480,6 +588,12 @@ int main(int argc, char** argv)
     /* stop runs once at process exit, whichever path ends the run. */
     if (port_extension()->stop) std::atexit(port_extension_stop_once);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+    if (const char* wd = getenv("HDFURY_WATCHDOG"))
+        CreateThread(NULL, 0, hdfury_watchdog, (LPVOID)wd, 0, NULL);
+    /* PS3_SAMPLE=<ms>: guest-PC sampling profiler (ppu_loader.cpp); prints the
+     * hottest lifted functions every few seconds. PS3_SAMPLE_MAIN=1 samples the
+     * main guest thread only. Off unless PS3_SAMPLE is set. */
+    { extern void ps3_sampler_start(void); ps3_sampler_start(); }
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);

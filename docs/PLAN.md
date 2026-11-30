@@ -9,13 +9,14 @@ to **02.51**) into native executables, built on
 | Topic | Decision |
 |---|---|
 | Game version | 02.51 only. Getting there means installing the incremental patch chain 02.10 → 02.30 → 02.50 → 02.51. |
-| Toolkit | ps3recomp as a submodule (`external/ps3recomp`), pinned. Local fixes go in `patches/ps3recomp/` and upstream. |
+| Toolkit | ps3recomp as a submodule (`external/ps3recomp`), pinned. Local fixes are carried as patches in `patches/ps3recomp/`; they are not sent upstream. |
 | Graphics | Vulkan only, on every platform. Upstream's D3D12 backend is kept buildable on Windows purely as an A/B comparison when debugging; we don't ship it or maintain it. |
 | Platforms, in order | Windows x64 → Linux x64 → Linux ARM64 → Android (stretch). |
 | Builds | Everything in the dev container. Windows is cross-compiled (clang-cl + lld-link + xwin CRT/SDK). Only running and GPU debugging happen on the host. |
 | Stack | C++20, CMake + Ninja, SDL3. |
 | Input and audio | New SDL3 backends for ps3recomp's `cellPad` and `cellAudio`, used on every platform. They replace XInput/WASAPI on Windows and SDL2 elsewhere, giving full SDL3 gamepad support (Steam Controller, DualSense gyro, Switch Pro). Not sdl2-compat. Aim to upstream them. |
 | Scope | Enhanced port: resolution, frame rate, widescreen, etc. Nothing beyond the base game until it plays. No online play. |
+| Distribution | Prebuilt executables (decided 2026-11-30); users compile no code. Users still supply their disc and the update chain, so releases need a user-facing version of the decrypt and patch step that `tools/prepare-game.sh` does. The repo itself stays free of derived code: binaries are built and released separately. |
 | Game data | Never committed. Everything derived from the disc (extracted files, decrypted ELFs, lifted C/C++) stays local under `data/` or `build/`. |
 
 ## Phases
@@ -39,9 +40,86 @@ to **02.51**) into native executables, built on
    First run: the game initialises its heaps, SPURS (two instances), 12 system
    modules and cellGcm at 1280×720, issues RSX commands, then spins on
    `SetFlipMode`. Phase 3 picks up from there.
-3. **First boot:** fill in the missing HLE modules and syscalls until the game
-   reaches its main loop. Every unimplemented call is logged. RPCS3 serves as the
-   behaviour reference.
+3. **First boot (in progress):** fill in the missing HLE modules and syscalls
+   until the game reaches its main loop. Every unimplemented call is logged.
+   RPCS3 serves as the behaviour reference.
+   - ✅ VFS: `hdfury <EBOOT.elf> <disc root> <hdd0 root>`, i.e.
+     `data/extracted/disc` and `data/hdd0`. The title ID now comes from
+     PARAM.SFO (`BCES00664`, category DG).
+   - ✅ The game's one-time HDD install (`BCES00664DATA`, ~2 GB) completes, and
+     it mounts `data00`–`06`.
+   - ✅ All 18 SPU programs registered. The audio mixer keeps strings and float
+     tables in .text, which needed `--allow-data-words` (patch 0002).
+   - ✅ The Wws_Job SPURS policy module (a raw blob at `0x6F7380`, 11,648 B) is
+     extracted, translated and registered (`tools/extract_spu_blob.py`,
+     `HDFURY_SPU_BLOBS`). All five Wws_Job workloads now resolve it.
+   - ✅ The audio mixer loops: its run-time DSP plugins run in the SPU
+     interpreter (`SPU_INTERP_UNLIFTED=1`, now the game's default), and the
+     wait on flag `0x01390700` is gone. ⚠️ A mixer cycle takes about 125–200 ms,
+     far too slow for real-time audio; translating the plugins is a phase 5 job.
+   - ✅ FIOS no longer deadlocks. The game feeds an SPU task through a
+     CellSpursLFQueue, and ps3recomp had only the queue's initializer.
+     `game/spurs_lfqueue.cpp` owns both ends through a host ring buffer:
+     `_cellSpursLFQueuePushBody` (NID `0x8A85674D`) on the PPU, and hooks on the
+     task's two-step pop (begin at LS `0x94B0`, end at `0x9398`), inserted into
+     the generated SPU source at configure time (`HDFURY_SPU_HOOKS`).
+   - ✅ The game reaches its front end. It loads all PSARCs, then runs
+     "Language Selection" → "PreFMVConnect" → "Studio Logo" → "EpilepsyWarning",
+     checks saves (none) and installs trophies. The Vulkan frame dump is still
+     black (guest shaders are off; that's phase 4).
+   - ✅ The 02.51 patch is mounted. `cellGameBootCheck` reports
+     `CELL_GAME_ATTRIBUTE_PATCH` and `cellGamePatchCheck` succeeds when
+     `<hdd0>/game/BCES00664/PARAM.SFO` has category `GD` (patch 0003), so the
+     game finds and loads `data07`/`data08`.
+   - ✅ The `stringtable.xml` open failures are harmless: none of the 9
+     PSARCs (~11.7k files) contains one; the engine probes for optional
+     overrides.
+   - ✅ **First rendered screen:** with guest shader programs on (now the
+     default), the frame dump shows the Health Warning dialog, correctly drawn
+     and waiting for ⓧ. The main thread runs its frame loop at ~20 fps,
+     waiting on RSX fences each frame. `HDFURY_WATCHDOG=<s>` reports where every
+     guest thread is parked.
+   - ✅ **Reaches the main menu with a real controller** (2026-11-30): an 8BitDo
+     Ultimate 2 in XInput mode gets past the health warning, then FirstPlay →
+     Save Warning → EULA → Update Announcement → Main Menu. The window opens by
+     default (`PS3RECOMP_VK_WINDOW`), and startup to the warning is slow.
+     Controllers that aren't XInput (e.g. the same pad in its Steam mode) wait
+     for the SDL3 input backend (phase 5).
+   - ✅ **A race loads and renders** (the track in 3D, ships on the grid). The
+     freeze after the loading bar: Edge geometry SPU jobs fill command-buffer
+     holes reserved as self-JUMPs, and the walker gave up after 50 ms
+     (`GCM_PARK_GRACE_MS`) and skipped them. The game now waits up to 10 s, like
+     the RSX would. `tools/drive-to-race.sh` drives the menus with
+     `PAD_FILE` (closed-loop pad input) to reproduce this without a person.
+   - ✅ The 12 SPURS job modules linked into the EBOOT (Edge geometry, the MP3
+     decoder, …) are lifted at configure time (`lift_jobmods --engine-elf`).
+     They load, match and verify correctly (by source EA at LS 0x4000), but
+     most of their time used to run in the interpreter anyway: the job manager
+     takes SPU interrupts (DMA-list stall-and-notify), and resuming at `srr0` or
+     returning to a caller lands mid-function, where there was no lifted entry.
+     Lifting with `--return-entries` (job modules via patch 0004, and the policy
+     module via `PS3RECOMP_SPU_RETURN_ENTRIES`) cut interpreted SPU work in a
+     race from ~14M to ~2M steps/s, but only for the first ~45 s of a race.
+   - ⏳ **Race performance (next, on its own branch).** About 45 s into a race
+     (probably where the intro ends and the countdown should start), presents
+     fall from ~118/s to 0–2/s and the countdown never begins. Measured with
+     `HDFURY_FPS=1`, `PS3_SAMPLE=<ms>`, `SPU_INTERP_STATS=<s>` and
+     `tools/drive-to-race.sh`:
+     the window/GPU are not the cause (0–5% of time in present); the main
+     thread mostly waits, while five threads (the SPU workers) are busy in the
+     runtime, and the SPU interpreter is back at ~14M steps/s running job
+     module 211's code (LS 0xD000–0xD7FF). Job code rejoins lifted code when
+     its module is resident, so the leading theory is that something evicts
+     the module from a context mid-job (e.g. a job DMAing data over its own
+     code span). Next: log residency changes in the slow phase.
+     Note: "presents/s" counts handoffs to the window, not distinct game
+     frames; the menus feel like 5–10 fps on the user's machine, so a
+     game-frame counter is needed too.
+   - ⏳ ps3recomp's trophy code writes `gamedata/` relative to the working
+     directory; it should live under the hdd0 root.
+   - ⏳ Unresolved NIDs: `0x27FB339D` (new, in the race load), `0x42B23552`
+     (`sysPrxForUser`), `0xC81CCF8A` (`cellSearchUtility`), and `0xADC0A4B2`,
+     `0x9638F766` (`cellHttp`, online only).
 4. **Graphics:** RSX → Vulkan to the title screen, then a race. Turn on guest
    shader programs (`PS3RECOMP_VK_GUEST_PROGRAMS`) and fix whatever breaks.
 5. **Audio and input:** SDL3 `cellPad` and `cellAudio` backends, selected by
@@ -52,14 +130,6 @@ to **02.51**) into native executables, built on
 
 ## Open questions
 
-- **Distribution model.** Either (a) release prebuilt executables that contain
-  the translated game code, so users compile nothing but each release carries
-  code derived from the game's executable, or (b) release only tools and runtime
-  and translate and compile on the user's machine: nothing derived is
-  distributed, but every user needs the toolchain and a long build. Either way,
-  users supply their disc and the update chain, and need the decrypt and patch
-  step that `tools/prepare-game.sh` does today. The build pipeline is the same
-  for both; only packaging differs. Needs a decision before the first release.
 - **Maturity of the Vulkan backend.** Guest shaders are still opt-in upstream.
   Expect fixes in phase 4, and send them upstream.
 
@@ -67,6 +137,13 @@ to **02.51**) into native executables, built on
 
 - `0001-rsx-present-thread-windows-clock.patch`: the Vulkan backend wouldn't
   compile on Windows (`rsx_present_thread_now` was undefined there).
-- `0002-spu-cmake-allow-partial.patch`: adds `PS3RECOMP_SPU_ALLOW_PARTIAL` to
-  `PS3RecompSPU.cmake`, so cleanly translated SPU programs are registered even
-  when another one fails.
+- `0002-spu-allow-partial-and-data-words.patch`: `PS3RecompSPU.cmake` options
+  `PS3RECOMP_SPU_ALLOW_PARTIAL` and `PS3RECOMP_SPU_ALLOW_DATA_WORDS`. The new
+  `build_spu_workloads --allow-data-words` accepts a program whose only
+  untranslatable items are data words in .text (they trap and log if executed),
+  plus the bogus branch targets outside the image that such words decode to.
+- `0003-cellgame-patch-boot.patch`: boot as a patched disc title when
+  `<hdd0>/game/<id>/PARAM.SFO` has category `GD` (`BootCheck` patch attribute,
+  `PatchCheck` succeeds), so the update's archives mount.
+- `0004-lift-jobmods-return-entries.patch`: `lift_jobmods.py --return-entries`
+  passes `--return-entries` to the SPU lifter for every job module.
