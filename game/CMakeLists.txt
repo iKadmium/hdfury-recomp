@@ -146,7 +146,7 @@ endforeach()
 set(_jobmods_dir "${CMAKE_CURRENT_BINARY_DIR}/jobmods")
 # --return-entries: jobs stall on DMA lists and are resumed mid-function at the
 # saved address; each call's return address must be a lifted entry for that.
-set(_jm_args --return-entries --pc-probe-entries)
+set(_jm_args --return-entries --pc-probe-entries --linear-entries)
 file(SHA256 "${GAME_ELF}" _jm_stamp)
 string(APPEND _jm_stamp " ${_jm_args}")
 foreach(_tool IN ITEMS lift_jobmods.py spu_lifter.py wrap_spu_elf.py find_spu_functions.py spu_disasm.py)

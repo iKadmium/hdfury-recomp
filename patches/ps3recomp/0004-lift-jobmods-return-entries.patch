@@ -1,20 +1,62 @@
 diff --git a/tools/lift_jobmods.py b/tools/lift_jobmods.py
-index f8783799..2421d9c9 100644
+index f8783799..b55ffe26 100644
 --- a/tools/lift_jobmods.py
 +++ b/tools/lift_jobmods.py
-@@ -211,6 +211,8 @@ def module_code_end(raw, name, base=BASE):
+@@ -211,6 +211,10 @@ def module_code_end(raw, name, base=BASE):
      hi = min(base + len(raw), CODE_END.get(name, base + len(raw)))
      seeds = {base + struct.unpack_from(">I", raw, 0x10)[0], base + 0x30}
      seeds |= {int(a, 0) for a in EXTRA_FUNCS}
 +    if PC_PROBE_ENTRIES:
 +        seeds |= set(pc_probe_entries(raw, base))
++    if LINEAR_ENTRIES:
++        seeds |= set(linear_entries(raw, base))
      derived = manual_link_sites(raw, base) + switch_table_sites(raw, base)
      while True:
          seen = reachable(raw, seeds, hi, base)
-@@ -223,6 +225,36 @@ def module_code_end(raw, name, base=BASE):
+@@ -223,6 +227,76 @@ def module_code_end(raw, name, base=BASE):
      return max(seen) + 4
  
  
++def data_tail_start(raw, run=4):
++    """Offset of the first run of `run` undecodable words: where a module's
++    code gives way to its data. Function seeding stops there."""
++    from spu_disasm import spu_decode
++    bad = 0
++    for off in range(0x30, len(raw) - 3, 4):
++        m = spu_decode(struct.unpack_from(">I", raw, off)[0], 0).mnemonic
++        bad = bad + 1 if m in (".word", "???") else 0
++        if bad >= run:
++            return off - 4 * (run - 1)
++    return len(raw)
++
++
++def linear_entries(raw, base=BASE):
++    """Function starts implied by layout: SPU code is laid out function after
++    function, so the first non-padding instruction after a return (`bi $r0`)
++    begins the next function. Catches functions reached only through pointers
++    that carry no load-address probe. Stops at the module's data tail."""
++    from spu_disasm import spu_decode
++    end = data_tail_start(raw)
++    out = []
++    off = 0x30
++    while off < end - 4:
++        ins = spu_decode(struct.unpack_from(">I", raw, off)[0], base + off)
++        off += 4
++        if ins.mnemonic != "bi" or ins.operands.strip() != "$r0":
++            continue
++        nxt = off
++        while nxt < end:
++            m = spu_decode(struct.unpack_from(">I", raw, nxt)[0], base + nxt).mnemonic
++            if m not in ("nop", "lnop"):
++                break
++            nxt += 4
++        if nxt < end:
++            m = spu_decode(struct.unpack_from(">I", raw, nxt)[0], base + nxt).mnemonic
++            if m not in (".word", "???", "stop"):
++                out.append(base + nxt)
++    return out
++
++
 +def pc_probe_entries(raw, base=BASE):
 +    """Function starts marked by a position-independent load-address probe:
 +
@@ -48,16 +90,18 @@ index f8783799..2421d9c9 100644
  def module_seeds(raw, base=BASE):
      """Extra function entries offered to the lifter for one module."""
      # Only offer addresses that fall inside THIS module's image.
-@@ -240,6 +272,8 @@ def module_seeds(raw, base=BASE):
+@@ -240,6 +314,10 @@ def module_seeds(raw, base=BASE):
      inside.append(hex(base + 0x30))
      inside += [hex(a) for a in manual_link_targets(raw, base)]
      inside += [hex(a) for a in switch_table_targets(raw, base)]
 +    if PC_PROBE_ENTRIES:
 +        inside += [hex(a) for a in pc_probe_entries(raw, base)]
++    if LINEAR_ENTRIES:
++        inside += [hex(a) for a in linear_entries(raw, base)]
      return inside
  
  
-@@ -268,6 +302,8 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
+@@ -268,6 +346,8 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
          cmd += ["--code-end", hex(end)]
      if merge_chunks:
          cmd += ["--merge-chunks"]
@@ -66,7 +110,7 @@ index f8783799..2421d9c9 100644
      inside = module_seeds(raw, base)
      if code_end:
          inside = [a for a in inside if int(a, 0) < code_end]
-@@ -329,7 +365,14 @@ def find_engine_modules(elf):
+@@ -329,7 +409,16 @@ def find_engine_modules(elf):
      return sorted(out)
  
  
@@ -74,14 +118,16 @@ index f8783799..2421d9c9 100644
 +RETURN_ENTRIES = False
 +# Set by --pc-probe-entries: functions that start with a load-address probe become entries.
 +PC_PROBE_ENTRIES = False
++# Set by --linear-entries: the instruction after each return starts a function.
++LINEAR_ENTRIES = False
 +
 +
  def main():
-+    global RETURN_ENTRIES, PC_PROBE_ENTRIES
++    global RETURN_ENTRIES, PC_PROBE_ENTRIES, LINEAR_ENTRIES
      ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
      src = ap.add_mutually_exclusive_group(required=True)
-@@ -349,7 +392,20 @@ def main():
+@@ -349,7 +438,26 @@ def main():
                      help="Pass --merge-chunks to spu_lifter.py: each run of chunks "
                           "between call targets becomes one C function with gotos "
                           "instead of chunks linked by trampolines.")
@@ -96,9 +142,15 @@ index f8783799..2421d9c9 100644
 +                         "probe (`ila rX, here+8; brsl rY, here+8`) as an entry, "
 +                         "extending the module's code span over functions it "
 +                         "only calls through computed pointers.")
++    ap.add_argument("--linear-entries", action="store_true",
++                    help="Seed the first non-padding instruction after every "
++                         "return (`bi $r0`) as a function entry, up to the "
++                         "module's data tail, so functions reached only through "
++                         "pointers are lifted too.")
      args = ap.parse_args()
 +    RETURN_ENTRIES = args.return_entries
 +    PC_PROBE_ENTRIES = args.pc_probe_entries
++    LINEAR_ENTRIES = args.linear_entries
      OUTDIR  = args.out
      register_c = args.register or os.path.join(OUTDIR, "jobmods_register.c")
  
