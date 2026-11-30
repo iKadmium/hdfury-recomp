@@ -141,13 +141,17 @@ to **02.51**) into native executables, built on
      - Ruled out: Debug build. `windows-x64-release` (runtime optimised; a full
        build takes ~24 min) runs the intro at ~55/s and collapses at the same
        point to 3–4/s.
-     - Open. Leading candidates: (a) raw SPU job throughput once the race view
-       is up (the debug profile showed the five SPU workers ~65% busy in
-       lifted SPU code, ~25% waiting) -- the lifted SPU code may simply be
-       several times slower than a real SPU; (b) per-job scheduling latency
-       in the SPURS HLE (module 203 alone loads ~1,700 times/s in the slow
-       phase, i.e. hundreds of jobs per frame). Next: an exact SPU-side
-       profile (per job module and function) and a jobs-per-second counter.
+     - Ruled out: SPU compute speed. `SPU_PROF=<s>` (local patch 0006)
+       samples every SPU context's pc once a millisecond. In the slow phase
+       the SPU contexts add up to roughly 4 of 6 SPUs busy (mixer ~1, job
+       module 203 most of the rest); the policy-module contexts spend most of
+       their time idle at PM pc 0x9C0, waiting for work. Building the SPU code
+       with AVX2+FMA changed nothing (still 1–3 fps in Debug), and neither did
+       `PS3RECOMP_SPURS_WORKER_WAKE=1`.
+     - So the SPUs are under-fed, not overloaded, while the PPU main thread is
+       100% busy (polling `cellSpursGetWorkloadInfo` in `func_00479C50`, plus
+       game code). Next: find what that loop waits for (which workload, which
+       condition) and the latency from a job being pushed to it running.
      Note: "presents/s" counts handoffs to the window, not distinct game
      frames; the menus feel like 5–10 fps on the user's machine, so a
      game-frame counter is needed too.
