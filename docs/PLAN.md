@@ -67,9 +67,22 @@ to **02.51**) into native executables, built on
      "Language Selection" → "PreFMVConnect" → "Studio Logo" → "EpilepsyWarning",
      checks saves (none) and installs trophies. The Vulkan frame dump is still
      black (guest shaders are off; that's phase 4).
-   - ⏳ 48 `FileSystem::Open FAILED for '...stringtable.xml'`: probably in the
-     unmounted 02.51 patch archives. The patch folder isn't mounted
-     (`g_patchUsrdirPath` is empty), so `data07`/`data08` aren't used.
+   - ✅ The 02.51 patch is mounted. `cellGameBootCheck` reports
+     `CELL_GAME_ATTRIBUTE_PATCH` and `cellGamePatchCheck` succeeds when
+     `<hdd0>/game/BCES00664/PARAM.SFO` has category `GD` (patch 0003), so the
+     game finds and loads `data07`/`data08`.
+   - ✅ The `stringtable.xml` open failures are harmless: none of the 9
+     PSARCs (~11.7k files) contains one; the engine probes for optional
+     overrides.
+   - ✅ **First rendered screen:** with guest shader programs on (now the
+     default), the frame dump shows the Health Warning dialog, correctly drawn
+     and waiting for ⓧ. The main thread runs its frame loop at ~20 fps,
+     waiting on RSX fences each frame. `HDFURY_WATCHDOG=<s>` reports where every
+     guest thread is parked.
+   - ⏳ Input: confirm a controller can get past the warning
+     (`tools/run-windows.sh`; ps3recomp's cellPad uses XInput on Windows).
+   - ⏳ ps3recomp's trophy code writes `gamedata/` relative to the working
+     directory; it should live under the hdd0 root.
    - ⏳ Wws_Job *jobs* (EdgeGeom, LibMP3, LiveRcsBlackBox) are probably still
      untranslated; `lift_jobmods.py --engine-elf` is the likely route.
    - ⏳ Unresolved NIDs: `0x42B23552`, `0xC81CCF8A`, `0xADC0A4B2`, `0x9638F766`.
