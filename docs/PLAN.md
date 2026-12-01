@@ -223,8 +223,26 @@ to **02.51**) into native executables, built on
        `HDFURY_JOBMOD_LIFT_ARGS`, `SPU_IRQ_DEFER`. Lesson: always confirm a
        speed-up on a build whose output is verified correct; 3 repeat runs
        showed little variance, so one run per configuration is enough.
-     - Audit of earlier work (pending): `SPURS_IDLE_PROBE=0`, `--linear-entries`
-       and `--pc-probe-entries` were validated only on the work-dropping build.
+     - ✅ Audit of earlier work, on the corrected build (race fps measured from
+       the race start; the intro's length varies run to run):
+       - `--linear-entries` and `--pc-probe-entries` stay: race 7.3 fps with
+         both, 1.7 without linear entries, 0.5 with `--return-entries` only;
+         the track renders in all.
+       - SPURS admission: the real-kernel rule (default) and the old one both
+         run (7.3 vs 7.6 fps). The default stays, as the hardware does it.
+     - **Bottleneck now: the RSX side, not the SPUs.** `HDFURY_THREAD_CPU=<s>`
+       (per-thread CPU, in `game/main.cpp`): ppu main ~100%, the mixer's
+       `spu job` ~100% (its DSP plugins in the interpreter), an RSX thread
+       70–90%, the five SPURS workers ~55–65% each. `PS3_SAMPLE_MAIN`: 82% of
+       the main thread is `func_004521C4`, the wait for the GCM `ref` to
+       advance -- the game waits on the GPU. `HDFURY_THREAD_RIP=1` on the RSX
+       thread: vertex remap build/hash ~29%, vertex fetch/decode ~18%,
+       `eng_texture_content_hash` ~14%, big-endian f16/f32 compaction ~12%,
+       topology indices/dispatch/FIFO ~16%. Next: cache converted vertex data
+       and texture hashes across draws/frames in the Vulkan backend (phase 4).
+     - `SPU_PROF` sampling during boot changed which screens the game showed
+       (Language Selection; EULA, Update Announcement) in two runs: a timing
+       race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
      - `SPU_LOCKSTEP=1` (one SPU running lifted code at a time) does not work
        here: the game never reaches the main menu, probably because a lifted
        busy-wait never returns to the drain and so never passes the token.
