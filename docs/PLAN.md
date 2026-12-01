@@ -283,11 +283,19 @@ to **02.51**) into native executables, built on
        descriptor pool); a flush submits and moves on, waiting only for the
        next slot's previous submission; readbacks, the engine's sync, the
        present and resource destruction drain all slots.
-       `PS3RECOMP_VK_EB_SLOTS=1` restores the old behaviour. Race 18.9 →
-       20.8 fps; blocked time in submit-and-wait ~700 → ~9 ms per 2 s.
-     - Still synchronous: the engine's guest-reference syncs (each now a
-       drain of every slot), mostly the colour-as-DEPTH16 readback (~37/s),
-       and one drain per present. The colour case is the next lever.
+       `PS3RECOMP_VK_EB_SLOTS=1` restores the old behaviour. Blocked time
+       in submit-and-wait ~700 → ~9 ms per 2 s. **Correction (2026-12-02):
+       no fps gain.** The 18.9 → 20.8 first reported compared runs from two
+       sessions. Back to back, 1 slot vs 3 slots: 14.1 / 12.5, then (order
+       reversed) 12.5 / 11.6. The second run of each pair is slower: the
+       laptop slows over a session (thermal, most likely; intro 116 → ~104
+       presents/s), so only back-to-back pairs in both orders count. Kept
+       as neutral: the freed RSX-thread time isn't the limit, so the race is
+       paced elsewhere (most likely SPU Edge hole fills → RSX → the PPU's
+       GPU-wait loop).
+     - The colour-as-DEPTH16 readback is now rare in the race (one
+       `guest_read` of 0x02110000 in a whole run with
+       `RSX_ENGINE_COHERENCE_LOG=1`), so it is not a lever any more.
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
