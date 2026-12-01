@@ -255,6 +255,27 @@ to **02.51**) into native executables, built on
        and draw-time ring pressure. Next: do those conversions on the GPU
        (blit/compute) instead of reading back; then make flushes wait only
        when a ring is about to be reused.
+     - Breakdown of the engine readbacks (per 2 s in the race): ~74 colour
+       render targets (~8.5 Kpx each) sampled as texture format 0x92
+       (DEPTH16), ~70 depth surfaces (~2.7 Kpx each) sampled as textures, no
+       NV3089 blits. Both are DEPTH16 sampling. The Vulkan backend has a
+       colour `surface_view` but no depth equivalent and no compute
+       pipelines, so a GPU path needs: a depth-aspect view of a depth surface
+       sampled with RSX depth-texture semantics (and shadow compare), and a
+       reinterpretation of an RGBA8 target as 16-bit depth (GPU copy via a
+       buffer, or a decode in the shader).
+     - Done (patch 0010): the depth case. The engine already had a GPU path
+       for it (`eng_zdepth_as_color`), but only Metal implemented the
+       backend's `depth_as_color`. The Vulkan one copies the Z16 target's
+       depth (D32_SFLOAT on this device) into an R32_SFLOAT colour image on
+       the GPU, in command order inside the draw batch, refilled per depth
+       target; `surface_view` samples it. Not bit-exact (the contract's
+       round(depth*0xFFFF)/0xFFFF vs the depth itself, within 1/131070).
+       `PS3RECOMP_VK_DEPTH_AS_COLOR=0` turns it off. Race 11.2 → **18.9 fps**
+       (11–40), intro ~115, rendering correct.
+     - Left: the colour case, a 32x32 RGBA8 target at 0x02110000 sampled as
+       linear DEPTH16 (texture 0xB2, pitch 512): two 16-bit texels per pixel
+       from its byte pairs. Needs a shader pass (none exists yet).
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
