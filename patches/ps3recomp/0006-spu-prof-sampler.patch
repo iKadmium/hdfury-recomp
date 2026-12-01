@@ -1,17 +1,19 @@
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
-@@ -159,8 +159,10 @@
+@@ -159,8 +159,12 @@
      spu_task_launch_check_inline(ctx, (void*)fn, recent);
  }
  
 +void spu_prof_note(spu_context* ctx);   /* SPU_PROF sampler, end of file */
++extern int g_spu_diff;                  /* SPU_DIFF check, end of file */
++static int spu_diff_parse(void);
  void spu_drain_hop(spu_context* ctx, void (*fn)(spu_context*))
  {
 +    spu_prof_note(ctx);
      spu_drain_hop_inline(ctx, fn, &t_recent);
  }
  
-@@ -544,6 +546,7 @@
+@@ -544,6 +548,7 @@
  void spu_drain_call(spu_context* ctx, uint32_t return_pc)
  {
      if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
@@ -19,7 +21,19 @@
      spu_depth_guard_check(ctx);
      /* On the way out, the enclosing drain's return pc is the innermost one
       * again. It used to be 0 until that drain's next step re-set it, and with
-@@ -649,3 +652,100 @@
+@@ -628,7 +633,10 @@
+                     continue;
+                 }
+             }
+-            fn(ctx);
++            if (__builtin_expect(g_spu_diff != 0, 0) && (g_spu_diff > 0 || (g_spu_diff = spu_diff_parse()) > 0)) {
++                extern void spu_diff_run(spu_context*, void (*)(spu_context*));
++                spu_diff_run(ctx, fn);
++            } else fn(ctx);
+         }
+         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+             SPU_DRAIN_POP_IRQ();
+@@ -658,3 +666,191 @@
      }
  #undef SPU_DRAIN_POP_IRQ
  }
@@ -120,3 +134,94 @@
 + * GetThreadContext. SPU_PROF is ignored there. */
 +void spu_prof_note(spu_context* ctx) { (void)ctx; }
 +#endif
++
++/* ===========================================================================
++ * SPU_DIFF=<image>:<lo>-<hi> (hdfury-recomp local patch): differential check of
++ * lifted code against the interpreter. Needs PS3_SPU_DIRECT=0, so every lifted
++ * chunk returns to the drain. For a chunk that starts in [lo, hi) of <image>
++ * (the owner: resident job module, else the context's image), the context is
++ * snapshotted, the lifted chunk runs, then the snapshot is replayed in the
++ * interpreter up to the pc the chunk ended at, and registers and local store
++ * are compared. Chunks whose straight-line span contains a channel op, stop,
++ * call or interrupt return are skipped (replaying them would repeat DMA or
++ * atomics). Mismatches are logged (first 40), with a summary every 2000
++ * checks. Compare with exact floats on both sides (HDFURY_SPU_FAST_FLOAT=OFF).
++ * ========================================================================= */
++int g_spu_diff = -1;
++static int s_diff_img; static uint32_t s_diff_lo, s_diff_hi;
++static volatile long s_diff_checked, s_diff_bad, s_diff_skipped;
++static int spu_diff_parse(void)
++{
++    const char* e = getenv("SPU_DIFF");
++    if (!e || sscanf(e, "%d:%x-%x", &s_diff_img, &s_diff_lo, &s_diff_hi) != 3) return 0;
++    fprintf(stderr, "[spu-diff] img=%d range 0x%05X-0x%05X\n", s_diff_img, s_diff_lo, s_diff_hi);
++    return 1;
++}
++static int spu_diff_clean_span(const spu_context* c, uint32_t lo, uint32_t hi)
++{
++    if (hi <= lo || hi - lo > 0x800) return 0;
++    for (uint32_t a = lo; a < hi; a += 4) {
++        const uint8_t* p = c->ls + (a & SPU_LS_MASK);
++        const uint32_t w = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++        const uint32_t op11 = w >> 21, op9 = w >> 23;
++        if (op11 == 0x00D || op11 == 0x10D || op11 == 0x00F || op11 == 0x000 || op11 == 0x140 ||
++            op11 == 0x1A9 || op11 == 0x1AA || op11 == 0x1A8 || op9 == 0x066 || op9 == 0x062)
++            return 0;
++    }
++    return 1;
++}
++void spu_diff_run(spu_context* ctx, void (*fn)(spu_context*))
++{
++    const uint32_t start = ctx->pc & SPU_LS_MASK;
++    int owner = ctx->image_id;
++    for (unsigned s = 0; s < 4; s++)
++        if (ctx->resident_code[s].image_id && start >= ctx->resident_code[s].lsa &&
++            start - ctx->resident_code[s].lsa < ctx->resident_code[s].size)
++            owner = ctx->resident_code[s].image_id;
++    if (owner != s_diff_img || start < s_diff_lo || start >= s_diff_hi) { fn(ctx); return; }
++    spu_context* snap = (spu_context*)malloc(sizeof(spu_context));
++    if (!snap) { fn(ctx); return; }
++    memcpy(snap, ctx, sizeof(spu_context));
++    fn(ctx);
++    const uint32_t end = ctx->pc & SPU_LS_MASK;
++    if (!spu_diff_clean_span(snap, start, end)) {
++        __atomic_add_fetch(&s_diff_skipped, 1, __ATOMIC_RELAXED);
++        /* Name each distinct unverified chunk once. */
++        static uint32_t seen[128]; static volatile long nseen;
++        int known = 0; long ns = nseen;
++        for (long i = 0; i < ns && i < 128; i++) if (seen[i] == (start << 16 ^ end)) known = 1;
++        if (!known && ns < 128) { seen[ns] = start << 16 ^ end; nseen = ns + 1;
++            fprintf(stderr, "[spu-diff] unverified chunk 0x%05X->0x%05X\n", start, end); }
++        free(snap); return;
++    }
++    if (snap->ls == ctx->ls_store) snap->ls = snap->ls_store;
++    else { free(snap); __atomic_add_fetch(&s_diff_skipped, 1, __ATOMIC_RELAXED); return; }   /* LS in guest memory: cannot replay */
++    /* The interpreter rejoins lifted code wherever a lookup finds it: hide the
++     * resident module and the lookup cache identity so it steps the chunk. */
++    for (unsigned s = 0; s < 4; s++) snap->resident_code[s].image_id = 0;
++    snap->dcache_id = 0;
++    spu_interp_run_until(snap, start, end);
++    const long n = __atomic_add_fetch(&s_diff_checked, 1, __ATOMIC_RELAXED);
++    int bad = 0;
++    char regs[256]; int rl = 0; regs[0] = 0;
++    for (int r = 0; r < 128; r++)
++        if (memcmp(&snap->gpr[r], &ctx->gpr[r], sizeof(u128))) {
++            if (!bad && rl < 200) rl += snprintf(regs + rl, sizeof regs - rl, " r%d lifted=%08X_%08X interp=%08X_%08X",
++                    r, ctx->gpr[r]._u32[0], ctx->gpr[r]._u32[1], snap->gpr[r]._u32[0], snap->gpr[r]._u32[1]);
++            else if (rl < 200) rl += snprintf(regs + rl, sizeof regs - rl, " r%d", r);
++            bad = 1;
++        }
++    long ls_lo = -1, ls_hi = -1;
++    for (long i = 0; i < SPU_LS_SIZE; i += 16)
++        if (memcmp(snap->ls_store + i, ctx->ls_store + i, 16)) { if (ls_lo < 0) ls_lo = i; ls_hi = i + 16; }
++    if (ls_lo >= 0) bad = 1;
++    if (bad || (snap->pc & SPU_LS_MASK) != end) {
++        const long b = __atomic_add_fetch(&s_diff_bad, 1, __ATOMIC_RELAXED);
++        if (b <= 40)
++            fprintf(stderr, "[spu-diff] MISMATCH chunk 0x%05X->0x%05X (interp ended 0x%05X):%s%s ls[0x%05lX..0x%05lX)\n",
++                    start, end, snap->pc & SPU_LS_MASK, regs, ls_lo >= 0 ? " LS differs" : "", ls_lo, ls_hi);
++    }
++    if (n % 2000 == 0)
++        fprintf(stderr, "[spu-diff] %ld checked, %ld mismatched, %ld skipped\n", n, (long)s_diff_bad, (long)s_diff_skipped);
++    free(snap);
++}
