@@ -276,6 +276,17 @@ to **02.51**) into native executables, built on
      - Left: the colour case, a 32x32 RGBA8 target at 0x02110000 sampled as
        linear DEPTH16 (texture 0xB2, pitch 512): two 16-bit texels per pixel
        from its byte pairs. Needs a shader pass (none exists yet).
+     - Done (patch 0011): batches in flight. The RSX thread spent 30–44% of
+       wall time blocked in `vkWaitForFences`, nearly all routine batch
+       flushes (~80/s). Three slots (own command buffer, fence, rings,
+       descriptor pool); a flush submits and moves on, waiting only for the
+       next slot's previous submission; readbacks, the engine's sync, the
+       present and resource destruction drain all slots.
+       `PS3RECOMP_VK_EB_SLOTS=1` restores the old behaviour. Race 18.9 →
+       20.8 fps; blocked time in submit-and-wait ~700 → ~9 ms per 2 s.
+     - Still synchronous: the engine's guest-reference syncs (each now a
+       drain of every slot), mostly the colour-as-DEPTH16 readback (~37/s),
+       and one drain per present. The colour case is the next lever.
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
