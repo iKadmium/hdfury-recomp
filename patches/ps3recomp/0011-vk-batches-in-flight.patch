@@ -1,0 +1,248 @@
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -513,13 +513,15 @@
+ static int vk_eb_active(void);       /* batching decided on and on */
+ static u32 vk_eb_max(void);
+ static void vk_eb_recorded(void);   /* one more command in the open batch */
++static void vk_eb_drain(void);      /* flush and wait for every batch in flight */
++static void vk_eb_wait_inflight(void); /* wait for submitted batches, no flush */
+ static void vk_eb_release(void);    /* engine shutdown: rings and pool */
+ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
+                         u32 rows, u32 row_bytes);   /* -2: not batched, do it the old way */
+ 
+ static void vk_destroy_image(vk_image* im)
+ {
+-    if (s_eb_pending) vk_eng_flush();
++    vk_eb_drain();                   /* a batch in flight may still use it */
+     /* Never under a present's copy that may still read it. */
+     if (im->img) vk_present_wait_gpu();
+     if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
+@@ -582,7 +584,7 @@
+ 
+ static void vk_destroy_buffer(vk_buffer* b)
+ {
+-    if (s_eb_pending) vk_eng_flush();
++    vk_eb_drain();                   /* a batch in flight may still use it */
+     if (b->ptr) pvkUnmapMemory(s_vk.device, b->mem);
+     if (b->buf) pvkDestroyBuffer(s_vk.device, b->buf, NULL);
+     if (b->mem) pvkFreeMemory(s_vk.device, b->mem, NULL);
+@@ -657,6 +659,9 @@
+ 
+ static int vk_submit_and_wait(void)
+ {
++    /* Whoever waits for this submission also expects everything before it
++     * to be finished (readbacks read memory earlier batches wrote). */
++    vk_eb_wait_inflight();
+     VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
+     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
+@@ -2767,8 +2772,8 @@
+ 
+ static void vk_eng_submit_and_wait(void* user, u32 reason)
+ {
+-    (void)user; (void)reason;      /* every other submission has already completed */
+-    if (s_eb_pending) vk_eng_flush();
++    (void)user; (void)reason;
++    vk_eb_drain();                  /* the engine expects every submission completed */
+ }
+ 
+ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+@@ -3201,7 +3206,7 @@
+         s_g.draws = 0;
+         return;
+     }
+-    if (s_eb_pending) vk_eng_flush();   /* the present records on its own buffer */
++    vk_eb_drain();                      /* the present records on its own buffer */
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     pthread_mutex_lock(&s_vk.present_mu);
+     VkCommandBuffer cb = vk_present_record_begin();
+@@ -4373,6 +4378,22 @@
+     VkDescriptorPool pool;
+     u32              sets;
+     unsigned long long draws, flushes;
++    /* Frames in flight (hdfury-recomp local patch): the batch above is the
++     * current slot's. A flush submits it without waiting and moves to the
++     * next slot, waiting only for that slot's previous submission. Work that
++     * needs the GPU finished (readbacks, the engine's own sync, destroying
++     * anything a batch may use, the present) drains every slot first.
++     * PS3RECOMP_VK_EB_SLOTS=1 keeps the old submit-and-wait per flush. */
++    u32              nslots, cur;
++    VkDeviceSize     vb_cap, ib_cap, ub_cap, sb_cap;
++    VkCommandBuffer  base_cmd;
++    struct {
++        vk_buffer        vb, ib, ub, sb;
++        VkDescriptorPool pool;
++        VkCommandBuffer  cmd;
++        VkFence          fence;
++        int              busy;
++    } slot[4];
+ } s_eb = { .on = -1 };
+ 
+ static int vk_eb_on(void)
+@@ -4394,15 +4415,36 @@
+     };
+     VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                        .maxSets = VK_EB_MAX_SETS, .poolSizeCount = 3, .pPoolSizes = ps };
+-    if (vk_create_host_buffer(&s_eb.vb, VK_EB_VB_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) || !s_eb.vb.coherent ||
+-        vk_create_host_buffer(&s_eb.ib, VK_EB_IB_BYTES, VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !s_eb.ib.coherent ||
+-        vk_create_host_buffer(&s_eb.ub, VK_EB_UB_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_eb.ub.coherent ||
+-        vk_create_host_buffer(&s_eb.sb, VK_EB_SB_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !s_eb.sb.coherent ||
+-        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_eb.pool) != VK_SUCCESS) {
+-        VK_LOG("draw batching: no host-coherent ring memory, staying off\n");
+-        return 0;
++    const char* ns = getenv("PS3RECOMP_VK_EB_SLOTS");
++    s_eb.nslots = ns && atoi(ns) > 0 ? (u32)atoi(ns) : 3u;
++    if (s_eb.nslots > 4) s_eb.nslots = 4;
++    /* The rings are split between the slots (texture staging keeps 32 MB). */
++    s_eb.vb_cap = VK_EB_VB_BYTES / s_eb.nslots;
++    s_eb.ib_cap = VK_EB_IB_BYTES / s_eb.nslots;
++    s_eb.ub_cap = VK_EB_UB_BYTES / s_eb.nslots;
++    s_eb.sb_cap = VK_EB_SB_BYTES / s_eb.nslots < (32u << 20) ? (32u << 20) : VK_EB_SB_BYTES / s_eb.nslots;
++    s_eb.base_cmd = s_vk.cmd;
++    for (u32 k = 0; k < s_eb.nslots; k++) {
++        VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++                                            .commandPool = s_vk.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++                                            .commandBufferCount = 1 };
++        VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++        if (vk_create_host_buffer(&s_eb.slot[k].vb, s_eb.vb_cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) || !s_eb.slot[k].vb.coherent ||
++            vk_create_host_buffer(&s_eb.slot[k].ib, s_eb.ib_cap, VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !s_eb.slot[k].ib.coherent ||
++            vk_create_host_buffer(&s_eb.slot[k].ub, s_eb.ub_cap, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_eb.slot[k].ub.coherent ||
++            vk_create_host_buffer(&s_eb.slot[k].sb, s_eb.sb_cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !s_eb.slot[k].sb.coherent ||
++            pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_eb.slot[k].pool) != VK_SUCCESS ||
++            (k > 0 && pvkAllocateCommandBuffers(s_vk.device, &cai, &s_eb.slot[k].cmd) != VK_SUCCESS) ||
++            pvkCreateFence(s_vk.device, &fci, NULL, &s_eb.slot[k].fence) != VK_SUCCESS) {
++            VK_LOG("draw batching: no host-coherent ring memory, staying off\n");
++            return 0;
++        }
++        if (k == 0) s_eb.slot[0].cmd = s_vk.cmd;     /* slot 0 records on the existing buffer */
+     }
+-    VK_LOG("draw batching: on (up to %u draws per submission)\n", s_eb.max_draws);
++    s_eb.cur = 0;
++    s_eb.vb = s_eb.slot[0].vb; s_eb.ib = s_eb.slot[0].ib; s_eb.ub = s_eb.slot[0].ub; s_eb.sb = s_eb.slot[0].sb;
++    s_eb.pool = s_eb.slot[0].pool;
++    VK_LOG("draw batching: on (up to %u draws per submission, %u in flight)\n", s_eb.max_draws, s_eb.nslots);
+     s_eb.on = 1;
+     return 1;
+ }
+@@ -4411,12 +4453,17 @@
+  * decides again. Also frees what a failed vk_eb_on had already created. */
+ static void vk_eb_release(void)
+ {
+-    if (s_eb_pending) vk_eng_flush();
+-    vk_destroy_buffer(&s_eb.vb);
+-    vk_destroy_buffer(&s_eb.ib);
+-    vk_destroy_buffer(&s_eb.ub);
+-    vk_destroy_buffer(&s_eb.sb);
+-    if (s_eb.pool) pvkDestroyDescriptorPool(s_vk.device, s_eb.pool, NULL);
++    vk_eb_drain();
++    for (u32 k = 0; k < 4; k++) {
++        vk_destroy_buffer(&s_eb.slot[k].vb);
++        vk_destroy_buffer(&s_eb.slot[k].ib);
++        vk_destroy_buffer(&s_eb.slot[k].ub);
++        vk_destroy_buffer(&s_eb.slot[k].sb);
++        if (s_eb.slot[k].pool) pvkDestroyDescriptorPool(s_vk.device, s_eb.slot[k].pool, NULL);
++        if (s_eb.slot[k].fence) pvkDestroyFence(s_vk.device, s_eb.slot[k].fence, NULL);
++        /* Slot command buffers go with the pool at shutdown. */
++    }
++    if (s_eb.base_cmd) s_vk.cmd = s_eb.base_cmd;
+     memset(&s_eb, 0, sizeof s_eb);
+     s_eb.on = -1;
+ }
+@@ -4437,11 +4484,11 @@
+ {
+     if (!vk_eb_active()) return -2;
+     const VkDeviceSize bytes = (VkDeviceSize)tight * rows;
+-    if (!bytes || bytes > VK_EB_SB_BYTES) return -2;
+-    VkDeviceSize off = vk_eb_take(&s_eb.sb_head, VK_EB_SB_BYTES, bytes, 16u);
++    if (!bytes || bytes > s_eb.sb_cap) return -2;
++    VkDeviceSize off = vk_eb_take(&s_eb.sb_head, s_eb.sb_cap, bytes, 16u);
+     if (off == (VkDeviceSize)-1) {
+         vk_eng_flush();
+-        off = vk_eb_take(&s_eb.sb_head, VK_EB_SB_BYTES, bytes, 16u);
++        off = vk_eb_take(&s_eb.sb_head, s_eb.sb_cap, bytes, 16u);
+         if (off == (VkDeviceSize)-1) return -2;
+     }
+     for (u32 y = 0; y < rows; y++)
+@@ -4455,10 +4502,58 @@
+     return 0;
+ }
+ 
++/* Switch to slot k: wait for its previous submission, then start its rings
++ * and descriptor pool afresh and record on its command buffer. */
++static void vk_eb_enter_slot(u32 k)
++{
++    if (s_eb.slot[k].busy) {
++        pvkWaitForFences(s_vk.device, 1, &s_eb.slot[k].fence, VK_TRUE, UINT64_MAX);
++        s_eb.slot[k].busy = 0;
++    }
++    s_eb.cur = k;
++    s_eb.vb = s_eb.slot[k].vb; s_eb.ib = s_eb.slot[k].ib; s_eb.ub = s_eb.slot[k].ub; s_eb.sb = s_eb.slot[k].sb;
++    s_eb.pool = s_eb.slot[k].pool;
++    s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
++    pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0);
++    s_eb.sets = 0;
++    s_vk.cmd = s_eb.slot[k].cmd;
++}
++
++/* Wait for every submitted batch (the open one is not submitted). */
++static void vk_eb_wait_inflight(void)
++{
++    if (s_eb.on != 1 || s_eb.nslots <= 1) return;
++    for (u32 k = 0; k < s_eb.nslots; k++)
++        if (s_eb.slot[k].busy) {
++            pvkWaitForFences(s_vk.device, 1, &s_eb.slot[k].fence, VK_TRUE, UINT64_MAX);
++            s_eb.slot[k].busy = 0;
++        }
++}
++
++/* Submit the open batch and every earlier one, and wait for all of them. */
++static void vk_eb_drain(void)
++{
++    if (s_eb_pending) vk_eng_flush();
++    vk_eb_wait_inflight();
++}
++
+ static void vk_eng_flush(void)
+ {
+     if (!s_eb_pending) return;
+     s_eb_pending = 0;               /* first: the submit below must not re-enter */
++    if (s_eb.on == 1 && s_eb.nslots > 1) {
++        const u32 k = s_eb.cur;
++        if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) return;
++        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++                            .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
++        pvkResetFences(s_vk.device, 1, &s_eb.slot[k].fence);
++        if (vk_queue_submit(&si, s_eb.slot[k].fence) != VK_SUCCESS) return;
++        s_eb.slot[k].busy = 1;
++        vk_eb_enter_slot((k + 1) % s_eb.nslots);
++        if ((++s_eb.flushes & 0x3FFFu) == 0)
++            VK_LOG("draw batching: %llu draws in %llu submissions\n", s_eb.draws, s_eb.flushes);
++        return;
++    }
+     vk_submit_and_wait();
+     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
+     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
+@@ -4575,7 +4670,7 @@
+     VkDeviceSize voff = 0, ioff = 0;
+     VkDescriptorSet set = VK_NULL_HANDLE;
+     const u32 vsb = s_e2.vs_bytes ? s_e2.vs_bytes : 16u, psb = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
+-    int batched = vk_eb_on() && vbytes <= VK_EB_VB_BYTES && ibytes <= VK_EB_IB_BYTES;
++    int batched = vk_eb_on() && vbytes <= s_eb.vb_cap && ibytes <= s_eb.ib_cap;
+     /* The unbound-unit dummies are made on first use, which submits and may
+      * flush a batch: before any slice, and before either path records. */
+     if (P->cube_mask && !vk_eng_dummy_cube_view()) return;
+@@ -4585,10 +4680,10 @@
+          * batch (which empties them all) and the draw takes its slices again. */
+         for (int tries = 0; tries < 2; tries++) {
+             VkDeviceSize vh = s_eb.vb_head, ih = s_eb.ib_head, uh = s_eb.ub_head;
+-            voff = vk_eb_take(&vh, VK_EB_VB_BYTES, vbytes, 16u);
+-            ioff = ibytes ? vk_eb_take(&ih, VK_EB_IB_BYTES, ibytes, 16u) : 0;
+-            const VkDeviceSize uvs = vk_eb_take(&uh, VK_EB_UB_BYTES, vsb, s_eb.ub_align);
+-            const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align);
++            voff = vk_eb_take(&vh, s_eb.vb_cap, vbytes, 16u);
++            ioff = ibytes ? vk_eb_take(&ih, s_eb.ib_cap, ibytes, 16u) : 0;
++            const VkDeviceSize uvs = vk_eb_take(&uh, s_eb.ub_cap, vsb, s_eb.ub_align);
++            const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, s_eb.ub_cap, psb, s_eb.ub_align);
+             if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1 &&
+                 s_eb.sets < VK_EB_MAX_SETS) {
+                 VkDescriptorSetLayout lay = P->cube_mask ? s_e2.split_layout : s_g.set_layout;
