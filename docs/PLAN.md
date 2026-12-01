@@ -255,6 +255,15 @@ to **02.51**) into native executables, built on
        and draw-time ring pressure. Next: do those conversions on the GPU
        (blit/compute) instead of reading back; then make flushes wait only
        when a ring is about to be reused.
+     - Breakdown of the engine readbacks (per 2 s in the race): ~74 colour
+       render targets (~8.5 Kpx each) sampled as texture format 0x92
+       (DEPTH16), ~70 depth surfaces (~2.7 Kpx each) sampled as textures, no
+       NV3089 blits. Both are DEPTH16 sampling. The Vulkan backend has a
+       colour `surface_view` but no depth equivalent and no compute
+       pipelines, so a GPU path needs: a depth-aspect view of a depth surface
+       sampled with RSX depth-texture semantics (and shadow compare), and a
+       reinterpretation of an RGBA8 target as 16-bit depth (GPU copy via a
+       buffer, or a decode in the shader).
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
