@@ -240,6 +240,21 @@ to **02.51**) into native executables, built on
        `eng_texture_content_hash` ~14%, big-endian f16/f32 compaction ~12%,
        topology indices/dispatch/FIFO ~16%. Next: cache converted vertex data
        and texture hashes across draws/frames in the Vulkan backend (phase 4).
+     - Done: patch 0009 (contiguous-range vertex remap, 4-lane texture hash)
+       took those out of the RSX thread's profile, but the frame rate did not
+       move: the thread was mostly in win32u/ntdll/amdvlk64, i.e. waiting on
+       the GPU. ps3recomp batches Vulkan draws only with `VK_DRAW_BATCH=1`;
+       without it every draw, clear and texture upload was a submit plus a
+       wait. Now on by default (`game/main.cpp`): race 7.3 → 8–15 fps,
+       intro ~55 → ~100.
+     - Remaining GPU round trips (each a full `vkWaitForFences`), measured
+       per 2 s in the race: ~100 engine syncs (`submit_and_wait` from
+       `rsx_draw_engine_guest_read`: render targets read back to guest memory
+       when sampled with a reinterpreted format, NV3089 blits from a render
+       target, depth sampled as a texture), ~20 each at batch start, present
+       and draw-time ring pressure. Next: do those conversions on the GPU
+       (blit/compute) instead of reading back; then make flushes wait only
+       when a ring is about to be reused.
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.

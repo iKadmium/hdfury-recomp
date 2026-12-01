@@ -1,0 +1,141 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index f8a97a62..045ee40b 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1443,13 +1443,27 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
+     if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
+     const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
+     if (!src) { *readable = 0; return 0; }
+-    u64 hash = 1469598103934665603ull;
++    /* Four independent FNV-style lanes over 32 bytes at a time (one lane's
++     * multiply chain made the single-lane loop latency-bound at ~1 byte per
++     * cycle), folded together at the end. Still only a mutation detector.
++     * (hdfury-recomp local patch.) */
++    u64 h0 = 1469598103934665603ull, h1 = h0 ^ 0x9E3779B97F4A7C15ull,
++        h2 = h0 ^ 0xC2B2AE3D27D4EB4Full, h3 = h0 ^ 0x165667B19E3779F9ull;
+     u32 i = 0;
++    for (; i + 32 <= span; i += 32) {
++        u64 w0, w1, w2, w3;
++        memcpy(&w0, src + i, 8); memcpy(&w1, src + i + 8, 8);
++        memcpy(&w2, src + i + 16, 8); memcpy(&w3, src + i + 24, 8);
++        h0 = (h0 ^ w0) * 1099511628211ull;
++        h1 = (h1 ^ w1) * 1099511628211ull;
++        h2 = (h2 ^ w2) * 1099511628211ull;
++        h3 = (h3 ^ w3) * 1099511628211ull;
++    }
++    u64 hash = (h0 ^ (h1 * 31u)) ^ ((h2 * 961u) ^ (h3 * 29791u));
+     for (; i + 8 <= span; i += 8) {
+         u64 word;
+         memcpy(&word, src + i, sizeof(word));
+-        hash ^= word;
+-        hash *= 1099511628211ull;
++        hash = (hash ^ word) * 1099511628211ull;
+     }
+     for (; i < span; i++) { hash ^= src[i]; hash *= 1099511628211ull; }
+     *readable = 1;
+@@ -1490,6 +1504,8 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
+  * hashes of a scene's textures spread over the frames instead of landing on
+  * the same one. */
+ static int s_texhash_full_always;
++/* PS3RECOMP_ENG_REMAP_RANGE=0: never take the contiguous-range remap (A/B). */
++static int s_remap_range_off;
+ static int eng_texture_full_rehash(u32 span, u32 last_full_frame)
+ {
+     return s_texhash_full_always || span <= ENG_TEXHASH_SMALL ||
+@@ -2825,7 +2841,14 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+      * it arrived, so collapsing duplicates would reorder it. */
+     if (allow_remap && dc.n_refs > 1) {
+         u32 unique = dc.n_refs;
+-        if (rsx_vertex_remap_build(&dc.ref_remap, dc.refs, dc.n_refs, &unique)) {
++        /* A compact range decodes in order with no hash table (local patch);
++         * its refs no longer match the occurrence order, so the draw is
++         * always rebuilt through the occurrence map. */
++        if (!s_remap_range_off &&
++            rsx_vertex_remap_range(&dc.ref_remap, dc.refs, dc.n_refs, &unique)) {
++            dc.refs_remapped = 1;
++            dc.n_refs = unique;
++        } else if (rsx_vertex_remap_build(&dc.ref_remap, dc.refs, dc.n_refs, &unique)) {
+             dc.refs_remapped = unique < dc.n_refs;
+             dc.n_refs = unique;
+         }
+@@ -4110,6 +4133,8 @@ int rsx_draw_engine_init(u32 width, u32 height)
+     g.height = height ? height : 720;
+     { const char* e = getenv("PS3RECOMP_ENG_TEXHASH_FULL");
+       s_texhash_full_always = e && *e && strcmp(e, "0") != 0; }
++    { const char* e = getenv("PS3RECOMP_ENG_REMAP_RANGE");
++      s_remap_range_off = e && strcmp(e, "0") == 0; }
+     { const char* e = getenv("PS3RECOMP_ENG_DEPTH_VIA_GUEST");
+       s_depth_via_guest = e && *e && strcmp(e, "0") != 0; }
+     { const char* e = getenv("PS3RECOMP_RSX_TARGET_CHURN");
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+index 0695bb93..1b2a480f 100644
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -488,6 +488,50 @@ int rsx_vertex_remap_build(
+     return 1;
+ }
+ 
++/* The contiguous-range remap (hdfury-recomp local patch). When every
++ * reference shares one base index and the referenced vertex ids span no more
++ * vertices than there are references, decode the span [min, max] in order and
++ * map each occurrence to id - min: linear, no hash table. Indexed geometry
++ * (Edge output, most meshes) references a compact vertex range, so the span is
++ * about the unique set. Returns 0 (refs untouched) when that does not hold; the
++ * caller then uses rsx_vertex_remap_build. On success the refs are the span
++ * in order, so the draw must go through the occurrence map (an index buffer). */
++int rsx_vertex_remap_range(
++    rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
++    u32* unique_count)
++{
++    if (!remap || !refs || !unique_count || count < 2)
++        return 0;
++    const u32 base = refs[0].base_index;
++    u32 lo = refs[0].vertex_id, hi = lo;
++    for (u32 i = 1; i < count; i++) {
++        if (refs[i].base_index != base)
++            return 0;
++        const u32 v = refs[i].vertex_id;
++        if (v < lo) lo = v;
++        if (v > hi) hi = v;
++    }
++    const u64 span = (u64)hi - lo + 1u;
++    if (span > count)
++        return 0;
++    if (count > remap->occurrence_capacity) {
++        u32* occurrences = (u32*)realloc(
++            remap->occurrence_to_unique, (size_t)count * sizeof(u32));
++        if (!occurrences)
++            return 0;
++        remap->occurrence_to_unique = occurrences;
++        remap->occurrence_capacity = count;
++    }
++    for (u32 i = 0; i < count; i++)
++        remap->occurrence_to_unique[i] = refs[i].vertex_id - lo;
++    for (u32 i = 0; i < (u32)span; i++) {
++        refs[i].vertex_id = lo + i;
++        refs[i].base_index = base;
++    }
++    *unique_count = (u32)span;
++    return 1;
++}
++
+ u32 rsx_vertex_remap_index(
+     const rsx_vertex_remap* remap, u32 occurrence)
+ {
+diff --git a/libs/video/rsx_vertex_compact.h b/libs/video/rsx_vertex_compact.h
+index fe3e1948..248d54db 100644
+--- a/libs/video/rsx_vertex_compact.h
++++ b/libs/video/rsx_vertex_compact.h
+@@ -136,6 +136,12 @@ int rsx_vertex_remap_build(
+     rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
+     u32* unique_count);
+ 
++/* Contiguous-range alternative to rsx_vertex_remap_build: 0 when the refs do
++ * not form a compact range under one base index (see the definition). */
++int rsx_vertex_remap_range(
++    rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
++    u32* unique_count);
++
+ u32 rsx_vertex_remap_index(
+     const rsx_vertex_remap* remap, u32 occurrence);
+ 

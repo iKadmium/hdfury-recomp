@@ -516,18 +516,34 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                 if (r.name.rfind("ppu", 0) != 0 && r.name.rfind("spu", 0) != 0 && r.name.rfind("spurs", 0) != 0) { pick = &r; break; }
             HANDLE th = pick ? OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, pick->tid) : NULL;
             if (th) {
-                const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+                const HMODULE self = GetModuleHandleA(NULL);
+                const uintptr_t base = (uintptr_t)self;
                 std::map<unsigned long long, unsigned> hist;
+                std::map<std::string, unsigned> mods;   /* samples outside the exe, by module */
                 for (int k = 0; k < 2000; k++) {
+                    DWORD64 rip = 0;
                     if (SuspendThread(th) != (DWORD)-1) {
                         CONTEXT cx; memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_CONTROL;
-                        if (GetThreadContext(th, &cx)) hist[(unsigned long long)(cx.Rip - base)]++;
+                        if (GetThreadContext(th, &cx)) rip = cx.Rip;
                         ResumeThread(th);
+                    }
+                    if (rip) {
+                        HMODULE m = NULL;
+                        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                           (LPCSTR)(uintptr_t)rip, &m);
+                        if (m == self) hist[(unsigned long long)(rip - base)]++;
+                        else {
+                            char path[MAX_PATH] = "?";
+                            if (m) GetModuleFileNameA(m, path, sizeof path);
+                            const char* slash = strrchr(path, '\\');
+                            mods[slash ? slash + 1 : path]++;
+                        }
                     }
                     Sleep(1);
                 }
                 CloseHandle(th);
                 fprintf(stderr, "[thread-rip] tid %lu (%s):\n", (unsigned long)pick->tid, pick->name.empty() ? "unnamed" : pick->name.c_str());
+                for (auto& kv : mods) fprintf(stderr, "[thread-mod] %-28s %u\n", kv.first.c_str(), kv.second);
                 for (auto& kv : hist) if (kv.second >= 3) fprintf(stderr, "[thread-rip] %llx %u\n", kv.first, kv.second);
             }
         }
@@ -614,6 +630,12 @@ int main(int argc, char** argv)
      * hole, the PPU waited for a reference value behind it, and the game froze.
      * (The game runs that race flawlessly on RPCS3-based emulators.) */
     if (!getenv("SPURS_IDLE_PROBE")) set_env("SPURS_IDLE_PROBE", "0");
+    /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
+     * every draw, clear and texture upload was its own submission followed by
+     * a wait for the GPU: in the race the game waited on the RSX, which waited
+     * on the GPU, and the race ran at ~7 fps. On, ~18 draws share a submission
+     * and the race runs at 8-15 fps (intro ~55 -> ~100). */
+    if (!getenv("VK_DRAW_BATCH")) set_env("VK_DRAW_BATCH", "1");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")
