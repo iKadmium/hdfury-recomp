@@ -4,6 +4,8 @@
 # save (data/hdd0), so the boot goes straight to the main menu; the default
 # selections take Main Menu -> Campaign -> ... -> InGame.
 #   tools/drive-to-race.sh [seconds to keep running after InGame]  (default 60)
+# In the race it taps CROSS to start and then holds it (accelerate);
+# DRIVE_RACE_INPUT=0 leaves the pad alone.
 # PRESET=<preset> picks the build (default windows-x64-debug).
 # Extra runtime diagnostics can be passed in the environment. Log:
 # out/<preset>/race.log
@@ -34,6 +36,21 @@ while kill -0 "$PID" 2>/dev/null && [ $SECONDS -lt $deadline ]; do
     esac
 done
 echo "[drive] in game; running ${AFTER}s more"
-sleep "$AFTER"
+# The race waits for CROSS once the track has loaded, and CROSS is also the
+# accelerator: tap it to start, then keep it held. DRIVE_RACE_INPUT=0 leaves
+# the pad alone (the race then sits at its start screen).
+end=$((SECONDS + AFTER))
+if [ "${DRIVE_RACE_INPUT:-1}" != 0 ]; then
+    sleep 5
+    for _ in 1 2 3; do
+        echo 0x4000 > "$PAD"; sleep 2
+    done
+    echo "[drive] race started (CROSS); holding CROSS to accelerate"
+    while [ $SECONDS -lt $end ] && kill -0 "$PID" 2>/dev/null; do
+        [ -s "$PAD" ] || echo "0x4000 600" > "$PAD"
+        sleep 1
+    done
+fi
+[ $SECONDS -lt $end ] && sleep $((end - SECONDS))
 kill "$PID" 2>/dev/null; taskkill //F //IM hdfury.exe >/dev/null 2>&1
 echo "[drive] log: $LOG"

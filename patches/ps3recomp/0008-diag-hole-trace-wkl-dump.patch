@@ -1,0 +1,182 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 1d3c7272..c6bec8dd 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -486,6 +486,8 @@ static struct SpursInst {
+     HANDLE coordinator;
+     struct SpursPmSlot slots[6];
+     u8 active[SPURS_MAX_WID], idle[SPURS_MAX_WID];
++    u32 admits[SPURS_MAX_WID];   /* SPURS_WKL_DUMP: admissions since the last dump */
++    unsigned long long dump_last;
+     u8 is2;   /* CellSpurs2: 32 workloads */
+     u32 cursor, pass_no;
+     /* PS3RECOMP_SPURS_STORE_WAKE=1: a coherence watch on the request line
+@@ -2205,6 +2207,34 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+         AcquireSRWLockExclusive(&s_workload_registry_lock);
+         if (!kick_pass) si->pass_no++;
+         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
++        /* SPURS_WKL_DUMP=<s> (hdfury-recomp): every <s> seconds, each enabled
++         * workload's admission inputs and how often it was admitted. */
++        { static int s_dump = -1;
++          if (s_dump < 0) { const char* e = getenv("SPURS_WKL_DUMP"); s_dump = e ? atoi(e) : 0; }
++          if (s_dump > 0) {
++              extern unsigned long long ps3_ms_now(void);
++              const unsigned long long now = ps3_ms_now();
++              if (now - si->dump_last >= (unsigned long long)s_dump * 1000ull) {
++                  si->dump_last = now;
++                  const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
++                  fprintf(stderr, "[wkl] spurs=%08X spus=%u busy:", ea, si->nspus);
++                  for (u32 sn = 0; sn < si->nspus; sn++)
++                      fprintf(stderr, " %d", si->slots[sn].busy ? (int)si->slots[sn].wid : -1);
++                  fprintf(stderr, "\n");
++                  for (u32 w = 0; w < nwid; w++) {
++                      if (!(enabled & (0x80000000u >> w))) continue;
++                      fprintf(stderr, "[wkl]   wid=%2u state=%u ready=%u signal=%u flag=%d active=%u max=%u idle=%u admits=%u prio=",
++                              w, vm_read8(ea + wkl_state_off(w)), vm_read8(ea + wkl_ready_off(w)),
++                              (vm_read16(ea + wkl_signal_off(w)) & wkl_signal_bit(w)) ? 1 : 0,
++                              vm_read8(ea + SPURS_WKL_FLAG_RECV) == w && vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0,
++                              si->active[w], wkl_count_get(ea, SPURS_WKL_MAXCONT, w, si->is2), si->idle[w], si->admits[w]);
++                      for (u32 sn = 0; sn < si->nspus; sn++) fprintf(stderr, "%u", vm_read8(ea + wkl_info_off(w) + 0x18 + sn));
++                      fprintf(stderr, "\n");
++                      si->admits[w] = 0;
++                  }
++                  fflush(stderr);
++              }
++          } }
+         for (u32 sn = 0; sn < si->nspus; sn++) {
+             struct SpursPmSlot* slot = &si->slots[sn];
+             if (slot->busy) continue;
+@@ -2249,6 +2279,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 slot->data = vm_read64(ea + wkl_info_off(wid) + 8);
+                 slot->wid = wid; slot->ea = ea;
+                 si->active[wid]++;
++                si->admits[wid]++;
+                 spu_lockline_lock();
+                 wkl_count_set(ea, SPURS_WKL_CURCONT, wid, si->is2, si->active[wid]);
+                 ef_line_end(ea);
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 4929d89c..f2b725e7 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2768,6 +2768,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                       const unsigned long long now = ps3_ms_now();
+                       if (park_off != s_fifo_getoff || park_put != put) {
+                           park_off = s_fifo_getoff; park_put = put; park_since = now;
++                          { extern int g_gcm_hole_trace;
++                            if (g_gcm_hole_trace > 0)
++                                fprintf(stderr, "[hole] park io=%08X (put=%08X)\n", s_fifo_getoff, put); }
+                       } else if (now - park_since >= gcm_park_grace_ms() &&
+                                  /* Read the park again before giving up on it.
+                                   * An SPU job that fills a command-buffer hole
+@@ -2777,6 +2780,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                                   * commands it just wrote. */
+                                  vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
+                           park_off = 0;
++                          { extern int g_gcm_hole_trace;
++                            extern void gcm_hole_hist_report(const char*, u32);
++                            if (g_gcm_hole_trace > 0) gcm_hole_hist_report("gave up on park", s_fifo_getoff); }
+                           gcm_fifo_dump_around(s_fifo_getoff);
+                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
+                       }
+@@ -3307,6 +3313,74 @@ static u32 gcm_ea2io(u32 ea)
+     return ((u32)io_page << 20) | (ea & 0xFFFFFu);
+ }
+ 
++/* GCM_HOLE_TRACE=1 (hdfury-recomp local patch): who fills command-buffer
++ * holes. Edge-style SPU geometry jobs reserve space in a command buffer as a
++ * self-JUMP and later DMA the real commands over it. spu_dma.h calls this for
++ * every PUT of up to 4 KiB; each overwritten self-JUMP is logged (first 200)
++ * and counted per writer (image, resident job module), printed every 5 s.
++ * The walker logs each park it waits on, so a park nobody fills can be matched
++ * against the writers that normally fill holes there. */
++int g_gcm_hole_trace = -1;
++static struct { int img, owner; unsigned n; } s_hole_by[16];
++static unsigned long long s_hole_last_ms;
++static long s_hole_logged;
++/* Per-hole history: io -> last fill time and fill count (open addressing). */
++#define GCM_HOLE_HIST 65536
++static struct { u32 io; u32 n; unsigned long long ms; } s_hole_hist[GCM_HOLE_HIST];
++static void gcm_hole_hist_note(u32 io, unsigned long long ms)
++{
++    u32 h = (io >> 2) * 2654435761u;
++    for (unsigned k = 0; k < 32; k++) {
++        unsigned j = (h + k) & (GCM_HOLE_HIST - 1);
++        if (s_hole_hist[j].io == io || !s_hole_hist[j].io) { s_hole_hist[j].io = io; s_hole_hist[j].n++; s_hole_hist[j].ms = ms; return; }
++    }
++}
++void gcm_hole_hist_report(const char* what, u32 io)
++{
++    extern unsigned long long ps3_ms_now(void);
++    u32 h = (io >> 2) * 2654435761u;
++    for (unsigned k = 0; k < 32; k++) {
++        unsigned j = (h + k) & (GCM_HOLE_HIST - 1);
++        if (s_hole_hist[j].io == io) {
++            fprintf(stderr, "[hole] %s io=%08X: filled %u times before, last %llu ms ago\n", what, io,
++                    s_hole_hist[j].n, ps3_ms_now() - s_hole_hist[j].ms);
++            return;
++        }
++        if (!s_hole_hist[j].io) break;
++    }
++    fprintf(stderr, "[hole] %s io=%08X: never filled before\n", what, io);
++}
++void gcm_hole_trace_put(int img, int owner, uint32_t pc, uint32_t ea, const uint8_t* dst, uint32_t size)
++{
++    if (g_gcm_hole_trace < 0) { g_gcm_hole_trace = getenv("GCM_HOLE_TRACE") ? 1 : 0; if (!g_gcm_hole_trace) return; }
++    for (uint32_t off = (4u - (ea & 3u)) & 3u; off + 4u <= size; off += 4u) {
++        const uint8_t* p = dst + off;
++        const u32 w = (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
++        u32 tgt = 0;
++        if (!gcm_fifo_jump_target(w, &tgt)) continue;
++        const u32 io = gcm_ea2io(ea + off);
++        if (io == 0xFFFFFFFFu || tgt != io) continue;
++        if (s_hole_logged < 200) {
++            s_hole_logged++;
++            fprintf(stderr, "[hole] fill io=%08X by img=%d module=%d pc=0x%05X put %u bytes at ea=%08X\n",
++                    io, img, owner, pc, size, ea);
++        }
++        unsigned k = 0;
++        while (k < 16 && s_hole_by[k].n && (s_hole_by[k].img != img || s_hole_by[k].owner != owner)) k++;
++        if (k < 16) { s_hole_by[k].img = img; s_hole_by[k].owner = owner; s_hole_by[k].n++; }
++        { extern unsigned long long ps3_ms_now(void); gcm_hole_hist_note(io, ps3_ms_now()); }
++    }
++    extern unsigned long long ps3_ms_now(void);
++    const unsigned long long now = ps3_ms_now();
++    if (now - s_hole_last_ms >= 5000) {
++        s_hole_last_ms = now;
++        for (unsigned k = 0; k < 16 && s_hole_by[k].n; k++) {
++            fprintf(stderr, "[hole] 5s: %u fills by img=%d module=%d\n", s_hole_by[k].n, s_hole_by[k].img, s_hole_by[k].owner);
++            s_hole_by[k].n = 0;
++        }
++    }
++}
++
+ /* The buffer-full callback on a segmented ring (GCM_FIFO_SEGMENT), what
+  * RPCS3's cellGcmCallback does: close the segment with a JUMP to the next one,
+  * publish `put` up to that JUMP so the walker can start, wait while the next
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index b68b18e8..3d42260d 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -745,6 +745,22 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+             extern void spu_lockline_unlock(void);
+             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+             spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
++            /* GCM_HOLE_TRACE=1 (hdfury-recomp): report PUTs that overwrite a
++             * command-buffer hole (a self-JUMP), naming the writer. */
++            {
++                extern int g_gcm_hole_trace;
++                extern void gcm_hole_trace_put(int img, int owner, uint32_t pc, uint32_t ea,
++                                               const uint8_t* dst, uint32_t size);
++                if (__builtin_expect(g_gcm_hole_trace != 0, 0) && size <= 4096u) {
++                    const uint32_t pc = spu->pc & SPU_LS_MASK;
++                    int owner = spu->image_id;
++                    for (unsigned s = 0; s < 4; s++)
++                        if (spu->resident_code[s].image_id && pc >= spu->resident_code[s].lsa &&
++                            pc - spu->resident_code[s].lsa < spu->resident_code[s].size)
++                            owner = spu->resident_code[s].image_id;
++                    gcm_hole_trace_put(spu->image_id, owner, pc, (uint32_t)ea, ea_ptr, size);
++                }
++            }
+             uint32_t a0 = (uint32_t)ea & ~127u;
+             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
+             int span_reserved = 0;

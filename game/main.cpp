@@ -521,6 +521,15 @@ int main(int argc, char** argv)
      * and take longer than that, so wait like the hardware does (10 s is only
      * a backstop for a hole that is never patched). */
     if (!getenv("GCM_PARK_GRACE_MS")) set_env("GCM_PARK_GRACE_MS", "10000");
+    /* SPURS admission as the real kernel does it: a workload runs when its
+     * ready count exceeds the SPUs it already has, or on a signal or the
+     * workload flag, and the kernel leaves the ready count alone. ps3recomp's
+     * default instead also probes idle workloads and decrements the ready
+     * count on every admission. Under that, ~60-100 s into a race a Wws job
+     * that fills an Edge command-buffer hole never ran: the RSX parked on the
+     * hole, the PPU waited for a reference value behind it, and the game froze.
+     * (The game runs that race flawlessly on RPCS3-based emulators.) */
+    if (!getenv("SPURS_IDLE_PROBE")) set_env("SPURS_IDLE_PROBE", "0");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")

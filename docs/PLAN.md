@@ -177,17 +177,33 @@ to **02.51**) into native executables, built on
        ~10 on AArch64 NEON). Tried and backed out: a pass keeping SPU registers
        in C locals. The compiler keeps the `u128` union locals in memory, so it
        made the hot function bigger (4,182 → 5,276 instructions).
-     - **New blocker, reached sooner now:** ~60–100 s into the race, after the
-       game adds the `Wws_Job/MagstripWake` workload and plays "welcome", the
-       RSX walker parks on a self-jump hole that no SPU job patches. With the
-       10 s grace it cycles: ~10 s at 0 fps, a burst of frames, then parks
-       again, and later stops for good. The exact-float build stalls at the same
-       point (it just takes minutes longer to get there), so this is not caused
-       by fast float. Meanwhile the main thread is in `sys_timer_usleep`
-       (waiting for the GPU) and the SPU threads are mostly idle. Next: find
-       which job should patch that hole and why it never runs (candidates:
-       the MagstripWake workload; a claimed-but-never-staged job, see
-       `SPURS_PM_CLAIMLOG`).
+     - ✅ **Fixed: the freeze ~60–100 s into the race.** After the game adds
+       `Wws_Job/MagstripWake` and plays "welcome", the RSX walker parked on an
+       Edge command-buffer hole that no job filled, and the game froze (with
+       the 10 s grace: 10 s at 0 fps, a burst of frames, again). The exact-float
+       build froze at the same point. Traced with `GCM_HOLE_TRACE` and
+       `SPURS_WKL_DUMP` (local patch 0008):
+       - module 203 fills every hole (~50–70k fills/s); the stuck hole was one
+         of its own and sometimes had never been filled;
+       - the PPU spun in `func_004521C4` waiting for the GCM control block's
+         `ref` (0x20002008) to reach 0x3351, a `SET_REFERENCE` behind the hole;
+       - every workload had ready=0, no signal or flag, and was admitted ~73
+         times per 2 s, finding no work: the job was invisible to the Wws
+         job managers.
+       ps3recomp's default SPURS admission also probes idle workloads and
+       decrements a workload's ready count on every admission; the real kernel
+       does neither. `SPURS_IDLE_PROBE=0` (real-kernel admission) cures it:
+       5 minutes of race with no stall. `game/main.cpp` now sets it by
+       default. The game races flawlessly on RPCS3-based emulators (ARMSX3,
+       full speed on an AYN Odin 3 / SD8 Gen 4), which pointed at our side.
+     - ✅ **The race plays.** It waits for CROSS once the track has loaded
+       (the "countdown never starts" was mostly that, hidden behind the
+       1–3 fps slow phase). `drive-to-race.sh` now taps CROSS and then holds
+       it (accelerate). Frame dumps show the live race HUD: lap 1 → 2 of 3,
+       6th of 8, ~337 km/h, the lap timer running. Release build: ~25–45 fps
+       while racing. The white-out still hides the track (phase 4).
+     - Seen in one 5-minute run without race input: after ~3 minutes the frame
+       rate fell from ~50–60 to ~15. Not investigated yet.
      - Still open: the white-out below the horizon (phase 4); an x86-64-v3
        (AVX2+FMA) build of the SPU code, to measure before deciding whether to
        require it; more host workers than the game's 5 SPUs (risky: the job
@@ -245,3 +261,10 @@ to **02.51**) into native executables, built on
   float helpers into the host's IEEE operations (SSE4.1 or NEON; FMA where the
   target has it), with denormal results flushed to zero. The exact helpers
   stay for everything compiled without it (interpreter, runtime).
+- `0008-diag-hole-trace-wkl-dump.patch`: diagnostics, all opt-in.
+  `GCM_HOLE_TRACE=1` logs SPU DMA PUTs that fill command-buffer holes
+  (self-JUMPs) with the writing image and job module, keeps a per-hole fill
+  history, and reports it when the walker gives up on a park.
+  `SPURS_WKL_DUMP=<s>` prints each enabled SPURS workload's admission inputs
+  (state, ready count, signal, flag, contention, idle back-off) and
+  admissions.
