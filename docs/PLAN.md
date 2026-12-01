@@ -196,8 +196,14 @@ to **02.51**) into native executables, built on
        5 minutes of race with no stall. `game/main.cpp` now sets it by
        default. The game races flawlessly on RPCS3-based emulators (ARMSX3,
        full speed on an AYN Odin 3 / SD8 Gen 4), which pointed at our side.
-     - Seen in the 5-minute run: after ~3 minutes the frame rate falls from
-       ~50–60 to ~15. Not investigated yet.
+     - ✅ **The race plays.** It waits for CROSS once the track has loaded
+       (the "countdown never starts" was mostly that, hidden behind the
+       1–3 fps slow phase). `drive-to-race.sh` now taps CROSS and then holds
+       it (accelerate). Frame dumps show the live race HUD: lap 1 → 2 of 3,
+       6th of 8, ~337 km/h, the lap timer running. Release build: ~25–45 fps
+       while racing. The white-out still hides the track (phase 4).
+     - Seen in one 5-minute run without race input: after ~3 minutes the frame
+       rate fell from ~50–60 to ~15. Not investigated yet.
      - Still open: the white-out below the horizon (phase 4); an x86-64-v3
        (AVX2+FMA) build of the SPU code, to measure before deciding whether to
        require it; more host workers than the game's 5 SPUs (risky: the job
