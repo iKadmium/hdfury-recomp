@@ -18,6 +18,7 @@ to **02.51**) into native executables, built on
 | Scope | Enhanced port: resolution, frame rate, widescreen, etc. Nothing beyond the base game until it plays. No online play. |
 | Distribution | Prebuilt executables (decided 2026-11-30); users compile no code. Users still supply their disc and the update chain, so releases need a user-facing version of the decrypt and patch step that `tools/prepare-game.sh` does. The repo itself stays free of derived code: binaries are built and released separately. |
 | Game data | Never committed. Everything derived from the disc (extracted files, decrypted ELFs, lifted C/C++) stays local under `data/` or `build/`. |
+| Experience over accuracy | Decided 2026-12-02: pure accuracy is an emulator's job; this port aims for the best experience on the target hardware. When accuracy and performance conflict, re-implement the effect natively for modern and mobile GPUs rather than emulate it bit for bit. The faithful path stays as a switchable fallback where that is cheap, but it does not block a better native approach. Candidates: the 32x32 depth target read back every frame (likely a sun/flare visibility test, an occlusion query natively), Edge geometry on the SPUs (vertex/compute shaders), the audio mixer's interpreted DSP plugins (a native mixer). |
 
 ## Phases
 
