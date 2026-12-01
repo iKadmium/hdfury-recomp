@@ -453,6 +453,90 @@ static void port_extension_stop_once(void)
 
 extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cellGame.c */
 
+#ifdef _WIN32
+#include <tlhelp32.h>
+#include <map>
+#include <vector>
+#include <algorithm>
+#include <string>
+/* HDFURY_THREAD_CPU=<seconds>: every <seconds>, the busiest threads of this
+ * process by CPU time over the interval, with their names. Reads thread times
+ * only (nothing is suspended), so it does not disturb the game. */
+static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
+{
+    const int secs = atoi((const char*)arg) > 0 ? atoi((const char*)arg) : 10;
+    std::map<DWORD, unsigned long long> prev;
+    const DWORD pid = GetCurrentProcessId();
+    for (;;) {
+        Sleep((DWORD)secs * 1000u);
+        struct Row { double pct; DWORD tid; std::string name; };
+        std::vector<Row> rows;
+        std::map<DWORD, unsigned long long> now;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) continue;
+        THREADENTRY32 te; te.dwSize = sizeof te;
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != pid) continue;
+            HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+            if (!h) continue;
+            FILETIME c, e, k, u;
+            if (GetThreadTimes(h, &c, &e, &k, &u)) {
+                const unsigned long long t =
+                    ((unsigned long long)k.dwHighDateTime << 32 | k.dwLowDateTime) +
+                    ((unsigned long long)u.dwHighDateTime << 32 | u.dwLowDateTime);
+                now[te.th32ThreadID] = t;
+                auto it = prev.find(te.th32ThreadID);
+                if (it != prev.end() && t > it->second) {
+                    std::string name;
+                    PWSTR w = NULL;
+                    if (SUCCEEDED(GetThreadDescription(h, &w)) && w) {
+                        for (PWSTR q = w; *q && name.size() < 40; q++) name += (char)(*q < 128 ? *q : '?');
+                        LocalFree(w);
+                    }
+                    rows.push_back({100.0 * (double)(t - it->second) / ((double)secs * 1e7), te.th32ThreadID, name});
+                }
+            }
+            CloseHandle(h);
+        }
+        CloseHandle(snap);
+        prev.swap(now);
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.pct > b.pct; });
+        double total = 0; for (auto& r : rows) total += r.pct;
+        fprintf(stderr, "[thread-cpu] %ds: total %.0f%% of one core\n", secs, total);
+        for (size_t i = 0; i < rows.size() && i < 14; i++)
+            if (rows[i].pct >= 1.0)
+                fprintf(stderr, "[thread-cpu]   %5.1f%%  tid %-6lu %s\n", rows[i].pct, (unsigned long)rows[i].tid,
+                        rows[i].name.empty() ? "(unnamed)" : rows[i].name.c_str());
+        /* HDFURY_THREAD_RIP=1: also sample the busiest thread that is not a
+         * guest PPU/SPU thread (the RSX side), ~2000 times, and print its host
+         * RIPs as RVAs (symbolize offline against hdfury.exe). */
+        if (getenv("HDFURY_THREAD_RIP")) {
+            const Row* pick = NULL;
+            for (auto& r : rows)
+                if (r.name.rfind("ppu", 0) != 0 && r.name.rfind("spu", 0) != 0 && r.name.rfind("spurs", 0) != 0) { pick = &r; break; }
+            HANDLE th = pick ? OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, pick->tid) : NULL;
+            if (th) {
+                const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+                std::map<unsigned long long, unsigned> hist;
+                for (int k = 0; k < 2000; k++) {
+                    if (SuspendThread(th) != (DWORD)-1) {
+                        CONTEXT cx; memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_CONTROL;
+                        if (GetThreadContext(th, &cx)) hist[(unsigned long long)(cx.Rip - base)]++;
+                        ResumeThread(th);
+                    }
+                    Sleep(1);
+                }
+                CloseHandle(th);
+                fprintf(stderr, "[thread-rip] tid %lu (%s):\n", (unsigned long)pick->tid, pick->name.empty() ? "unnamed" : pick->name.c_str());
+                for (auto& kv : hist) if (kv.second >= 3) fprintf(stderr, "[thread-rip] %llx %u\n", kv.first, kv.second);
+            }
+        }
+        fflush(stderr);
+    }
+    return 0;
+}
+#endif
+
 /* HDFURY_WATCHDOG=<seconds>[,<seconds>...]: at each time, report where every
  * guest thread is parked -- the HLE call it is inside (ppu_hle.cpp keeps
  * g_hle_inflight per guest thread) and its last guest return address. A
@@ -597,6 +681,10 @@ int main(int argc, char** argv)
     /* stop runs once at process exit, whichever path ends the run. */
     if (port_extension()->stop) std::atexit(port_extension_stop_once);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+#ifdef _WIN32
+    if (const char* tc = getenv("HDFURY_THREAD_CPU"))
+        CreateThread(NULL, 0, hdfury_thread_cpu, (LPVOID)tc, 0, NULL);
+#endif
     if (const char* wd = getenv("HDFURY_WATCHDOG"))
         CreateThread(NULL, 0, hdfury_watchdog, (LPVOID)wd, 0, NULL);
     /* PS3_SAMPLE=<ms>: guest-PC sampling profiler (ppu_loader.cpp); prints the
