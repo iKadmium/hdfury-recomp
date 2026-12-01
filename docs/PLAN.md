@@ -296,6 +296,19 @@ to **02.51**) into native executables, built on
      - The colour-as-DEPTH16 readback is now rare in the race (one
        `guest_read` of 0x02110000 in a whole run with
        `RSX_ENGINE_COHERENCE_LOG=1`), so it is not a lever any more.
+     - Race profile (2026-12-02, exact build): the five SPURS worker threads
+       and the mixer's `spu job` thread are each saturated, as is ppu main;
+       the RSX thread is at ~69%. The race is SPU-bound. `SPU_PROF` over the
+       race: Edge geometry (`jobmod_f976d268e0cf`) ~50% of SPU samples (top:
+       0xD08C 14%, 0x7B00 7%, 0xD574 5%, 0x7D08 4%); the SPU interpreter
+       (`spu_step`, `spu_decode1`, `spu_interp_run_until`, mostly the mixer's
+       DSP plugins) ~20%; lifted-code lookups (`spu_lifted_lookup*`,
+       `spu_lookup_memoized`) ~9%; float conversion and fix-ups (`spu_csflt`,
+       `spu__x4_*_fix`) ~10%. `HDFURY_SPU_FAST_FLOAT=ON` measured A-B-B-A:
+       no difference (exact 12.7 / 10.1, fast 12.6 / 12.2).
+     - So the levers, by size: Edge geometry natively on the GPU (the
+       experience-over-accuracy route; also removes the hole-fill path), a
+       native audio mixer (frees a whole core), and cheaper SPU dispatch.
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
