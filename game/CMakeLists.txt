@@ -276,11 +276,17 @@ endif()
 # HDFURY_SPU_FAST_FLOAT: lifted SPU code does single-precision float maths with
 # the host's IEEE operations instead of ps3recomp's bit-exact SPU emulation
 # (local patch 0007; see the end of runtime/spu/spu_helpers.h). The
-# interpreter and runtime stay exact.
-option(HDFURY_SPU_FAST_FLOAT "Approximate SPU float maths in lifted SPU code" ON)
+# interpreter and runtime stay exact. Off by default: with SPU number rules
+# matched where WipEout HD needs them (fma is bit-exact, see
+# HDFURY_SPU_FAST_FLOAT_MASK), the race ran no faster than with exact maths,
+# and an earlier round-to-nearest fma made the track vanish.
+option(HDFURY_SPU_FAST_FLOAT "Approximate SPU float maths in lifted SPU code" OFF)
 set(_spu_defs SPU_USE_DISPATCH_MT)
 if(HDFURY_SPU_FAST_FLOAT)
     list(APPEND _spu_defs SPU_FAST_FLOAT)
+    # HDFURY_SPU_FAST_FLOAT_MASK: which helper groups go fast (see spu_helpers.h).
+    set(HDFURY_SPU_FAST_FLOAT_MASK 31 CACHE STRING "SPU_FAST_FLOAT_MASK for lifted SPU code")
+    list(APPEND _spu_defs "SPU_FAST_FLOAT_MASK=${HDFURY_SPU_FAST_FLOAT_MASK}")
 endif()
 set_source_files_properties(${SPU_SOURCES} PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
