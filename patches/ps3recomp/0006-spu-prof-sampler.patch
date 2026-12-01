@@ -33,7 +33,7 @@
          }
          if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
              SPU_DRAIN_POP_IRQ();
-@@ -658,3 +666,191 @@
+@@ -658,3 +666,195 @@
      }
  #undef SPU_DRAIN_POP_IRQ
  }
@@ -87,6 +87,10 @@
 +static DWORD WINAPI sprof_thread(LPVOID unused)
 +{
 +    (void)unused;
++    /* SPU_PROF=<secs>,<delay>: start sampling <delay> seconds in (sampling
++     * the boot has been seen to change which screens the game shows). */
++    { const char* e = getenv("SPU_PROF"); const char* c = e ? strchr(e, ',') : NULL;
++      if (c && atoi(c + 1) > 0) Sleep((DWORD)atoi(c + 1) * 1000u); }
 +    unsigned long long last = GetTickCount64();
 +    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
 +    for (;;) {
