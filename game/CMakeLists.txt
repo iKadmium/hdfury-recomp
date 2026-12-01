@@ -146,7 +146,10 @@ endforeach()
 set(_jobmods_dir "${CMAKE_CURRENT_BINARY_DIR}/jobmods")
 # --return-entries: jobs stall on DMA lists and are resumed mid-function at the
 # saved address; each call's return address must be a lifted entry for that.
-set(_jm_args --return-entries --pc-probe-entries --linear-entries)
+# HDFURY_JOBMOD_LIFT_ARGS overrides the list, e.g. to A/B a lifting option.
+set(HDFURY_JOBMOD_LIFT_ARGS "--return-entries;--pc-probe-entries;--linear-entries" CACHE STRING
+    "lift_jobmods.py options for the job modules")
+set(_jm_args ${HDFURY_JOBMOD_LIFT_ARGS})
 file(SHA256 "${GAME_ELF}" _jm_stamp)
 string(APPEND _jm_stamp " ${_jm_args}")
 foreach(_tool IN ITEMS lift_jobmods.py spu_lifter.py wrap_spu_elf.py find_spu_functions.py spu_disasm.py)
@@ -273,11 +276,17 @@ endif()
 # HDFURY_SPU_FAST_FLOAT: lifted SPU code does single-precision float maths with
 # the host's IEEE operations instead of ps3recomp's bit-exact SPU emulation
 # (local patch 0007; see the end of runtime/spu/spu_helpers.h). The
-# interpreter and runtime stay exact.
-option(HDFURY_SPU_FAST_FLOAT "Approximate SPU float maths in lifted SPU code" ON)
+# interpreter and runtime stay exact. Off by default: with SPU number rules
+# matched where WipEout HD needs them (fma is bit-exact, see
+# HDFURY_SPU_FAST_FLOAT_MASK), the race ran no faster than with exact maths,
+# and an earlier round-to-nearest fma made the track vanish.
+option(HDFURY_SPU_FAST_FLOAT "Approximate SPU float maths in lifted SPU code" OFF)
 set(_spu_defs SPU_USE_DISPATCH_MT)
 if(HDFURY_SPU_FAST_FLOAT)
     list(APPEND _spu_defs SPU_FAST_FLOAT)
+    # HDFURY_SPU_FAST_FLOAT_MASK: which helper groups go fast (see spu_helpers.h).
+    set(HDFURY_SPU_FAST_FLOAT_MASK 31 CACHE STRING "SPU_FAST_FLOAT_MASK for lifted SPU code")
+    list(APPEND _spu_defs "SPU_FAST_FLOAT_MASK=${HDFURY_SPU_FAST_FLOAT_MASK}")
 endif()
 set_source_files_properties(${SPU_SOURCES} PROPERTIES
     INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"

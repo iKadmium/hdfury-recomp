@@ -10,10 +10,12 @@ index 077a1b91..7ee04fbb 100644
  #include "spu_lockstep.h"
  #include <setjmp.h>
  /* setjmp/longjmp also save and restore the signal mask on POSIX: one
-@@ -578,6 +579,22 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+@@ -578,8 +579,33 @@
              ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
              spu_drain_hop_inline(ctx, fn, recent);
              if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
+-                void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
+-                if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
 +                /* Take the interrupt at a lifted entry where one is near. The
 +                 * interrupt saves srr0 = pc and iret resumes there: a pc in the
 +                 * middle of a block (the SPU interpreter yields after a step
@@ -24,12 +26,23 @@ index 077a1b91..7ee04fbb 100644
 +                 * interrupt for a bounded number of hops until pc is an entry;
 +                 * an interrupt is allowed to arrive late. Code with no lifted
 +                 * entries at all still gets it once the bound runs out. */
++                /* Deferring means running the pending transfer as usual and
++                 * looking again at the next hop. (An earlier version did
++                 * `continue` here, which dropped the transfer -- *tramp is
++                 * already cleared -- and left the drain through
++                 * spu_restart_dispatch: a host call's drain returned before its
++                 * callee did, and the caller ran on out of order. In WipEout HD
++                 * that broke the Edge job's output and the track vanished.)
++                 * SPU_IRQ_DEFER=0 turns deferral off. */
 +                static _Thread_local unsigned t_irq_defer;
-+                if (t_irq_defer < 64 && !spu_lifted_lookup(ctx, ctx->pc & SPU_LS_MASK)) {
-+                    t_irq_defer++;
-+                    continue;
-+                }
-+                t_irq_defer = 0;
-                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
-                 if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
++                static int s_defer_on = -1;
++                if (s_defer_on < 0) { const char* e = getenv("SPU_IRQ_DEFER"); s_defer_on = !(e && e[0] == '0'); }
++                const int defer = s_defer_on && t_irq_defer < 64 &&
++                                  !spu_lifted_lookup(ctx, ctx->pc & SPU_LS_MASK);
++                if (defer) t_irq_defer++;
++                else t_irq_defer = 0;
++                void (*vf)(spu_context*) = defer ? fn : spu_take_interrupt(ctx, fn);
++                if (!defer && !ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
                      /* Interrupt taken here: this loop is the frame the iret
+                      * comes back to, however deep the handler leaves from. */
+                     if (ctx->irq_frame != &f) {

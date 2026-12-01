@@ -200,10 +200,37 @@ to **02.51**) into native executables, built on
        (the "countdown never starts" was mostly that, hidden behind the
        1–3 fps slow phase). `drive-to-race.sh` now taps CROSS and then holds
        it (accelerate). Frame dumps show the live race HUD: lap 1 → 2 of 3,
-       6th of 8, ~337 km/h, the lap timer running. Release build: ~25–45 fps
-       while racing. The white-out still hides the track (phase 4).
+       6th of 8, ~337 km/h, the lap timer running. (The ~25–45 fps measured
+       here was on a build that skipped SPU work; see the correction below.)
      - Seen in one 5-minute run without race input: after ~3 minutes the frame
        rate fell from ~50–60 to ~15. Not investigated yet.
+     - ⚠️ **Correction (2026-12-01): the race speed above was not real.**
+       Patch 0005's interrupt deferral dropped the pending SPU transfer and
+       left the drain early, so host calls returned before their callees and
+       Edge geometry work was skipped. That made the race look fast and made
+       the track vanish (the "white-out"). With the deferral fixed (patch
+       0005 now runs the transfer and looks again at the next hop) the race
+       runs at **~2.5 fps** in Release, whatever the float mode.
+     - ✅ **White-out fixed.** Under the corrected deferral it remained, and
+       bisection (lift options, then fast-float helper groups via
+       `HDFURY_SPU_FAST_FLOAT_MASK`) pinned it on the fast fma group: it
+       rounded to nearest and ignored SPU number rules (denormal inputs read
+       as zero, exponent 255 is a number up to 2^129). The fma group is now
+       bit-exact (tested on a million lanes per value class), and fast float
+       is off by default because it no longer buys speed on a correct build.
+     - Tools added for this: `SPU_DIFF` (lifted vs interpreter differential
+       check), `--pc-probe-only`/`--pc-probe-range` lift filters,
+       `HDFURY_JOBMOD_LIFT_ARGS`, `SPU_IRQ_DEFER`. Lesson: always confirm a
+       speed-up on a build whose output is verified correct; 3 repeat runs
+       showed little variance, so one run per configuration is enough.
+     - Audit of earlier work (pending): `SPURS_IDLE_PROBE=0`, `--linear-entries`
+       and `--pc-probe-entries` were validated only on the work-dropping build.
+     - `SPU_LOCKSTEP=1` (one SPU running lifted code at a time) does not work
+       here: the game never reaches the main menu, probably because a lifted
+       busy-wait never returns to the drain and so never passes the token.
+     - Later optimisation: run SPU threads with the host FPU set to round toward
+       zero and flush denormals (MXCSR / FPCR), which gives the SPU's rounding
+       and denormal rules to plain float instructions for free.
      - Still open: the white-out below the horizon (phase 4); an x86-64-v3
        (AVX2+FMA) build of the SPU code, to measure before deciding whether to
        require it; more host workers than the game's 5 SPUs (risky: the job

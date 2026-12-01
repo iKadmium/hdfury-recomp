@@ -1,5 +1,5 @@
 diff --git a/tools/lift_jobmods.py b/tools/lift_jobmods.py
-index f8783799..b55ffe26 100644
+index f8783799..f8bd7e26 100644
 --- a/tools/lift_jobmods.py
 +++ b/tools/lift_jobmods.py
 @@ -211,6 +211,10 @@ def module_code_end(raw, name, base=BASE):
@@ -7,16 +7,17 @@ index f8783799..b55ffe26 100644
      seeds = {base + struct.unpack_from(">I", raw, 0x10)[0], base + 0x30}
      seeds |= {int(a, 0) for a in EXTRA_FUNCS}
 +    if PC_PROBE_ENTRIES:
-+        seeds |= set(pc_probe_entries(raw, base))
++        seeds |= set(probe_seeds(raw, name, base))
 +    if LINEAR_ENTRIES:
 +        seeds |= set(linear_entries(raw, base))
      derived = manual_link_sites(raw, base) + switch_table_sites(raw, base)
      while True:
          seen = reachable(raw, seeds, hi, base)
-@@ -223,6 +227,76 @@ def module_code_end(raw, name, base=BASE):
+@@ -223,7 +227,90 @@ def module_code_end(raw, name, base=BASE):
      return max(seen) + 4
  
  
+-def module_seeds(raw, base=BASE):
 +def data_tail_start(raw, run=4):
 +    """Offset of the first run of `run` undecodable words: where a module's
 +    code gives way to its data. Function seeding stops there."""
@@ -87,30 +88,46 @@ index f8783799..b55ffe26 100644
 +    return out
 +
 +
- def module_seeds(raw, base=BASE):
++def probe_seeds(raw, name, base=BASE):
++    """pc_probe_entries, limited by --pc-probe-only (module name substrings)
++    and --pc-probe-range (lo-hi, LS addresses) when given: for bisecting a
++    module or address range whose lifted code misbehaves."""
++    if PC_PROBE_ONLY and not any(s in name for s in PC_PROBE_ONLY):
++        return []
++    out = pc_probe_entries(raw, base)
++    if PC_PROBE_RANGE:
++        lo, hi = PC_PROBE_RANGE
++        out = [a for a in out if lo <= a < hi]
++    return out
++
++
++def module_seeds(raw, base=BASE, name=""):
      """Extra function entries offered to the lifter for one module."""
      # Only offer addresses that fall inside THIS module's image.
-@@ -240,6 +314,10 @@ def module_seeds(raw, base=BASE):
+     inside = [a for a in EXTRA_FUNCS if base <= int(a, 0) < base + len(raw)]
+@@ -240,6 +327,10 @@ def module_seeds(raw, base=BASE):
      inside.append(hex(base + 0x30))
      inside += [hex(a) for a in manual_link_targets(raw, base)]
      inside += [hex(a) for a in switch_table_targets(raw, base)]
 +    if PC_PROBE_ENTRIES:
-+        inside += [hex(a) for a in pc_probe_entries(raw, base)]
++        inside += [hex(a) for a in probe_seeds(raw, name, base)]
 +    if LINEAR_ENTRIES:
 +        inside += [hex(a) for a in linear_entries(raw, base)]
      return inside
  
  
-@@ -268,6 +346,8 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
+@@ -268,7 +359,9 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
          cmd += ["--code-end", hex(end)]
      if merge_chunks:
          cmd += ["--merge-chunks"]
+-    inside = module_seeds(raw, base)
 +    if RETURN_ENTRIES:
 +        cmd += ["--return-entries"]
-     inside = module_seeds(raw, base)
++    inside = module_seeds(raw, base, name)
      if code_end:
          inside = [a for a in inside if int(a, 0) < code_end]
-@@ -329,7 +409,16 @@ def find_engine_modules(elf):
+     if inside:
+@@ -329,7 +422,18 @@ def find_engine_modules(elf):
      return sorted(out)
  
  
@@ -118,16 +135,18 @@ index f8783799..b55ffe26 100644
 +RETURN_ENTRIES = False
 +# Set by --pc-probe-entries: functions that start with a load-address probe become entries.
 +PC_PROBE_ENTRIES = False
++PC_PROBE_ONLY = []      # --pc-probe-only: module name substrings
++PC_PROBE_RANGE = None   # --pc-probe-range: (lo, hi)
 +# Set by --linear-entries: the instruction after each return starts a function.
 +LINEAR_ENTRIES = False
 +
 +
  def main():
-+    global RETURN_ENTRIES, PC_PROBE_ENTRIES, LINEAR_ENTRIES
++    global RETURN_ENTRIES, PC_PROBE_ENTRIES, LINEAR_ENTRIES, PC_PROBE_ONLY, PC_PROBE_RANGE
      ap = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
      src = ap.add_mutually_exclusive_group(required=True)
-@@ -349,7 +438,26 @@ def main():
+@@ -349,7 +453,35 @@ def main():
                      help="Pass --merge-chunks to spu_lifter.py: each run of chunks "
                           "between call targets becomes one C function with gotos "
                           "instead of chunks linked by trampolines.")
@@ -147,9 +166,18 @@ index f8783799..b55ffe26 100644
 +                         "return (`bi $r0`) as a function entry, up to the "
 +                         "module's data tail, so functions reached only through "
 +                         "pointers are lifted too.")
++    ap.add_argument("--pc-probe-only", default="", metavar="NAMES",
++                    help="Comma-separated module name substrings: apply "
++                         "--pc-probe-entries only to those modules (bisecting).")
++    ap.add_argument("--pc-probe-range", default="", metavar="LO-HI",
++                    help="Only pc-probe seeds in [LO, HI) (hex LS addresses).")
      args = ap.parse_args()
 +    RETURN_ENTRIES = args.return_entries
 +    PC_PROBE_ENTRIES = args.pc_probe_entries
++    PC_PROBE_ONLY = [s for s in args.pc_probe_only.split(",") if s]
++    if args.pc_probe_range:
++        lo, hi = args.pc_probe_range.split("-")
++        PC_PROBE_RANGE = (int(lo, 16), int(hi, 16))
 +    LINEAR_ENTRIES = args.linear_entries
      OUTDIR  = args.out
      register_c = args.register or os.path.join(OUTDIR, "jobmods_register.c")

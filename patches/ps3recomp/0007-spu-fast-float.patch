@@ -1,8 +1,8 @@
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 34c6c75d..7af012df 100644
+index 34c6c75d..29d0cffa 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
-@@ -17,6 +17,28 @@
+@@ -17,6 +17,63 @@
  #include <string.h>
  #include <math.h>
  
@@ -11,27 +11,62 @@ index 34c6c75d..7af012df 100644
 + * the end of this file. The exact versions are compiled under other names. */
 +#if defined(SPU_FAST_FLOAT) && (defined(__SSE4_1__) || defined(__AVX__) || defined(__ARM_NEON))
 +#define SPU__FAST_FLOAT_ON 1
++/* SPU_FAST_FLOAT_MASK: which helper groups go fast (bisecting): 1 fa/fs/fm,
++ * 2 fma/fms/fnms, 4 frest/frsqest/fi, 8 compares, 16 csflt/cuflt. */
++#ifndef SPU_FAST_FLOAT_MASK
++#define SPU_FAST_FLOAT_MASK 31
++#endif
++#if SPU_FAST_FLOAT_MASK & 1
 +#define spu_fa     spu__exact_fa
++#endif
++#if SPU_FAST_FLOAT_MASK & 1
 +#define spu_fs     spu__exact_fs
++#endif
++#if SPU_FAST_FLOAT_MASK & 1
 +#define spu_fm     spu__exact_fm
++#endif
++#if SPU_FAST_FLOAT_MASK & 2
 +#define spu_fma    spu__exact_fma
++#endif
++#if SPU_FAST_FLOAT_MASK & 2
 +#define spu_fms    spu__exact_fms
++#endif
++#if SPU_FAST_FLOAT_MASK & 2
 +#define spu_fnms   spu__exact_fnms
++#endif
++#if SPU_FAST_FLOAT_MASK & 4
 +#define spu_fi     spu__exact_fi
++#endif
++#if SPU_FAST_FLOAT_MASK & 4
 +#define spu_frest  spu__exact_frest
++#endif
++#if SPU_FAST_FLOAT_MASK & 4
 +#define spu_frsqest spu__exact_frsqest
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +#define spu_fcgt   spu__exact_fcgt
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +#define spu_fceq   spu__exact_fceq
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +#define spu_fcmgt  spu__exact_fcmgt
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +#define spu_fcmeq  spu__exact_fcmeq
++#endif
++#if SPU_FAST_FLOAT_MASK & 16
 +#define spu_csflt  spu__exact_csflt
++#endif
++#if SPU_FAST_FLOAT_MASK & 16
 +#define spu_cuflt  spu__exact_cuflt
++#endif
 +#endif
 +
  #ifdef __cplusplus
  extern "C" {
  #endif
-@@ -2535,4 +2557,131 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
+@@ -2535,4 +2592,283 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
  static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
  #endif
  
@@ -82,9 +117,65 @@ index 34c6c75d..7af012df 100644
 +static inline spu__ffv spu__ff_mul(spu__ffv a, spu__ffv b) { return vmulq_f32(a, b); }
 +static inline spu__ffv spu__ff_div(spu__ffv a, spu__ffv b) { return vdivq_f32(a, b); }
 +static inline spu__ffv spu__ff_sqrt(spu__ffv a) { return vsqrtq_f32(a); }
-+static inline spu__ffv spu__ff_madd(spu__ffv a, spu__ffv b, spu__ffv c) { return vfmaq_f32(c, a, b); }             /* a*b + c */
-+static inline spu__ffv spu__ff_msub(spu__ffv a, spu__ffv b, spu__ffv c) { return vfmaq_f32(vnegq_f32(c), a, b); }  /* a*b - c */
-+static inline spu__ffv spu__ff_nmsub(spu__ffv a, spu__ffv b, spu__ffv c) { return vfmsq_f32(c, a, b); }            /* c - a*b */
++/* a*b + c with ONE rounding, toward zero, as the SPU's fma: in double (the
++ * product of two singles is exact there), narrowed, then stepped one unit
++ * toward zero where narrowing rounded away. Round-to-nearest here (even fused)
++ * broke WipEout HD's Edge geometry: fma-based float-to-int tricks came out one
++ * off and the track vanished. */
++/* SPU single -> double, as the SPU reads it: denormals are zero, exponent 255
++ * is an ordinary number up to 2^129 (decoded as the exponent-254 value doubled). */
++static inline void spu__ff_dec(spu__ffv x, float64x2_t* lo, float64x2_t* hi)
++{
++    const uint32x4_t xi = vreinterpretq_u32_f32(x);
++    const uint32x4_t ex = vandq_u32(xi, vdupq_n_u32(0x7F800000u));
++    const uint32x4_t md = vceqq_u32(ex, vdupq_n_u32(0));
++    const uint32x4_t m255 = vceqq_u32(ex, vdupq_n_u32(0x7F800000u));
++    const uint32x4_t xs = vbicq_u32(vbicq_u32(xi, md), vandq_u32(m255, vdupq_n_u32(0x00800000u)));
++    const float32x4_t xf = vreinterpretq_f32_u32(xs);
++    const float32x4_t sc = vreinterpretq_f32_u32(vaddq_u32(vdupq_n_u32(0x3F800000u), vandq_u32(m255, vdupq_n_u32(0x00800000u))));
++    *lo = vmulq_f64(vcvt_f64_f32(vget_low_f32(xf)), vcvt_f64_f32(vget_low_f32(sc)));
++    *hi = vmulq_f64(vcvt_high_f64_f32(xf), vcvt_high_f64_f32(sc));
++}
++/* One half: s + err = a*b + c exactly (the product of two SPU singles is exact
++ * in double; TwoSum recovers the rounding error of the add). Values of 2^128
++ * and up are halved here and re-encoded with exponent 255 after narrowing. */
++static inline void spu__ff_fmarz_half(float64x2_t a, float64x2_t b, float64x2_t c,
++                                      float64x2_t* s_out, float64x2_t* e_out, uint64x2_t* big)
++{
++    const float64x2_t p = vmulq_f64(a, b), s = vaddq_f64(p, c), bb = vsubq_f64(s, p);
++    const float64x2_t err = vaddq_f64(vsubq_f64(p, vsubq_f64(s, bb)), vsubq_f64(c, bb));
++    *big = vcageq_f64(s, vdupq_n_f64(340282366920938463463374607431768211456.0));   /* 2^128 */
++    *s_out = vbslq_f64(*big, vmulq_f64(s, vdupq_n_f64(0.5)), s);
++    *e_out = vbslq_f64(*big, vmulq_f64(err, vdupq_n_f64(0.5)), err);
++}
++/* All-ones where the narrowed fd is above |s + err| in magnitude. */
++static inline uint64x2_t spu__ff_too_big(float64x2_t fd, float64x2_t s, float64x2_t err)
++{
++    const uint64x2_t gt = vcagtq_f64(fd, s), eq = vceqq_f64(fd, s);
++    const uint64x2_t opp = vandq_u64(vtstq_u64(vreinterpretq_u64_f64(err), vreinterpretq_u64_f64(err)),
++        vcltq_s64(veorq_s64(vreinterpretq_s64_f64(err), vreinterpretq_s64_f64(s)), vdupq_n_s64(0)));
++    return vorrq_u64(gt, vandq_u64(eq, opp));
++}
++/* a*b + c with ONE rounding, toward zero, and SPU number rules (denormal
++ * inputs are zero, exponent 255 is a number, overflow saturates). Round to
++ * nearest broke WipEout HD's Edge geometry: the track vanished. */
++static inline spu__ffv spu__ff_fmarz(spu__ffv a, spu__ffv b, spu__ffv c)
++{
++    float64x2_t al, ah, bl, bh, cl, ch, sl, sh, el, eh; uint64x2_t gl, gh;
++    spu__ff_dec(a, &al, &ah); spu__ff_dec(b, &bl, &bh); spu__ff_dec(c, &cl, &ch);
++    spu__ff_fmarz_half(al, bl, cl, &sl, &el, &gl);
++    spu__ff_fmarz_half(ah, bh, ch, &sh, &eh, &gh);
++    const float32x4_t f = vcvt_high_f32_f64(vcvt_f32_f64(sl), sh);
++    const uint32x4_t m = vcombine_u32(vmovn_u64(spu__ff_too_big(vcvt_f64_f32(vget_low_f32(f)), sl, el)),
++                                      vmovn_u64(spu__ff_too_big(vcvt_high_f64_f32(f), sh, eh)));
++    const uint32x4_t big = vcombine_u32(vmovn_u64(gl), vmovn_u64(gh));
++    const uint32x4_t r = vaddq_u32(vreinterpretq_u32_f32(f), m);
++    return vreinterpretq_f32_u32(vorrq_u32(r, vandq_u32(big, vdupq_n_u32(0x00800000u))));
++}
++static inline spu__ffv spu__ff_neg(spu__ffv v) { return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v), vdupq_n_u32(0x80000000u))); }
++static inline spu__ffv spu__ff_madd(spu__ffv a, spu__ffv b, spu__ffv c) { return spu__ff_fmarz(a, b, c); }            /* a*b + c */
++static inline spu__ffv spu__ff_msub(spu__ffv a, spu__ffv b, spu__ffv c) { return spu__ff_fmarz(a, b, spu__ff_neg(c)); } /* a*b - c */
++static inline spu__ffv spu__ff_nmsub(spu__ffv a, spu__ffv b, spu__ffv c) { return spu__ff_fmarz(spu__ff_neg(a), b, c); } /* c - a*b */
 +static inline spu__ffm spu__ff_gt(spu__ffv a, spu__ffv b) { return vcgtq_f32(a, b); }
 +static inline spu__ffm spu__ff_eq(spu__ffv a, spu__ffv b) { return vceqq_f32(a, b); }
 +static inline spu__ffm spu__ff_lt(spu__ffv a, spu__ffv b) { return vcltq_f32(a, b); }
@@ -94,6 +185,14 @@ index 34c6c75d..7af012df 100644
 +static inline u128 spu__ff_raw(spu__ffv v) { u128 r; vst1q_f32(r._f32, v); return r; }
 +static inline spu__ffv spu__ff_from_s32(u128 a) { return vcvtq_f32_s32(vld1q_s32(a._s32)); }
 +static inline spu__ffv spu__ff_from_u32(u128 a) { return vcvtq_f32_u32(vld1q_u32(a._u32)); }
++/* Exponent 255 (inf, NaN) -> sign | 0x7FFFFFFF, the largest SPU magnitude. */
++static inline spu__ffv spu__ff_sat(spu__ffv v)
++{
++    const uint32x4_t b = vreinterpretq_u32_f32(v);
++    const uint32x4_t m = vceqq_u32(vandq_u32(b, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0x7F800000u));
++    const uint32x4_t s = vorrq_u32(vandq_u32(b, vdupq_n_u32(0x80000000u)), vdupq_n_u32(0x7FFFFFFFu));
++    return vreinterpretq_f32_u32(vbslq_u32(m, s, b));
++}
 +#else
 +typedef __m128 spu__ffv;
 +typedef __m128 spu__ffm;
@@ -106,15 +205,57 @@ index 34c6c75d..7af012df 100644
 +static inline spu__ffv spu__ff_mul(spu__ffv a, spu__ffv b) { return _mm_mul_ps(a, b); }
 +static inline spu__ffv spu__ff_div(spu__ffv a, spu__ffv b) { return _mm_div_ps(a, b); }
 +static inline spu__ffv spu__ff_sqrt(spu__ffv a) { return _mm_sqrt_ps(a); }
-+#if defined(__FMA__)
-+static inline spu__ffv spu__ff_madd(spu__ffv a, spu__ffv b, spu__ffv c) { return _mm_fmadd_ps(a, b, c); }
-+static inline spu__ffv spu__ff_msub(spu__ffv a, spu__ffv b, spu__ffv c) { return _mm_fmsub_ps(a, b, c); }
-+static inline spu__ffv spu__ff_nmsub(spu__ffv a, spu__ffv b, spu__ffv c) { return _mm_fnmadd_ps(a, b, c); }
-+#else   /* baseline x86-64 has no FMA: multiply, then add (one extra rounding) */
-+static inline spu__ffv spu__ff_madd(spu__ffv a, spu__ffv b, spu__ffv c) { return _mm_add_ps(_mm_mul_ps(a, b), c); }
-+static inline spu__ffv spu__ff_msub(spu__ffv a, spu__ffv b, spu__ffv c) { return _mm_sub_ps(_mm_mul_ps(a, b), c); }
-+static inline spu__ffv spu__ff_nmsub(spu__ffv a, spu__ffv b, spu__ffv c) { return _mm_sub_ps(c, _mm_mul_ps(a, b)); }
-+#endif
++/* SPU single -> double (see the NEON version). */
++static inline void spu__ff_dec(spu__ffv x, __m128d* lo, __m128d* hi)
++{
++    const __m128i xi = _mm_castps_si128(x);
++    const __m128i ex = _mm_and_si128(xi, _mm_set1_epi32(0x7F800000));
++    const __m128i md = _mm_cmpeq_epi32(ex, _mm_setzero_si128());
++    const __m128i m255 = _mm_cmpeq_epi32(ex, _mm_set1_epi32(0x7F800000));
++    const __m128i xs = _mm_andnot_si128(_mm_and_si128(m255, _mm_set1_epi32(0x00800000)), _mm_andnot_si128(md, xi));
++    const __m128 xf = _mm_castsi128_ps(xs);
++    const __m128 sc = _mm_castsi128_ps(_mm_add_epi32(_mm_set1_epi32(0x3F800000), _mm_and_si128(m255, _mm_set1_epi32(0x00800000))));
++    *lo = _mm_mul_pd(_mm_cvtps_pd(xf), _mm_cvtps_pd(sc));
++    *hi = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(xf, xf)), _mm_cvtps_pd(_mm_movehl_ps(sc, sc)));
++}
++static inline void spu__ff_fmarz_half(__m128d a, __m128d b, __m128d c, __m128d* s_out, __m128d* e_out, __m128d* big)
++{
++    const __m128d p = _mm_mul_pd(a, b), s = _mm_add_pd(p, c), bb = _mm_sub_pd(s, p);
++    const __m128d err = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(c, bb));
++    const __m128d absm = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
++    *big = _mm_cmpge_pd(_mm_and_pd(s, absm), _mm_set1_pd(340282366920938463463374607431768211456.0));   /* 2^128 */
++    *s_out = _mm_blendv_pd(s, _mm_mul_pd(s, _mm_set1_pd(0.5)), *big);
++    *e_out = _mm_blendv_pd(err, _mm_mul_pd(err, _mm_set1_pd(0.5)), *big);
++}
++static inline __m128d spu__ff_too_big(__m128d fd, __m128d s, __m128d err)
++{
++    const __m128d absm = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
++    const __m128d gt = _mm_cmpgt_pd(_mm_and_pd(fd, absm), _mm_and_pd(s, absm));
++    const __m128d eq = _mm_cmpeq_pd(fd, s);
++    const __m128d nz = _mm_cmpneq_pd(err, _mm_setzero_pd());
++    const __m128i sx = _mm_srai_epi32(_mm_castpd_si128(_mm_xor_pd(err, s)), 31);
++    const __m128d opp = _mm_castsi128_pd(_mm_shuffle_epi32(sx, _MM_SHUFFLE(3, 3, 1, 1)));
++    return _mm_or_pd(gt, _mm_and_pd(eq, _mm_and_pd(nz, opp)));
++}
++/* a*b + c with one rounding, toward zero, and SPU number rules (see the NEON version). */
++static inline spu__ffv spu__ff_fmarz(spu__ffv a, spu__ffv b, spu__ffv c)
++{
++    __m128d al, ah, bl, bh, cl, ch, sl, sh, el, eh, gl, gh;
++    spu__ff_dec(a, &al, &ah); spu__ff_dec(b, &bl, &bh); spu__ff_dec(c, &cl, &ch);
++    spu__ff_fmarz_half(al, bl, cl, &sl, &el, &gl);
++    spu__ff_fmarz_half(ah, bh, ch, &sh, &eh, &gh);
++    const __m128 f = _mm_movelh_ps(_mm_cvtpd_ps(sl), _mm_cvtpd_ps(sh));
++    const __m128d tl = spu__ff_too_big(_mm_cvtps_pd(f), sl, el);
++    const __m128d th = spu__ff_too_big(_mm_cvtps_pd(_mm_movehl_ps(f, f)), sh, eh);
++    const __m128i m = _mm_castps_si128(_mm_shuffle_ps(_mm_castpd_ps(tl), _mm_castpd_ps(th), _MM_SHUFFLE(2, 0, 2, 0)));
++    const __m128i big = _mm_castps_si128(_mm_shuffle_ps(_mm_castpd_ps(gl), _mm_castpd_ps(gh), _MM_SHUFFLE(2, 0, 2, 0)));
++    const __m128i r = _mm_add_epi32(_mm_castps_si128(f), m);
++    return _mm_castsi128_ps(_mm_or_si128(r, _mm_and_si128(big, _mm_set1_epi32(0x00800000))));
++}
++static inline spu__ffv spu__ff_neg(spu__ffv v) { return _mm_xor_ps(v, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u))); }
++static inline spu__ffv spu__ff_madd(spu__ffv a, spu__ffv b, spu__ffv c) { return spu__ff_fmarz(a, b, c); }
++static inline spu__ffv spu__ff_msub(spu__ffv a, spu__ffv b, spu__ffv c) { return spu__ff_fmarz(a, b, spu__ff_neg(c)); }
++static inline spu__ffv spu__ff_nmsub(spu__ffv a, spu__ffv b, spu__ffv c) { return spu__ff_fmarz(spu__ff_neg(a), b, c); }
 +static inline spu__ffm spu__ff_gt(spu__ffv a, spu__ffv b) { return _mm_cmpgt_ps(a, b); }
 +static inline spu__ffm spu__ff_eq(spu__ffv a, spu__ffv b) { return _mm_cmpeq_ps(a, b); }
 +static inline spu__ffm spu__ff_lt(spu__ffv a, spu__ffv b) { return _mm_cmplt_ps(a, b); }
@@ -129,10 +270,26 @@ index 34c6c75d..7af012df 100644
 +    return _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_srli_epi32(x, 16)), _mm_set1_ps(65536.0f)),
 +                      _mm_cvtepi32_ps(_mm_and_si128(x, _mm_set1_epi32(0xFFFF))));
 +}
++/* Exponent 255 (inf, NaN) -> sign | 0x7FFFFFFF, the largest SPU magnitude. */
++static inline spu__ffv spu__ff_sat(spu__ffv v)
++{
++    const __m128i b = _mm_castps_si128(v);
++    const __m128i m = _mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0x7F800000)), _mm_set1_epi32(0x7F800000));
++    const __m128i s = _mm_or_si128(_mm_and_si128(b, _mm_set1_epi32((int)0x80000000u)), _mm_set1_epi32(0x7FFFFFFF));
++    return _mm_castsi128_ps(_mm_blendv_epi8(b, s, m));
++}
 +#endif
 +
-+/* Store a result, flushing denormals (|v| < FLT_MIN, nonzero) to +0 as the SPU does. */
++/* Store a result as the SPU would hold it: denormals (|v| < FLT_MIN, nonzero)
++ * flushed to +0, and no infinities or NaNs -- the SPU has neither; a host
++ * overflow, a reciprocal of 0 or inf - inf becomes the largest magnitude, sign
++ * kept. (Without this, WipEout HD's Edge geometry fed host infinities into its
++ * culling and the track vanished.) */
 +static inline u128 spu__ff_st(spu__ffv v)
++{ return spu__ff_raw(spu__ff_sat(spu__ff_zero_where(spu__ff_lt(spu__ff_abs(v), spu__ff_bits(0x00800000u)), v))); }
++
++/* For results already in SPU form (exponent 255 is a number): denormals to +0 only. */
++static inline u128 spu__ff_st0(spu__ffv v)
 +{ return spu__ff_raw(spu__ff_zero_where(spu__ff_lt(spu__ff_abs(v), spu__ff_bits(0x00800000u)), v)); }
 +
 +/* 2^-(155 - i8): the convert instructions encode the scale as 155 minus it.
@@ -145,21 +302,51 @@ index 34c6c75d..7af012df 100644
 +    return spu__ff_set(ldexpf(1.0f, (i8 & 0xFF) - 155));
 +}
 +
++#if SPU_FAST_FLOAT_MASK & 1
 +static inline u128 spu_fa(u128 a, u128 b) { return spu__ff_st(spu__ff_add(spu__ff_ld(a), spu__ff_ld(b))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 1
 +static inline u128 spu_fs(u128 a, u128 b) { return spu__ff_st(spu__ff_sub(spu__ff_ld(a), spu__ff_ld(b))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 1
 +static inline u128 spu_fm(u128 a, u128 b) { return spu__ff_st(spu__ff_mul(spu__ff_ld(a), spu__ff_ld(b))); }
-+static inline u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__ff_st(spu__ff_madd(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c))); }
-+static inline u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__ff_st(spu__ff_msub(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c))); }
-+static inline u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__ff_st(spu__ff_nmsub(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 2
++static inline u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__ff_st0(spu__ff_madd(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 2
++static inline u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__ff_st0(spu__ff_msub(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 2
++static inline u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__ff_st0(spu__ff_nmsub(spu__ff_ld(a), spu__ff_ld(b), spu__ff_ld(c))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 4
 +static inline u128 spu_frest(u128 a)   { return spu__ff_st(spu__ff_div(spu__ff_set(1.0f), spu__ff_ld(a))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 4
 +static inline u128 spu_frsqest(u128 a) { return spu__ff_st(spu__ff_div(spu__ff_set(1.0f), spu__ff_sqrt(spu__ff_abs(spu__ff_ld(a))))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 4
 +static inline u128 spu_fi(u128 a, u128 b) { (void)a; return b; }
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +static inline u128 spu_fcgt(u128 a, u128 b)  { return spu__ff_mask(spu__ff_gt(spu__ff_ld(a), spu__ff_ld(b))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +static inline u128 spu_fceq(u128 a, u128 b)  { return spu__ff_mask(spu__ff_eq(spu__ff_ld(a), spu__ff_ld(b))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +static inline u128 spu_fcmgt(u128 a, u128 b) { return spu__ff_mask(spu__ff_gt(spu__ff_abs(spu__ff_ld(a)), spu__ff_abs(spu__ff_ld(b)))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 8
 +static inline u128 spu_fcmeq(u128 a, u128 b) { return spu__ff_mask(spu__ff_eq(spu__ff_abs(spu__ff_ld(a)), spu__ff_abs(spu__ff_ld(b)))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 16
 +static inline u128 spu_csflt(u128 a, int i8) { return spu__ff_st(spu__ff_mul(spu__ff_from_s32(a), spu__ff_scale(i8))); }
++#endif
++#if SPU_FAST_FLOAT_MASK & 16
 +static inline u128 spu_cuflt(u128 a, int i8) { return spu__ff_st(spu__ff_mul(spu__ff_from_u32(a), spu__ff_scale(i8))); }
++#endif
 +#endif /* SPU__FAST_FLOAT_ON */
 +
  #endif /* SPU_HELPERS_H */
