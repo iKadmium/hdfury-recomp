@@ -15,8 +15,10 @@ export MSYS_NO_PATHCONV=1
 HOST_ROOT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))"
 
 mkdir -p "$ROOT/out/$PRESET"
+# HDFURY_EXE=<name> runs another executable from the same build directory
+# (e.g. a copy kept for an A/B comparison); it is staged as hdfury.exe.
 docker run --rm -v hdfury-recomp-build:/b:ro -v "$HOST_ROOT/out/$PRESET:/out" --user root hdfury/dev \
-    cp "/b/$PRESET/game/hdfury.exe" /out/
+    cp "/b/$PRESET/game/${HDFURY_EXE:-hdfury.exe}" /out/hdfury.exe
 
 DATA="$HOST_ROOT/data"
 cd "$ROOT/out/$PRESET"
