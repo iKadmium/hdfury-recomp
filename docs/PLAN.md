@@ -413,14 +413,35 @@ to **02.51**) into native executables, built on
    shader programs (`PS3RECOMP_VK_GUEST_PROGRAMS`) and fix whatever breaks.
 5. **Audio and input:** SDL3 `cellPad` and `cellAudio` backends, selected by
    compile-time switches alongside upstream's (`PS3RECOMP_PAD_USE_SDL2` pattern).
-6. **Enhancements:** first establish whether game logic is tied to frame rate,
-   then unlock resolution, frame rate, widescreen/ultrawide and anti-aliasing.
+6. **Enhancements:** resolution, frame rate, widescreen/ultrawide and
+   anti-aliasing. Frame rate first, since game logic is tied to frames (the
+   race timer ran at ~0.53x real time at ~15 fps):
+   1. **Timing model.** Time a known-length event (the countdown, a lap)
+      against wall time at two frame rates, and find where the game derives
+      its time step (the vblank/flip counter, `sys_time_get_system_time`, a
+      timebase read). That separates a variable step capped near 1/30 s from
+      a fixed step per frame.
+   2. **60 Hz pacing.** Pace flips to the PS3's 60 Hz vblank so the game
+      neither runs fast (the intro presents ~115/s unpaced) nor, once the
+      host keeps up, slow. Correctness before enhancement.
+   3. **Decouple rendering from logic (high refresh).** The aim: logic at
+      the rate the game was built for, rendering at the display's (120, 144
+      Hz, VRR) without changing how the game plays. It's not 2008 any more.
+      - With a capped variable step: run uncapped above 60 and keep the cap
+        for slow frames. Check that physics, collisions and AI are stable at
+        small steps (1/120, 1/144 s) against 60 Hz recordings of the same
+        input. Maybe one patched constant.
+      - With a fixed step per frame: run logic at a fixed 60 Hz and render
+        between steps with interpolated state (camera, ships, effects).
+        That needs the game's transforms reverse-engineered first; a project
+        of its own.
+   4. Then resolution, aspect ratio and anti-aliasing.
 7. **Ports:** Linux x64, then Linux ARM64, then Android.
 
 ## Open questions
 
 - **Maturity of the Vulkan backend.** Guest shaders are still opt-in upstream.
-  Expect fixes in phase 4, and send them upstream.
+  Expect fixes in phase 4, carried as local patches (see Decisions).
 
 ## Upstream fixes carried locally
 
