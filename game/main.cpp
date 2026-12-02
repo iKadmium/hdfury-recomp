@@ -636,6 +636,13 @@ int main(int argc, char** argv)
      * on the GPU, and the race ran at ~7 fps. On, ~18 draws share a submission
      * and the race runs at 8-15 fps (intro ~55 -> ~100). */
     if (!getenv("VK_DRAW_BATCH")) set_env("VK_DRAW_BATCH", "1");
+    /* Present straight to the swapchain (ps3recomp's PS3RECOMP_VK_DIRECT_PRESENT,
+     * opt-in upstream): the flipped surface and the window blit go into one
+     * command buffer that waits for the swapchain image on the GPU, so the CPU
+     * waits for nothing. The default read-back present waited every frame for
+     * the frame's GPU work, its copy and the window blit. Frames a
+     * PS3RECOMP_VK_DUMP writes stay read-back presents. */
+    if (!getenv("PS3RECOMP_VK_DIRECT_PRESENT")) set_env("PS3RECOMP_VK_DIRECT_PRESENT", "1");
 
 #ifdef _WIN32
 #pragma comment(lib, "winmm.lib")

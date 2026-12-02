@@ -342,10 +342,47 @@ to **02.51**) into native executables, built on
      - `tools/apply-patches.sh` now finds how many patches are applied by
        reverse-applying them newest first on a scratch copy: 0013 edits lines
        0004 uses as context, so checking patches one by one broke.
-     - Next: the RSX thread drains every batch in flight ~80 times a second
-       (~150 ms/s waiting on the GPU): present, readbacks, resource
-       destruction. And the SPU workers are saturated again with culling on;
-       with it off, the main PPU thread and the mixer are the saturated ones.
+     - Mixer check (2026-12-02): a temporary switch skipping every call
+       into the mixer's interpreted DSP plugins (~450k per run) showed no
+       gain (A-B-B-A 19.8 / 12.6 skipped vs 17.6 / 16.3 normal, drift
+       dominating), and the mixer thread stayed ~85% busy without them: its
+       own lifted code spins. Audio isn't costing frames on this laptop; a
+       native mixer (and ending the spin) is for the ARM targets.
+     - Done (patch 0014 + `PS3RECOMP_VK_DIRECT_PRESENT=1` by default): no
+       drains. The RSX thread waited for every batch in flight ~80 times a
+       second, ~25% of its time (per 5 s: colour snapshot 149 calls / 622
+       ms, guest reads 248 / 424 ms, present 150 / 191 ms). Now:
+       - The colour feedback snapshot is a copy in the open batch, not a
+         submit and wait.
+       - Deferred destruction: an image, view, buffer, framebuffer or
+         pipeline released while a batch may use it waits in a graveyard,
+         tagged with the next submission's generation, and is destroyed when
+         a fence shows that generation done. It also fixes framebuffers and
+         pipelines that were destroyed under submitted batches (patch 0011
+         only flushed the open one).
+       - The present only flushes: queue order and its first (all-commands)
+         barrier order it after the batches. Direct present (upstream's
+         opt-in) stops the CPU waiting for the frame at all.
+       - SET_SURFACE_COLOR_TARGET NONE writes no colour (mask 0, no colour
+         clear, not marked written). The shadow-map passes (0x020B0000
+         128x128 and the 64x64 / 32x32 chain after it) are depth-only, with
+         a colour surface at the depth's address; the engine counted it as
+         written after the depth, so sampling the shadow maps as DEPTH16 read
+         the unwritten colour back on the CPU (~56/s). They now sample the
+         depth through `depth_as_color` on the GPU.
+       Drains left: `eng_zdepth_to_guest` ~5/s (~2% of the RSX thread).
+       Race A-B-B-A against the previous build: 21.9 / 19.4 vs 13.5 / 12.5
+       (~+59%).
+     - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
+       timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
+       10.2 s apart), ~0.53x real time. Either a fixed step per frame or a
+       time step capped near 1/30 s. So below full speed the race runs in
+       slow motion, and above 60 it may run fast (the intro presents ~115/s):
+       pacing to the 60 Hz vblank/flip matters for correctness. Next check:
+       a known-length event against wall time at two frame rates.
+     - ARM test device: the user's AYN Odin 3 (SD8 Gen 4) on Armada OS
+       (SteamOS-based ARM64 Linux, Gamescope / KDE, Mesa Turnip), reachable
+       over SSH: cross-build linux-arm64, scp, run, fetch logs.
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
