@@ -1,0 +1,244 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -3816,6 +3816,13 @@
+ 
+     rsx_be_render_state rs;
+     rsx_draw_engine_decode_render_state(&g.rsx, &rs);
++    /* SET_SURFACE_COLOR_TARGET NONE (local patch): the draw writes no colour.
++     * The host pass still needs an attachment (target A's), but nothing may
++     * land in it or count as written: a depth-only pass (a shadow map) whose
++     * colour surface shares the depth buffer's address otherwise made that
++     * surface look newer than the depth, and sampling the shadow map as
++     * DEPTH16 read the unwritten colour back from the GPU on every use. */
++    if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE) rs.color_mask = 0;
+ 
+     rsx_dsp_viewport vp;
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+@@ -4052,8 +4059,10 @@
+ 
+     rsx_dsp_surface sf;
+     rsx_dsp_get_surface(&g.rsx, &sf);
+-    if (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G |
+-                RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) {
++    /* No colour target selected (NONE): nothing to clear (local patch). */
++    if (sf.color_target != CELL_GCM_SURFACE_TARGET_NONE &&
++        (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G |
++                 RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A))) {
+         const u32 c = rsx_dsp_clear_color(&g.rsx);
+         const float rgba[4] = {
+             (float)((c >> 16) & 0xFF) / 255.0f,
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -519,14 +519,76 @@
+ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
+                         u32 rows, u32 row_bytes);   /* -2: not batched, do it the old way */
+ 
++/* Deferred destruction (hdfury-recomp local patch). With batches in flight,
++ * a resource the CPU is done with may still be used by a submitted (or the
++ * open, unsubmitted) batch. Instead of draining every batch, it waits here,
++ * tagged with the generation of the next submission, and is destroyed once
++ * that generation has completed: each batch submission takes the next
++ * generation, and waiting on a fence completes its generation and every
++ * earlier one (a fence covers all work submitted before it on the queue). */
++typedef struct vk_grave {
++    unsigned long long gen;
++    VkImage        img;
++    VkImageView    view;
++    VkBuffer       buf;
++    VkDeviceMemory mem;
++    void*          mapped;
++    VkFramebuffer  fb;
++    VkPipeline     pipe;
++} vk_grave;
++static vk_grave* s_grave;
++static u32 s_grave_n, s_grave_cap;
++static unsigned long long s_gen_sub, s_gen_done;
++static int vk_eb_in_flight(void);
++
++static void vk_grave_free(const vk_grave* g)
++{
++    if (g->view) pvkDestroyImageView(s_vk.device, g->view, NULL);
++    if (g->img)  pvkDestroyImage(s_vk.device, g->img, NULL);
++    if (g->mapped) pvkUnmapMemory(s_vk.device, g->mem);
++    if (g->buf)  pvkDestroyBuffer(s_vk.device, g->buf, NULL);
++    if (g->mem)  pvkFreeMemory(s_vk.device, g->mem, NULL);
++    if (g->fb)   pvkDestroyFramebuffer(s_vk.device, g->fb, NULL);
++    if (g->pipe) pvkDestroyPipeline(s_vk.device, g->pipe, NULL);
++}
++
++/* Destroy now when nothing in flight can use it, else later. */
++static void vk_grave_push(const vk_grave* g)
++{
++    if (!vk_eb_in_flight()) { vk_grave_free(g); return; }
++    if (s_grave_n == s_grave_cap) {
++        const u32 cap = s_grave_cap ? s_grave_cap * 2u : 64u;
++        vk_grave* n = (vk_grave*)realloc(s_grave, cap * sizeof *n);
++        if (!n) {                   /* no room to defer: the old way */
++            vk_eb_drain();
++            vk_grave_free(g);
++            return;
++        }
++        s_grave = n;
++        s_grave_cap = cap;
++    }
++    s_grave[s_grave_n] = *g;
++    s_grave[s_grave_n++].gen = s_gen_sub + 1u;
++}
++
++/* Everything up to generation `done` has completed. */
++static void vk_grave_collect(unsigned long long done)
++{
++    if (done > s_gen_done) s_gen_done = done;
++    u32 keep = 0;
++    for (u32 i = 0; i < s_grave_n; i++) {
++        if (s_grave[i].gen <= s_gen_done) vk_grave_free(&s_grave[i]);
++        else s_grave[keep++] = s_grave[i];
++    }
++    s_grave_n = keep;
++}
++
+ static void vk_destroy_image(vk_image* im)
+ {
+-    vk_eb_drain();                   /* a batch in flight may still use it */
+     /* Never under a present's copy that may still read it. */
+     if (im->img) vk_present_wait_gpu();
+-    if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
+-    if (im->img)  pvkDestroyImage(s_vk.device, im->img, NULL);
+-    if (im->mem)  pvkFreeMemory(s_vk.device, im->mem, NULL);
++    const vk_grave g = { .img = im->img, .view = im->view, .mem = im->mem };
++    vk_grave_push(&g);              /* a batch in flight may still use it */
+     memset(im, 0, sizeof *im);
+ }
+ 
+@@ -584,10 +646,8 @@
+ 
+ static void vk_destroy_buffer(vk_buffer* b)
+ {
+-    vk_eb_drain();                   /* a batch in flight may still use it */
+-    if (b->ptr) pvkUnmapMemory(s_vk.device, b->mem);
+-    if (b->buf) pvkDestroyBuffer(s_vk.device, b->buf, NULL);
+-    if (b->mem) pvkFreeMemory(s_vk.device, b->mem, NULL);
++    const vk_grave g = { .buf = b->buf, .mem = b->mem, .mapped = b->ptr };
++    vk_grave_push(&g);              /* a batch in flight may still use it */
+     memset(b, 0, sizeof *b);
+ }
+ 
+@@ -3206,7 +3266,11 @@
+         s_g.draws = 0;
+         return;
+     }
+-    vk_eb_drain();                      /* the present records on its own buffer */
++    /* The present records on its own buffer, after the batches in queue
++     * order, and its first barrier (all commands) orders the copy after them:
++     * submit the open batch, and wait for nothing (local patch). A read-back
++     * present still waits for its own copy below. */
++    if (s_eb_pending) vk_eng_flush();
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     pthread_mutex_lock(&s_vk.present_mu);
+     VkCommandBuffer cb = vk_present_record_begin();
+@@ -3428,7 +3492,12 @@
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+     o->fmt = t->fmt; o->bpp = t->bpp; o->w = t->w; o->h = t->h;
+-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
++    /* In the open batch (local patch): a GPU copy needs no CPU wait. The
++     * barrier orders it after every earlier draw that wrote the target and
++     * every earlier read of a pooled image it overwrites, submitted or not. */
++    const int batch = vk_eb_active();
++    if (batch ? (!s_eb_pending && vk_begin()) : vk_begin()) { vk_eng_release(user, hd); return 0; }
++    if (batch) vk_cmd_after_everything(s_vk.cmd);
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
+     vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -3441,6 +3510,7 @@
+                     o->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+     /* The copy, made visible to whatever samples it next. */
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    if (batch) { vk_eb_recorded(); return hd; }
+     if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
+     return hd;
+ }
+@@ -3728,9 +3798,11 @@
+ 
+ static void vk_eng_drop_framebuffers(void)
+ {
+-    if (s_eb_pending) vk_eng_flush();
+     for (u32 i = 0; i < s_e2.fb_count; i++)
+-        if (s_e2.fb[i].fb) pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
++        if (s_e2.fb[i].fb) {
++            const vk_grave g = { .fb = s_e2.fb[i].fb };
++            vk_grave_push(&g);
++        }
+     s_e2.fb_count = 0;
+ }
+ 
+@@ -3945,13 +4017,12 @@
+ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+ {
+     (void)user;
+-    if (s_eb_pending) vk_eng_flush();
+     if (!pipeline || pipeline > VK_ENG_MAX_PIPE || !s_epipe[pipeline - 1].used) return;
+     vk_eng_pipe* P = &s_epipe[pipeline - 1];
+     for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+-        if (P->variant[t]) pvkDestroyPipeline(s_vk.device, P->variant[t], NULL);
++        if (P->variant[t]) { const vk_grave g = { .pipe = P->variant[t] }; vk_grave_push(&g); }
+     for (u32 r = 0; r < P->nrawv; r++)
+-        if (P->rawv[r].pipe) pvkDestroyPipeline(s_vk.device, P->rawv[r].pipe, NULL);
++        if (P->rawv[r].pipe) { const vk_grave g = { .pipe = P->rawv[r].pipe }; vk_grave_push(&g); }
+     free(P->rawv);
+     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+@@ -4635,6 +4706,7 @@
+         VkCommandBuffer  cmd;
+         VkFence          fence;
+         int              busy;
++        unsigned long long gen;     /* generation of its last submission */
+     } slot[4];
+ } s_eb = { .on = -1 };
+ 
+@@ -4711,6 +4783,14 @@
+ }
+ 
+ static int vk_eb_active(void) { return s_eb.on == 1; }
++/* Can recorded or submitted work still use a resource? */
++static int vk_eb_in_flight(void)
++{
++    if (s_eb_pending) return 1;
++    for (u32 k = 0; k < 4; k++)
++        if (s_eb.slot[k].busy) return 1;
++    return 0;
++}
+ static u32 vk_eb_max(void) { return s_eb.max_draws; }
+ static void vk_eb_recorded(void) { if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush(); }
+ 
+@@ -4751,6 +4831,7 @@
+     if (s_eb.slot[k].busy) {
+         pvkWaitForFences(s_vk.device, 1, &s_eb.slot[k].fence, VK_TRUE, UINT64_MAX);
+         s_eb.slot[k].busy = 0;
++        vk_grave_collect(s_eb.slot[k].gen);
+     }
+     s_eb.cur = k;
+     s_eb.vb = s_eb.slot[k].vb; s_eb.ib = s_eb.slot[k].ib; s_eb.ub = s_eb.slot[k].ub; s_eb.sb = s_eb.slot[k].sb;
+@@ -4770,6 +4851,7 @@
+             pvkWaitForFences(s_vk.device, 1, &s_eb.slot[k].fence, VK_TRUE, UINT64_MAX);
+             s_eb.slot[k].busy = 0;
+         }
++    vk_grave_collect(s_gen_sub);
+ }
+ 
+ /* Submit the open batch and every earlier one, and wait for all of them. */
+@@ -4791,12 +4873,14 @@
+         pvkResetFences(s_vk.device, 1, &s_eb.slot[k].fence);
+         if (vk_queue_submit(&si, s_eb.slot[k].fence) != VK_SUCCESS) return;
+         s_eb.slot[k].busy = 1;
++        s_eb.slot[k].gen = ++s_gen_sub;
+         vk_eb_enter_slot((k + 1) % s_eb.nslots);
+         if ((++s_eb.flushes & 0x3FFFu) == 0)
+             VK_LOG("draw batching: %llu draws in %llu submissions\n", s_eb.draws, s_eb.flushes);
+         return;
+     }
+     vk_submit_and_wait();
++    vk_grave_collect(++s_gen_sub);  /* one slot: submitted and complete */
+     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
+     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
+     if ((++s_eb.flushes & 0x3FFFu) == 0)
