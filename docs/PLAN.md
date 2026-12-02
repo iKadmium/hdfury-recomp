@@ -18,6 +18,7 @@ to **02.51**) into native executables, built on
 | Scope | Enhanced port: resolution, frame rate, widescreen, etc. Nothing beyond the base game until it plays. No online play. |
 | Distribution | Prebuilt executables (decided 2026-11-30); users compile no code. Users still supply their disc and the update chain, so releases need a user-facing version of the decrypt and patch step that `tools/prepare-game.sh` does. The repo itself stays free of derived code: binaries are built and released separately. |
 | Game data | Never committed. Everything derived from the disc (extracted files, decrypted ELFs, lifted C/C++) stays local under `data/` or `build/`. |
+| Experience over accuracy | Decided 2026-12-02: pure accuracy is an emulator's job; this port aims for the best experience on the target hardware. When accuracy and performance conflict, re-implement the effect natively for modern and mobile GPUs rather than emulate it bit for bit. The faithful path stays as a switchable fallback where that is cheap, but it does not block a better native approach. Candidates: the 32x32 depth target read back every frame (likely a sun/flare visibility test, an occlusion query natively), Edge geometry on the SPUs (vertex/compute shaders), the audio mixer's interpreted DSP plugins (a native mixer). |
 
 ## Phases
 
@@ -282,11 +283,69 @@ to **02.51**) into native executables, built on
        descriptor pool); a flush submits and moves on, waiting only for the
        next slot's previous submission; readbacks, the engine's sync, the
        present and resource destruction drain all slots.
-       `PS3RECOMP_VK_EB_SLOTS=1` restores the old behaviour. Race 18.9 →
-       20.8 fps; blocked time in submit-and-wait ~700 → ~9 ms per 2 s.
-     - Still synchronous: the engine's guest-reference syncs (each now a
-       drain of every slot), mostly the colour-as-DEPTH16 readback (~37/s),
-       and one drain per present. The colour case is the next lever.
+       `PS3RECOMP_VK_EB_SLOTS=1` restores the old behaviour. Blocked time
+       in submit-and-wait ~700 → ~9 ms per 2 s. **Correction (2026-12-02):
+       no fps gain.** The 18.9 → 20.8 first reported compared runs from two
+       sessions. Back to back, 1 slot vs 3 slots: 14.1 / 12.5, then (order
+       reversed) 12.5 / 11.6. The second run of each pair is slower: the
+       laptop slows over a session (thermal, most likely; intro 116 → ~104
+       presents/s), so only back-to-back pairs in both orders count. Kept
+       as neutral: the freed RSX-thread time isn't the limit, so the race is
+       paced elsewhere (most likely SPU Edge hole fills → RSX → the PPU's
+       GPU-wait loop).
+     - The colour-as-DEPTH16 readback is now rare in the race (one
+       `guest_read` of 0x02110000 in a whole run with
+       `RSX_ENGINE_COHERENCE_LOG=1`), so it is not a lever any more.
+     - Race profile (2026-12-02, exact build): the five SPURS worker threads
+       and the mixer's `spu job` thread are each saturated, as is ppu main;
+       the RSX thread is at ~69%. The race is SPU-bound. `SPU_PROF` over the
+       race: Edge geometry (`jobmod_f976d268e0cf`) ~50% of SPU samples (top:
+       0xD08C 14%, 0x7B00 7%, 0xD574 5%, 0x7D08 4%); the SPU interpreter
+       (`spu_step`, `spu_decode1`, `spu_interp_run_until`, mostly the mixer's
+       DSP plugins) ~20%; lifted-code lookups (`spu_lifted_lookup*`,
+       `spu_lookup_memoized`) ~9%; float conversion and fix-ups (`spu_csflt`,
+       `spu__x4_*_fix`) ~10%. `HDFURY_SPU_FAST_FLOAT=ON` measured A-B-B-A:
+       no difference (exact 12.7 / 10.1, fast 12.6 / 12.2).
+     - So the levers, by size: Edge geometry natively on the GPU (the
+       experience-over-accuracy route; also removes the hole-fill path), a
+       native audio mixer (frees a whole core), and cheaper SPU dispatch.
+     - Edge, reverse-engineered (2026-12-02): module `f976d268e0cf` is
+       PlayStation Edge Geometry (its error strings name vertex/index
+       flavors, skinning, blend shapes, culling, the output ring and the
+       command-buffer hole). Culling is the function at LS 0xCCC8 (its loops
+       0xD08C/0xD574/0xD478: transform, divide by w, clip codes, fixed-point
+       screen coordinates); the call at 0x683C passes the culling flavor in
+       r4 (`shlqbyi $r4, $r97, 0` at 0x6834). The game uses flavors 2 and 3
+       (~5:1); flavor 0 skips culling. Forcing 0 renders correctly and leaves
+       the SPU workers mostly idle, but alone gains nothing: the extra
+       triangles moved the work to the RSX thread, which spent ~2/3 of its
+       busy time expanding vertices to float4 on the CPU
+       (`rsx_vertex_fetch_many`, `rsx_compact_be_f16`, ...).
+     - Done (patch 0012): raw vertex streams. A draw whose references are a
+       compact range sends the guest's own vertex records to the GPU: each
+       interleaved array is copied once, byte-swapped per 2/4-byte unit
+       (SSE2 / NEON masks per 16-byte chunk), and bound with the native
+       Vulkan format (half, snorm16, unorm8, sscaled, uscaled, float), so the
+       vertex fetch decodes it. CMP32 (Edge's X11Y11Z10 normals, in 14-byte
+       records) gets a binding of its own, expanded to snorm16x4 through two
+       lookup tables. Anything else (frequency dividers, inline/immediate
+       vertices) keeps the CPU path, as does any draw the backend refuses.
+       >99% of race draws go raw; the RSX thread drops from ~58% to ~38%
+       busy. `PS3RECOMP_ENG_RAW_VERTS=0` turns it off,
+       `PS3RECOMP_ENG_RAW_STATS=1` counts it. Race A-B-B-A (Edge culling on):
+       raw 13.2 / 11.0 vs CPU 11.4 / 11.3.
+     - Done (patch 0013 + `HDFURY_EDGE_GPU_CULL`, default ON): Edge culling
+       flavor 0 at lift time (`lift_jobmods.py --patch-insn`, which checks
+       the old word and lifts the patched copy; dispatch still verifies the
+       original bytes). With the raw path, A-B-B-A: culling off 13.3 / 12.3
+       vs on 11.6 / 10.7, ~+15%. The laptop was hot (all ~11-13 fps).
+     - `tools/apply-patches.sh` now finds how many patches are applied by
+       reverse-applying them newest first on a scratch copy: 0013 edits lines
+       0004 uses as context, so checking patches one by one broke.
+     - Next: the RSX thread drains every batch in flight ~80 times a second
+       (~150 ms/s waiting on the GPU): present, readbacks, resource
+       destruction. And the SPU workers are saturated again with culling on;
+       with it off, the main PPU thread and the mixer are the saturated ones.
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.

@@ -1,0 +1,63 @@
+--- a/tools/lift_jobmods.py
++++ b/tools/lift_jobmods.py
+@@ -428,6 +428,30 @@
+ PC_PROBE_ENTRIES = False
+ PC_PROBE_ONLY = []      # --pc-probe-only: module name substrings
+ PC_PROBE_RANGE = None   # --pc-probe-range: (lo, hi)
++# Set by --patch-insn: {name substring: [(ls_addr, old_word, new_word)]}.
++PATCH_INSNS = {}
++
++
++def patched_for_lift(raw, name):
++    """The module as it is lifted: `raw` with each --patch-insn for this
++    module applied (hdfury-recomp local patch). Only the lift sees it; the
++    content signature that dispatch verifies against guest memory stays the
++    original bytes. A word that is not the expected old one stops the lift:
++    a patch written for one build of a module must not land on another."""
++    out = bytearray(raw)
++    base = module_base(raw)
++    for key, edits in PATCH_INSNS.items():
++        if key not in name:
++            continue
++        for addr, old, new in edits:
++            off = addr - base
++            have = struct.unpack_from(">I", out, off)[0] if 0 <= off <= len(out) - 4 else None
++            if have != old:
++                sys.exit(f"--patch-insn {key}:{addr:X}: expected {old:08X}, found "
++                         f"{'nothing' if have is None else f'{have:08X}'}")
++            struct.pack_into(">I", out, off, new)
++            print(f"  {name}: LS {addr:05X} {old:08X} -> {new:08X}", file=sys.stderr)
++    return bytes(out)
+ # Set by --linear-entries: the instruction after each return starts a function.
+ LINEAR_ENTRIES = False
+ 
+@@ -472,12 +496,19 @@
+     ap.add_argument("--pc-probe-only", default="", metavar="NAMES",
+                     help="Comma-separated module name substrings: apply "
+                          "--pc-probe-entries only to those modules (bisecting).")
++    ap.add_argument("--patch-insn", action="append", default=[], metavar="NAME:ADDR:OLD:NEW",
++                    help="replace the instruction word at LS ADDR (hex) of each module whose "
++                         "name contains NAME, which must be OLD, with NEW, for the lift only "
++                         "(dispatch still verifies the original bytes). Repeatable.")
+     ap.add_argument("--pc-probe-range", default="", metavar="LO-HI",
+                     help="Only pc-probe seeds in [LO, HI) (hex LS addresses).")
+     args = ap.parse_args()
+     RETURN_ENTRIES = args.return_entries
+     PC_PROBE_ENTRIES = args.pc_probe_entries
+     PC_PROBE_ONLY = [s for s in args.pc_probe_only.split(",") if s]
++    for spec in args.patch_insn:
++        key, addr, old, new = spec.split(":")
++        PATCH_INSNS.setdefault(key, []).append((int(addr, 16), int(old, 16), int(new, 16)))
+     if args.pc_probe_range:
+         lo, hi = args.pc_probe_range.split("-")
+         PC_PROBE_RANGE = (int(lo, 16), int(hi, 16))
+@@ -534,7 +565,8 @@
+         if code_end is None:
+             print(f"  SKIP {name}: no reachable code", file=sys.stderr)
+             continue
+-        m = lift_module(raw, name, args.out, tmp_elf, args.merge_chunks, code_end)
++        m = lift_module(patched_for_lift(raw, name), name, args.out, tmp_elf,
++                        args.merge_chunks, code_end)
+         if not m:
+             continue
+         m.update(ea=eas[0], eas=eas, code_end=code_end)

@@ -150,6 +150,17 @@ set(_jobmods_dir "${CMAKE_CURRENT_BINARY_DIR}/jobmods")
 set(HDFURY_JOBMOD_LIFT_ARGS "--return-entries;--pc-probe-entries;--linear-entries" CACHE STRING
     "lift_jobmods.py options for the job modules")
 set(_jm_args ${HDFURY_JOBMOD_LIFT_ARGS})
+# Edge geometry (job module f976d268e0cf) culls every triangle on the SPUs
+# before the RSX sees it: half of all SPU time in a race. The host GPU culls
+# in hardware for nothing, so pass Edge culling flavor 0 (none) instead of the
+# game's (2 or 3): `shlqbyi $r4, $r97, 0` at LS 0x6834, the flavor argument of
+# the call to the culling function at 0xCCC8, becomes `il $r4, 0`. Needs the
+# raw vertex path (patch 0012), or the extra triangles cost the RSX thread
+# more than the SPUs save. See docs/PLAN.md.
+option(HDFURY_EDGE_GPU_CULL "Leave triangle culling to the GPU instead of Edge on the SPUs" ON)
+if(HDFURY_EDGE_GPU_CULL)
+    list(APPEND _jm_args "--patch-insn" "f976d268e0cf:6834:3FE03084:40800004")
+endif()
 file(SHA256 "${GAME_ELF}" _jm_stamp)
 string(APPEND _jm_stamp " ${_jm_args}")
 foreach(_tool IN ITEMS lift_jobmods.py spu_lifter.py wrap_spu_elf.py find_spu_functions.py spu_disasm.py)
