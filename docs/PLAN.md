@@ -309,6 +309,43 @@ to **02.51**) into native executables, built on
      - So the levers, by size: Edge geometry natively on the GPU (the
        experience-over-accuracy route; also removes the hole-fill path), a
        native audio mixer (frees a whole core), and cheaper SPU dispatch.
+     - Edge, reverse-engineered (2026-12-02): module `f976d268e0cf` is
+       PlayStation Edge Geometry (its error strings name vertex/index
+       flavors, skinning, blend shapes, culling, the output ring and the
+       command-buffer hole). Culling is the function at LS 0xCCC8 (its loops
+       0xD08C/0xD574/0xD478: transform, divide by w, clip codes, fixed-point
+       screen coordinates); the call at 0x683C passes the culling flavor in
+       r4 (`shlqbyi $r4, $r97, 0` at 0x6834). The game uses flavors 2 and 3
+       (~5:1); flavor 0 skips culling. Forcing 0 renders correctly and leaves
+       the SPU workers mostly idle, but alone gains nothing: the extra
+       triangles moved the work to the RSX thread, which spent ~2/3 of its
+       busy time expanding vertices to float4 on the CPU
+       (`rsx_vertex_fetch_many`, `rsx_compact_be_f16`, ...).
+     - Done (patch 0012): raw vertex streams. A draw whose references are a
+       compact range sends the guest's own vertex records to the GPU: each
+       interleaved array is copied once, byte-swapped per 2/4-byte unit
+       (SSE2 / NEON masks per 16-byte chunk), and bound with the native
+       Vulkan format (half, snorm16, unorm8, sscaled, uscaled, float), so the
+       vertex fetch decodes it. CMP32 (Edge's X11Y11Z10 normals, in 14-byte
+       records) gets a binding of its own, expanded to snorm16x4 through two
+       lookup tables. Anything else (frequency dividers, inline/immediate
+       vertices) keeps the CPU path, as does any draw the backend refuses.
+       >99% of race draws go raw; the RSX thread drops from ~58% to ~38%
+       busy. `PS3RECOMP_ENG_RAW_VERTS=0` turns it off,
+       `PS3RECOMP_ENG_RAW_STATS=1` counts it. Race A-B-B-A (Edge culling on):
+       raw 13.2 / 11.0 vs CPU 11.4 / 11.3.
+     - Done (patch 0013 + `HDFURY_EDGE_GPU_CULL`, default ON): Edge culling
+       flavor 0 at lift time (`lift_jobmods.py --patch-insn`, which checks
+       the old word and lifts the patched copy; dispatch still verifies the
+       original bytes). With the raw path, A-B-B-A: culling off 13.3 / 12.3
+       vs on 11.6 / 10.7, ~+15%. The laptop was hot (all ~11-13 fps).
+     - `tools/apply-patches.sh` now finds how many patches are applied by
+       reverse-applying them newest first on a scratch copy: 0013 edits lines
+       0004 uses as context, so checking patches one by one broke.
+     - Next: the RSX thread drains every batch in flight ~80 times a second
+       (~150 ms/s waiting on the GPU): present, readbacks, resource
+       destruction. And the SPU workers are saturated again with culling on;
+       with it off, the main PPU thread and the mixer are the saturated ones.
      - `SPU_PROF` sampling during boot changed which screens the game showed
        (Language Selection; EULA, Update Announcement) in two runs: a timing
        race somewhere, to look at later. `SPU_PROF=<s>,<delay>` starts later.
