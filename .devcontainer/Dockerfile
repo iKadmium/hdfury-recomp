@@ -65,6 +65,24 @@ ENV PATH=/opt/venv/bin:$PATH \
     XWIN_DIR=/opt/xwin \
     CCACHE_DIR=/ccache
 
+# Linux ARM64 cross-compiling (cmake/toolchains/linux-arm64-clang.cmake): SDL2
+# from Debian's arm64 multiarch packages, and glslang cross-built at the same
+# version as the other platforms into /opt/arm64. A layer of its own, after
+# the Windows ones, so adding it doesn't rebuild them.
+COPY cmake/toolchains/linux-arm64-clang.cmake /opt/toolchains/linux-arm64-clang.cmake
+RUN dpkg --add-architecture arm64 && apt-get update \
+ && apt-get install -y --no-install-recommends libsdl2-dev:arm64 \
+ && rm -rf /var/lib/apt/lists/* \
+ && git clone -q --depth 1 --branch ${GLSLANG_VER} https://github.com/KhronosGroup/glslang.git /tmp/glslang \
+ && cmake -S /tmp/glslang -B /tmp/glslang/build -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/linux-arm64-clang.cmake \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/arm64 \
+        -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DGLSLANG_ENABLE_INSTALL=ON \
+        -DENABLE_GLSLANG_BINARIES=OFF -DBUILD_SHARED_LIBS=OFF \
+ && cmake --build /tmp/glslang/build \
+ && cmake --install /tmp/glslang/build \
+ && rm -rf /tmp/glslang
+
 # Non-root user matching the usual host UID.
 RUN useradd -m -u 1000 -s /bin/bash dev && echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev \
  && mkdir -p /ccache && chown dev:dev /ccache

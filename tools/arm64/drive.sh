@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Runs ON the ARM64 Linux device (tools/run-arm64.sh copies it there): boot the
+# game from ~/hdfury, press CROSS through the front end until a race loads,
+# start the race and hold CROSS (accelerate), dump a frame every 10 s, stop
+# <seconds> after InGame. Same pad logic as tools/drive-to-race.sh.
+#   drive.sh [seconds after InGame]   (default 60)
+# Expects ~/hdfury/hdfury and ~/hdfury/data/{elf/EBOOT.elf,extracted/disc,hdd0}.
+# Output in ~/hdfury/out: race.log, ff_NNN.ppm.
+set -uo pipefail
+cd "$HOME/hdfury"
+AFTER="${1:-60}"
+OUT="$PWD/out"
+rm -rf "$OUT"; mkdir -p "$OUT"
+PAD="$OUT/pad.txt"; LOG="$OUT/race.log"; : > "$PAD"
+
+PAD_FILE="$PAD" PS3RECOMP_VK_DUMP="$OUT/ff.ppm" PS3RECOMP_VK_DUMP_EVERY="${PS3RECOMP_VK_DUMP_EVERY:-30}" \
+HDFURY_FPS="${HDFURY_FPS:-1}" \
+    ./hdfury data/elf/EBOOT.elf data/extracted/disc data/hdd0 > "$LOG" 2>&1 &
+PID=$!
+( i=0; while kill -0 "$PID" 2>/dev/null; do
+      sleep 10; i=$((i + 1))
+      [ -f "$OUT/ff.ppm" ] && cp "$OUT/ff.ppm" "$OUT/ff_$(printf %03d $i).ppm"
+  done ) & DUMPER=$!
+
+last=""
+deadline=$((SECONDS + 900))
+while kill -0 "$PID" 2>/dev/null && [ $SECONDS -lt $deadline ]; do
+    sleep 2
+    screen=$(grep -aoE 'Switching Screen "[^"]*" to "[^"]*"' "$LOG" | tail -1 | sed -E 's/.* to "([^"]*)"/\1/')
+    [ "$screen" != "$last" ] && { echo "[drive] screen: $screen"; last="$screen"; }
+    case "$screen" in
+        InGame|HUD) break ;;
+        *) [ -s "$PAD" ] || echo 0x4000 > "$PAD" ;;   # CROSS through every menu
+    esac
+done
+if ! kill -0 "$PID" 2>/dev/null; then
+    echo "[drive] the game exited before the race; tail of the log:"
+    tail -20 "$LOG"
+    kill $DUMPER 2>/dev/null
+    exit 1
+fi
+echo "[drive] in game; running ${AFTER}s more"
+end=$((SECONDS + AFTER))
+if [ "${DRIVE_RACE_INPUT:-1}" != 0 ]; then
+    sleep 5
+    for _ in 1 2 3; do echo 0x4000 > "$PAD"; sleep 2; done
+    echo "[drive] race started (CROSS); holding CROSS to accelerate"
+    while [ $SECONDS -lt $end ] && kill -0 "$PID" 2>/dev/null; do
+        [ -s "$PAD" ] || echo "0x4000 600" > "$PAD"
+        sleep 1
+    done
+fi
+[ $SECONDS -lt $end ] && sleep $((end - SECONDS))
+kill "$PID" 2>/dev/null; sleep 2; kill -9 "$PID" 2>/dev/null
+kill $DUMPER 2>/dev/null
+rm -f "$OUT/ff.ppm" "$PAD"
+echo "[drive] done"
