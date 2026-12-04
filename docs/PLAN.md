@@ -373,6 +373,21 @@ to **02.51**) into native executables, built on
        Drains left: `eng_zdepth_to_guest` ~5/s (~2% of the RSX thread).
        Race A-B-B-A against the previous build: 21.9 / 19.4 vs 13.5 / 12.5
        (~+59%).
+     - Race profile after the drains (2026-12-04, ~35 fps cool): ppu main and
+       the mixer saturated, SPURS workers ~72%, RSX thread ~57%. The main
+       thread is mostly waiting: 52-55% in `func_004521C4` (its wait for the
+       RSX reference), 12-15% in `func_00479C50` (a spin on eight 16-bit
+       SPU-job progress counters, no sleep); about a third of a core is game
+       work. The race is latency-bound through the PPU -> SPU (Edge) -> RSX
+       walker -> GPU chain, not short of CPU.
+     - Done (patch 0015): wake the FIFO walker when an SPU transfer fills the
+       hole it is parked on. The port's walker loop waits up to 4 ms between
+       passes unless kicked, and an SPU hole fill never kicked it, so a hole
+       Edge filled late cost up to a timeout (~270 parks/s). `GCM_HOLE_WAKE=0`
+       turns it off. A-B-B-A: on 24.9 / 21.9 vs off 21.9 / 21.5 (~+8%).
+     - Next for the chain: what the RSX walker waits on between passes now
+       (parks still ~630/s with the wake), and whether the PPU's
+       `func_004521C4` waits for a reference several commands behind `put`.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a
