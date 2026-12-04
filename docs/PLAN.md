@@ -427,6 +427,37 @@ to **02.51**) into native executables, built on
        expansion in Edge's loop even before the float work): keeping SPU
        registers in host registers within a function, the remaining
        write-diagnostic calls, dispatch lookups. Or native Edge.
+     - Native Edge: decided 2026-12-05. Clean reverse engineering from the
+       game's own module, never copying code; the lifted module is the oracle
+       (differential tests, job by job), and any job the native code doesn't
+       recognise keeps running lifted. If stuck, stop and ask before
+       consulting anything else.
+     - Edge job inventory (`HDFURY_EDGE_INVENTORY=<file>,<delay s>,<max>`,
+       game/edge_inventory.cpp; observer hooks in the job module at LS
+       0x6500, the job's main function, and 0x6830, its call to culling).
+       10,000 race jobs (~23,000 a second, ~560 a frame):
+       - The job wrapper gets r3 = 0xDBD780 (shared state, main memory),
+         r4 = the command-buffer hole's EA (0x40xxxxxx), r5/r6 small
+         offsets or sizes, r7-r9 floats near 1/128, r10 = 0. It DMAs its
+         real inputs itself.
+       - Edge's context (LS 0x3F680 at the culling call) starts with a
+         16-byte configuration: `83 hh 10 10 10 10 10 00 | nv:16 ni:16 |
+         FFFFFFFF`. hh x 16 is the hole size (112-272 bytes, the hole-fill
+         sizes seen in the timeline); nv/ni the vertex and index counts
+         (8-1,360 vertices, ~2.2 indices a vertex). **Every job has the same
+         format bytes** (all 0x10, skinning-matrix format 0): one vertex and
+         index format family, no skinning.
+       - Then input-stream pointers (+0x10-0x1C, +0x50-0x5C), a 3x4 transform
+         at +0xA0 (identity for 63%: static geometry), a 4x4 view-projection
+         at +0xE0, the viewport at +0xD4 (1280x720, and 512/256/128 for the
+         shadow-map passes), the screen transform at +0x120, pass flags at
+         +0x140, and a stream layout at +0x15C/+0x160 (`1/01000000` or
+         `3/01020900`: likely one vs three vertex streams). Culling flavor
+         2 for the main view, 3 for the shadow passes.
+       - So the native version needs one input format, one index scheme,
+         one output format, two stream layouts and the pass variants.
+         Next: the input vertex format and index compression, from the code
+         that reads the streams.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

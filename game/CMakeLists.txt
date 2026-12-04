@@ -97,43 +97,47 @@ set(HDFURY_SPU_HOOKS
     "${_fios}:000094B0:hdfury_spu_lfq_pop_begin"
     "${_fios}:00009398:hdfury_spu_lfq_pop_end")
 # Every generated source is first stripped of hooks from earlier configures, so
-# the list above is the whole truth; a file is rewritten only if it changes.
-file(GLOB _spu_srcs "${CMAKE_CURRENT_BINARY_DIR}/generated_spu/*/spu_recomp.c")
-set(_hook_re "\n    { extern int [A-Za-z0-9_]+\\(spu_context\\*\\); if \\([A-Za-z0-9_]+\\(ctx\\)\\) { SPU_RET\\(ctx\\); } } /\\* hdfury hook \\*/")
-foreach(_src IN LISTS _spu_srcs)
-    file(READ "${_src}" _orig)
-    string(REGEX REPLACE "${_hook_re}" "" _text "${_orig}")
-    get_filename_component(_img "${_src}" DIRECTORY)
-    get_filename_component(_img "${_img}" NAME)
-    foreach(hook IN LISTS HDFURY_SPU_HOOKS)
+# the list given is the whole truth; a file is rewritten only if it changes.
+# Sources are <dir>/<image>/spu_recomp.c; a hook names its image by <image>.
+function(hdfury_apply_spu_hooks dir hooks)
+    file(GLOB _srcs "${dir}/*/spu_recomp.c")
+    set(_hook_re "\n    { extern int [A-Za-z0-9_]+\\(spu_context\\*\\); if \\([A-Za-z0-9_]+\\(ctx\\)\\) { SPU_RET\\(ctx\\); } } /\\* hdfury hook \\*/")
+    foreach(_src IN LISTS _srcs)
+        file(READ "${_src}" _orig)
+        string(REGEX REPLACE "${_hook_re}" "" _text "${_orig}")
+        get_filename_component(_img "${_src}" DIRECTORY)
+        get_filename_component(_img "${_img}" NAME)
+        foreach(hook IN LISTS hooks)
+            string(REPLACE ":" ";" _h "${hook}")
+            list(GET _h 0 _himg)
+            if(NOT _himg STREQUAL _img)
+                continue()
+            endif()
+            list(GET _h 1 _addr)
+            list(GET _h 2 _fn)
+            set(_sig "void ${_img}_spu_func_${_addr}(spu_context* ctx) {")
+            string(FIND "${_text}" "${_sig}" _at)
+            if(_at EQUAL -1)
+                message(FATAL_ERROR "SPU hook ${hook}: function not found in ${_src}")
+            endif()
+            string(REPLACE "${_sig}"
+                "${_sig}\n    { extern int ${_fn}(spu_context*); if (${_fn}(ctx)) { SPU_RET(ctx); } } /* hdfury hook */"
+                _text "${_text}")
+            message(STATUS "Game:            SPU hook ${_fn} at ${_img}+0x${_addr}")
+        endforeach()
+        if(NOT _text STREQUAL _orig)
+            file(WRITE "${_src}" "${_text}")
+        endif()
+    endforeach()
+    foreach(hook IN LISTS hooks)
         string(REPLACE ":" ";" _h "${hook}")
         list(GET _h 0 _himg)
-        if(NOT _himg STREQUAL _img)
-            continue()
+        if(NOT EXISTS "${dir}/${_himg}/spu_recomp.c")
+            message(FATAL_ERROR "SPU hook ${hook}: image ${_himg} was not generated")
         endif()
-        list(GET _h 1 _addr)
-        list(GET _h 2 _fn)
-        set(_sig "void ${_img}_spu_func_${_addr}(spu_context* ctx) {")
-        string(FIND "${_text}" "${_sig}" _at)
-        if(_at EQUAL -1)
-            message(FATAL_ERROR "SPU hook ${hook}: function not found in ${_src}")
-        endif()
-        string(REPLACE "${_sig}"
-            "${_sig}\n    { extern int ${_fn}(spu_context*); if (${_fn}(ctx)) { SPU_RET(ctx); } } /* hdfury hook */"
-            _text "${_text}")
-        message(STATUS "Game:            SPU hook ${_fn} at ${_img}+0x${_addr}")
     endforeach()
-    if(NOT _text STREQUAL _orig)
-        file(WRITE "${_src}" "${_text}")
-    endif()
-endforeach()
-foreach(hook IN LISTS HDFURY_SPU_HOOKS)
-    string(REPLACE ":" ";" _h "${hook}")
-    list(GET _h 0 _himg)
-    if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/generated_spu/${_himg}/spu_recomp.c")
-        message(FATAL_ERROR "SPU hook ${hook}: image ${_himg} was not generated")
-    endif()
-endforeach()
+endfunction()
+hdfury_apply_spu_hooks("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" "${HDFURY_SPU_HOOKS}")
 # ---------------------------------------------------------------------------
 # SPURS job modules linked into the EBOOT (Wws_Job jobs: Edge geometry, the MP3
 # decoder, ...). They are streamed into the job code buffer at LS 0x4000 by the
@@ -186,6 +190,15 @@ if(NOT _jm_old STREQUAL _jm_stamp)
     endif()
     file(WRITE "${_jobmods_dir}/lift.stamp" "${_jm_stamp}")
 endif()
+# Hooks in job modules, as for the SPU images above (image = module name).
+#   - Edge geometry: hdfury_edge_job_observe at the job's main function (LS
+#     0x6500) records each job's parameters for HDFURY_EDGE_INVENTORY
+#     (edge_inventory.cpp), and hdfury_edge_cull_observe at its call to the
+#     culling function (0x6830) records Edge's context. Neither handles the call.
+set(HDFURY_JOBMOD_HOOKS
+    "jobmod_f976d268e0cf_e0030:00006500:hdfury_edge_job_observe"
+    "jobmod_f976d268e0cf_e0030:00006830:hdfury_edge_cull_observe")
+hdfury_apply_spu_hooks("${_jobmods_dir}" "${HDFURY_JOBMOD_HOOKS}")
 file(GLOB _jobmod_sources "${_jobmods_dir}/*/spu_recomp.c")
 list(APPEND _jobmod_sources "${_jobmods_dir}/jobmods_register.c")
 list(LENGTH _jobmod_sources _n)
@@ -213,6 +226,7 @@ add_executable(hdfury
     main.cpp
     stubs.cpp
     spurs_lfqueue.cpp
+    edge_inventory.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
