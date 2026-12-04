@@ -385,9 +385,18 @@ to **02.51**) into native executables, built on
        passes unless kicked, and an SPU hole fill never kicked it, so a hole
        Edge filled late cost up to a timeout (~270 parks/s). `GCM_HOLE_WAKE=0`
        turns it off. A-B-B-A: on 24.9 / 21.9 vs off 21.9 / 21.5 (~+8%).
-     - Next for the chain: what the RSX walker waits on between passes now
-       (parks still ~630/s with the wake), and whether the PPU's
-       `func_004521C4` waits for a reference several commands behind `put`.
+     - Park timing (temporary instrumentation): ~800 parks/s (~22 a frame),
+       60-70% resolved within 0.2 ms, a tail of 0.5-4.5 ms; ~20% of the
+       walker's time parked, plus ~40 full 4 ms idle timeouts a second.
+       `PS3RECOMP_GCM_PPU_PUT_KICK=1` + `..._SPU_PUT_KICK=1` (both opt-in
+       upstream) cut the timeouts to a few, but the walker then just parked
+       longer (~36% of its time) and fps didn't move: the walker waits on
+       Edge. Kernel admission isn't the delay either: polling instead of the
+       SPURS kernel's 1 ms wait, A-B-B-A 23.2 / 18.9 vs 21.6 / 21.6. And the
+       SPU threads are idle ~58% of the time (outside the executable in
+       `SPU_PROF`). So Edge's holes arrive late without the SPUs being busy:
+       the latency is in the job chain itself (when the PPU pushes jobs, how
+       long each takes), not in capacity or wake-ups.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a
