@@ -475,9 +475,17 @@ to **02.51**) into native executables, built on
          15,752 vertices in 24 jobs match Edge's decoded table exactly.**
          The rest of a 14-byte record looks like a packed normal (32 bits)
          and two half floats; 18 and 22 add attributes.
-       - Next: the other attributes, then index decompression (`0x96F0`
-         or `0x124D0` sets the index pointers), then the output and the
-         hole's commands.
+       - Normals: in static jobs the normal table matches the 32-bit word at
+         record offset +6, X11Y11Z10 (x in the low bits) with the PS3
+         rule (2c+1)/(2^n-1), exactly (tools/edge-re/match_attributes.py).
+         The other tables at the culling call hold derived data (world-space
+         positions, normals with a plane-distance-like w), not decoded
+         inputs; attributes culling doesn't need (likely the half-float
+         pair at +10) probably pass through to the output untouched.
+       - So what must be reproduced exactly is Edge's **output**: the vertex
+         records it writes to the ring, the index list, and the hole's
+         commands. Next: capture those per job (the job's DMA puts) and
+         compare them with the input records; then index decompression.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

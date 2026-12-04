@@ -28,6 +28,7 @@ The delays count from the first Edge job (the intro has some); with
 | `job_kinds.py <file>.ctx` | inventory | the distinct job configurations |
 | `phases.py <prefix> [n]` | snapshots | what changes between the four points |
 | `check_positions.py <prefix>` | snapshots | the decoded-position check below |
+| `match_attributes.py <prefix>` | snapshots | which record bytes decode to each attribute table |
 
 ## What's known
 
