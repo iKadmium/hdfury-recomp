@@ -287,12 +287,23 @@ endif()
 # HDFURY_SPU_FAST_FLOAT: lifted SPU code does single-precision float maths with
 # the host's IEEE operations instead of ps3recomp's bit-exact SPU emulation
 # (local patch 0007; see the end of runtime/spu/spu_helpers.h). The
-# interpreter and runtime stay exact. Off by default: with SPU number rules
-# matched where WipEout HD needs them (fma is bit-exact, see
-# HDFURY_SPU_FAST_FLOAT_MASK), the race ran no faster than with exact maths,
-# and an earlier round-to-nearest fma made the track vanish.
-option(HDFURY_SPU_FAST_FLOAT "Approximate SPU float maths in lifted SPU code" OFF)
+# interpreter and runtime stay exact. SPU number rules are matched where
+# WipEout HD needs them: every group is bit-exact against the exact helpers
+# over 1M lanes of every value class (an earlier round-to-nearest fma made the
+# track vanish). On by default since the race became bound by Edge's SPU
+# throughput (2026-12-05): A-B-B-A 26.7 / 23.4 vs exact 21.2 / 21.2 fps (~+18%);
+# Edge's hot loop compiles to ~30% fewer instructions. Before that it made no
+# difference, the race being paced elsewhere.
+option(HDFURY_SPU_FAST_FLOAT "Approximate SPU float maths in lifted SPU code" ON)
 set(_spu_defs SPU_USE_DISPATCH_MT)
+# HDFURY_SPU_LS_READ_DIAG: keep ps3recomp's local-store read diagnostics (the
+# SPU_LS_PROBE / watch / WWS-probe hooks) in lifted SPU code. Off: their gate is
+# a call that may write memory on every local-store read, so the compiler
+# reloads the SPU registers it holds after each one (local patch 0016).
+option(HDFURY_SPU_LS_READ_DIAG "Keep local-store read diagnostics in lifted SPU code" OFF)
+if(NOT HDFURY_SPU_LS_READ_DIAG)
+    list(APPEND _spu_defs SPU_LS_READ_DIAG=0)
+endif()
 if(HDFURY_SPU_FAST_FLOAT)
     list(APPEND _spu_defs SPU_FAST_FLOAT)
     # HDFURY_SPU_FAST_FLOAT_MASK: which helper groups go fast (see spu_helpers.h).
