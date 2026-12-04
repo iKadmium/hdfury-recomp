@@ -67,8 +67,10 @@ void init()
 }
 }  // namespace
 
+extern "C" int hdfury_edge_phase_a(spu_context* ctx);
 extern "C" int hdfury_edge_job_observe(spu_context* ctx)
 {
+    hdfury_edge_phase_a(ctx);
     if (g_state == 0 || g_state == 3) return 0;
     std::lock_guard<std::mutex> lock(g_mu);
     if (g_state < 0) init();
@@ -109,8 +111,90 @@ extern "C" int hdfury_edge_job_observe(spu_context* ctx)
  * 64 bytes at each of its first 64 words that looks like an LS pointer (zeros
  * otherwise), into <file>.ctx. Record: u32 'EDGC', u32 job sequence, u32 r88,
  * u32 r97, 1024 bytes, 64 x 64 bytes. */
+/* HDFURY_EDGE_LSDUMP=<prefix>,<delay s>,<count>: for <count> jobs, write the
+ * whole local store twice: <prefix>_<n>.pre.ls just before Edge decodes the
+ * job's vertex streams (LS 0x67E8, after the inputs have arrived) and
+ * <prefix>_<n>.ls at its call to culling (0x6830), when the decoded attribute
+ * tables have replaced the inputs. 256 KB each, for working out Edge's stream
+ * formats offline. At most a quarter are jobs of over 256 vertices, so small
+ * ones (easy to read) dominate. Delay as above. */
+namespace {
+std::mutex g_ls_mu;
+int g_ls_state = -1;
+char g_ls_prefix[480];
+std::chrono::steady_clock::time_point g_ls_start;
+unsigned g_ls_left, g_ls_big, g_ls_done;
+thread_local int t_ls_pick = -1;   // this thread's current job's snapshot number
+
+void ls_write(const spu_context* ctx, int n, const char* sfx)
+{
+    char path[520];
+    snprintf(path, sizeof path, "%s_%03d%s", g_ls_prefix, n, sfx);
+    if (FILE* f = fopen(path, "wb")) { fwrite(ctx->ls, 1, SPU_LS_SIZE, f); fclose(f); }
+}
+}  // namespace
+
+/* The job is picked at its main function (LS 0x6500), then snapshotted at
+ * each phase: <prefix>_<n>.a.ls at 0x6500, .b.ls after the job manager has
+ * handed it its buffers (0x6650), .pre.ls just before the calls that
+ * transform the vertices (0x67E8), and .ls at the culling call (0x6830). */
+extern "C" int hdfury_edge_phase_a(spu_context* ctx)
+{
+    std::lock_guard<std::mutex> lock(g_ls_mu);
+    t_ls_pick = -1;
+    if (g_ls_state == 0) return 0;
+    if (g_ls_state < 0) {
+        const char* e = getenv("HDFURY_EDGE_LSDUMP");
+        g_ls_state = 0;
+        if (!e || !*e) return 0;
+        const char* c1 = strchr(e, ',');
+        size_t n = c1 ? (size_t)(c1 - e) : strlen(e);
+        if (n >= sizeof g_ls_prefix) n = sizeof g_ls_prefix - 1;
+        memcpy(g_ls_prefix, e, n); g_ls_prefix[n] = 0;
+        double delay = c1 ? atof(c1 + 1) : 0;
+        const char* c2 = c1 ? strchr(c1 + 1, ',') : nullptr;
+        g_ls_left = c2 ? (unsigned)atoi(c2 + 1) : 32;
+        g_ls_start = std::chrono::steady_clock::now() + std::chrono::microseconds((long long)(delay * 1e6));
+        g_ls_state = 1;
+    }
+    if (!g_ls_left || std::chrono::steady_clock::now() < g_ls_start) return 0;
+    t_ls_pick = (int)g_ls_done;
+    ls_write(ctx, t_ls_pick, ".a.ls");
+    g_ls_done++; g_ls_left--;
+    return 0;
+}
+
+extern "C" int hdfury_edge_phase_b(spu_context* ctx)
+{
+    if (t_ls_pick < 0) return 0;
+    std::lock_guard<std::mutex> lock(g_ls_mu);
+    ls_write(ctx, t_ls_pick, ".b.ls");
+    return 0;
+}
+
+extern "C" int hdfury_edge_predecode_observe(spu_context* ctx)
+{
+    if (t_ls_pick < 0) return 0;
+    std::lock_guard<std::mutex> lock(g_ls_mu);
+    ls_write(ctx, t_ls_pick, ".pre.ls");
+    char path[520];   /* and the 128 registers, as the SPU holds them (u32 x 4, host order) */
+    snprintf(path, sizeof path, "%s_%03d.pre.regs", g_ls_prefix, t_ls_pick);
+    if (FILE* f = fopen(path, "wb")) { fwrite(ctx->gpr, 16, 128, f); fclose(f); }
+    return 0;
+}
+
+static void edge_lsdump(spu_context* ctx)
+{
+    if (t_ls_pick < 0) return;
+    std::lock_guard<std::mutex> lock(g_ls_mu);
+    ls_write(ctx, t_ls_pick, ".ls");
+    if (!g_ls_left) fprintf(stderr, "[edge-inv] %u local-store snapshot pairs written\n", g_ls_done);
+    t_ls_pick = -1;
+}
+
 extern "C" int hdfury_edge_cull_observe(spu_context* ctx)
 {
+    edge_lsdump(ctx);
     if (g_state != 2 || !g_cf) return 0;
     std::lock_guard<std::mutex> lock(g_mu);
     if (g_state != 2 || !g_cf) return 0;

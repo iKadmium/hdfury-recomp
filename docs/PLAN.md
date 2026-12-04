@@ -458,6 +458,26 @@ to **02.51**) into native executables, built on
          one output format, two stream layouts and the pass variants.
          Next: the input vertex format and index compression, from the code
          that reads the streams.
+     - Edge input format, part 1 (local-store snapshots at four points of
+       the job, `HDFURY_EDGE_LSDUMP`; scripts in tools/edge-re/):
+       - Phases: the job manager hands over buffers (0x65CC-0x664C,
+         indirect calls through the job's argument block), `0x96F0` builds
+         Edge's context, `0x124D0(context, r82, ...)` decodes the vertices
+         (and `0x12600` follows), then culling. The raw stream is in local
+         store before the main function starts.
+       - The job's parameter block (`r84`, LS 0x3F600): shared state EA,
+         hole EA, position scale (3 floats, +0x10), position offset (3
+         floats, +0x20), a count (1 or 3, +0x30), record stride (+0x34: 14,
+         18 or 22 bytes).
+       - Vertex stream (`r82`): interleaved big-endian records of that
+         stride; position = three int16 at offset 0, decoded as
+         int16 x scale + offset per axis (single precision). **15,752 of
+         15,752 vertices in 24 jobs match Edge's decoded table exactly.**
+         The rest of a 14-byte record looks like a packed normal (32 bits)
+         and two half floats; 18 and 22 add attributes.
+       - Next: the other attributes, then index decompression (`0x96F0`
+         or `0x124D0` sets the index pointers), then the output and the
+         hole's commands.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a
