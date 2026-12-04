@@ -1,0 +1,21 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1861,6 +1861,18 @@
+     u32 io = gcm_ea2io_range(ea, &room);
+     if (io == 0xFFFFFFFFu || size > room) return;   /* not in RSX-visible memory */
+ 
++    /* A hole filled under a parked walker (hdfury-recomp local patch). The
++     * walker stops at a self-JUMP placeholder ("park") until an SPU job
++     * writes the commands over it, then waits for a kick or its idle timeout
++     * (4 ms in the port's loop) before it looks again. Edge geometry fills
++     * ~1,500 holes a frame, so a hole filled late cost up to a whole timeout,
++     * and the PPU waiting on the RSX's progress paid it. Wake the walker when
++     * the transfer covers the word it is parked on. GCM_HOLE_WAKE=0: off. */
++    { static int on = -1;
++      if (on < 0) { const char* e = getenv("GCM_HOLE_WAKE"); on = !(e && *e == '0'); }
++      const u32 parked = *(volatile u32*)&park_off;
++      if (on && parked && parked - io < size) gcm_walker_wake(); }
++
+     /* Coalesce with the previous block when an SPU emits one buffer in several
+      * transfers -- otherwise only the last fragment is remembered and the
+      * walker still starts in the middle of the stream. */

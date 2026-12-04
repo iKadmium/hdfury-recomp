@@ -1,0 +1,21 @@
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -655,10 +655,17 @@
+     g_spu_ls_rdiag = g_spu_ls_probe || spu_ls_wws_probe_on() || g_spu_ls_watch_n != 0;
+ }
+ 
++/* SPU_LS_READ_DIAG=0 (hdfury-recomp local patch): compile the read
++ * diagnostics (probe, watches, WWS probe) out of the lifted code. The gate
++ * costs more than its test: a call that may write memory, on every local-store
++ * read, makes the compiler reload the SPU registers it holds after each one. */
++#ifndef SPU_LS_READ_DIAG
++#define SPU_LS_READ_DIAG 1
++#endif
+ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+ {
+     u128 v;
+-    if (__builtin_expect(g_spu_ls_rdiag != 0, 0))
++    if (SPU_LS_READ_DIAG && __builtin_expect(g_spu_ls_rdiag != 0, 0))
+         spu_ls_read_diag(ctx, lsa);
+     lsa &= SPU_LS_MASK & ~0xFu;
+     const uint8_t* p = &ctx->ls[lsa];

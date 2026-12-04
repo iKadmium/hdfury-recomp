@@ -373,6 +373,60 @@ to **02.51**) into native executables, built on
        Drains left: `eng_zdepth_to_guest` ~5/s (~2% of the RSX thread).
        Race A-B-B-A against the previous build: 21.9 / 19.4 vs 13.5 / 12.5
        (~+59%).
+     - Race profile after the drains (2026-12-04, ~35 fps cool): ppu main and
+       the mixer saturated, SPURS workers ~72%, RSX thread ~57%. The main
+       thread is mostly waiting: 52-55% in `func_004521C4` (its wait for the
+       RSX reference), 12-15% in `func_00479C50` (a spin on eight 16-bit
+       SPU-job progress counters, no sleep); about a third of a core is game
+       work. The race is latency-bound through the PPU -> SPU (Edge) -> RSX
+       walker -> GPU chain, not short of CPU.
+     - Done (patch 0015): wake the FIFO walker when an SPU transfer fills the
+       hole it is parked on. The port's walker loop waits up to 4 ms between
+       passes unless kicked, and an SPU hole fill never kicked it, so a hole
+       Edge filled late cost up to a timeout (~270 parks/s). `GCM_HOLE_WAKE=0`
+       turns it off. A-B-B-A: on 24.9 / 21.9 vs off 21.9 / 21.5 (~+8%).
+     - Park timing (temporary instrumentation): ~800 parks/s (~22 a frame),
+       60-70% resolved within 0.2 ms, a tail of 0.5-4.5 ms; ~20% of the
+       walker's time parked, plus ~40 full 4 ms idle timeouts a second.
+       `PS3RECOMP_GCM_PPU_PUT_KICK=1` + `..._SPU_PUT_KICK=1` (both opt-in
+       upstream) cut the timeouts to a few, but the walker then just parked
+       longer (~36% of its time) and fps didn't move: the walker waits on
+       Edge. Kernel admission isn't the delay either: polling instead of the
+       SPURS kernel's 1 ms wait, A-B-B-A 23.2 / 18.9 vs 21.6 / 21.6. And the
+       SPU threads are idle ~58% of the time (outside the executable in
+       `SPU_PROF`). So Edge's holes arrive late without the SPUs being busy:
+       the latency is in the job chain itself (when the PPU pushes jobs, how
+       long each takes), not in capacity or wake-ups.
+     - Frame timeline (temporary `GCM_TIMELINE` event ring: put stores, SPU
+       fills, parks, fences, ref polls; one second of race, ~34 fps): one
+       fence per frame. When the walker reaches it, the main thread moves put
+       to the next frame (a small block that jumps to that frame's command
+       list) within 0.05 ms, then polls the ref for the whole frame. The
+       walker then follows the frame as five SPURS workers fill its ~1,500
+       Edge holes over ~80% of it (~70 us of SPU time a job). **The frame
+       time is Edge's throughput on five SPU threads.** The "idle" SPU
+       samples were other SPU threads; the workers are 72-100% busy. The
+       game's SPURS instance has 5 SPUs and Edge keeps per-SPU resources, so
+       more workers isn't an option.
+     - Walker CPU after the raw vertex path: ~40% index handling (remap,
+       topology rewrite, per-index refs). Done (patch 0016): raw index
+       buffers. An indexed triangle list from one run uploads the guest's own
+       16/32-bit indices (byte-swapped in bulk) and draws with
+       `vertexOffset = -lo`; one pass finds the range. Falls back for other
+       topologies, restart values present, several runs, wide ranges or a
+       backend refusal. `PS3RECOMP_ENG_RAW_INDICES=0` turns it off.
+       A-B-B-A ~+2% (within noise): the walker just parks longer on Edge.
+     - Done: fast float on by default (`HDFURY_SPU_FAST_FLOAT`, patch 0007,
+       bit-exact). Edge's hot loop 0x7B00 compiled to 2,682 x86 instructions
+       for 76 SPU ones exact, 1,883 fast. A-B-B-A 26.7 / 23.4 vs 21.2 / 21.2
+       (~+18%). Also patch 0017 + `HDFURY_SPU_LS_READ_DIAG` (default off):
+       compiles the local-store read diagnostics out of lifted SPU code
+       (their gate was a may-write call on every LS read; ~5% fewer
+       instructions in that loop).
+     - Next: lifted SPU code quality is now the lever (37x instruction
+       expansion in Edge's loop even before the float work): keeping SPU
+       registers in host registers within a function, the remaining
+       write-diagnostic calls, dispatch lookups. Or native Edge.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a
