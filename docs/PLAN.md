@@ -486,6 +486,28 @@ to **02.51**) into native executables, built on
          records it writes to the ring, the index list, and the hole's
          commands. Next: capture those per job (the job's DMA puts) and
          compare them with the input records; then index decompression.
+     - Edge output (every PUT a captured job makes, via a runtime PUT
+       observer, patch 0018; tools/edge-re/output_shapes.py). For all 24
+       jobs:
+       - **Edge outputs no vertices.** The RSX reads positions, normals and
+         the rest straight from the game's own vertex buffer in main memory
+         (the 14/18/22-byte records; what the raw vertex path already sees).
+       - It outputs a **16-bit index list** to the ring: exactly the job's
+         index count x 2, rounded up to 16 bytes (culling off: every
+         triangle).
+       - Most jobs also output **one 4-byte value per vertex**, bound as
+         vertex attribute 3, 4 or 5 (format 0x444: 4 x unsigned byte, stride
+         4). It is computed, not copied: `ffffff00` for most vertices, and
+         smoothly varying values (`84210d84`, `c9321484`, ...) for tens to
+         hundreds of vertices in some jobs. Likely per-vertex dynamic light
+         (ship glow, weapons on nearby track). Four of 24 jobs have none.
+       - The hole: that attribute's format and offset (`0x174C`-`0x1754`,
+         `0x168C`-`0x1694`, when present), `0x1714 = 0`, the index array
+         (`0x181C`, `0x1820`), begin triangles (`0x1808 = 5`), indexed draws
+         (`0x1824` x n), end.
+       - Left to work out: what the per-vertex term computes, the input
+         index compression, the ring allocation (where outputs go), and the
+         draw splitting in the hole.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

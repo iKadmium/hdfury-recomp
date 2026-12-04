@@ -11,7 +11,9 @@ scripts read are game data, so they stay under the git-ignored `out/`.
 - `HDFURY_EDGE_INVENTORY=<file>,<delay s>,<max jobs>`: each job's eight
   parameters (at its main function, LS 0x6500) to `<file>`, and Edge's context
   at its call to culling (0x6830) to `<file>.ctx`.
-- `HDFURY_EDGE_LSDUMP=<prefix>,<delay s>,<count>`: for `<count>` jobs, the whole
+- `HDFURY_EDGE_LSDUMP=<prefix>,<delay s>,<count>`: for `<count>` jobs, every DMA PUT
+  the job makes (`<prefix>_<n>.puts`, through the runtime's PUT observer, patch
+  0018), and the whole
   local store at four points: `<prefix>_<n>.a.ls` (0x6500), `.b.ls` (0x6650,
   after the job manager hands over its buffers), `.pre.ls` (0x67E8, before the
   decode call) with the registers in `.pre.regs`, and `.ls` (0x6830, at culling).
@@ -29,6 +31,9 @@ The delays count from the first Edge job (the intro has some); with
 | `phases.py <prefix> [n]` | snapshots | what changes between the four points |
 | `check_positions.py <prefix>` | snapshots | the decoded-position check below |
 | `match_attributes.py <prefix>` | snapshots | which record bytes decode to each attribute table |
+| `job_output.py <prefix> [n]` | snapshots + puts | one job's outgoing transfers, labelled |
+| `output_shapes.py <prefix>` | snapshots + puts | every job's output and decoded hole commands |
+| `vertex_term.py <prefix>` | snapshots + puts | whether the 4-byte per-vertex output copies input bytes |
 
 ## What's known
 

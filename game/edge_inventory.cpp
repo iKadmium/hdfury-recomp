@@ -138,6 +138,8 @@ void ls_write(const spu_context* ctx, int n, const char* sfx)
  * each phase: <prefix>_<n>.a.ls at 0x6500, .b.ls after the job manager has
  * handed it its buffers (0x6650), .pre.ls just before the calls that
  * transform the vertices (0x67E8), and .ls at the culling call (0x6830). */
+static void edge_put_observe(spu_context*, uint32_t, const uint8_t*, uint32_t);
+extern "C" void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
 extern "C" int hdfury_edge_phase_a(spu_context* ctx)
 {
     std::lock_guard<std::mutex> lock(g_ls_mu);
@@ -156,6 +158,7 @@ extern "C" int hdfury_edge_phase_a(spu_context* ctx)
         g_ls_left = c2 ? (unsigned)atoi(c2 + 1) : 32;
         g_ls_start = std::chrono::steady_clock::now() + std::chrono::microseconds((long long)(delay * 1e6));
         g_ls_state = 1;
+        g_spu_put_observer = edge_put_observe;
     }
     if (!g_ls_left || std::chrono::steady_clock::now() < g_ls_start) return 0;
     t_ls_pick = (int)g_ls_done;
@@ -188,8 +191,25 @@ static void edge_lsdump(spu_context* ctx)
     if (t_ls_pick < 0) return;
     std::lock_guard<std::mutex> lock(g_ls_mu);
     ls_write(ctx, t_ls_pick, ".ls");
-    if (!g_ls_left) fprintf(stderr, "[edge-inv] %u local-store snapshot pairs written\n", g_ls_done);
-    t_ls_pick = -1;
+    /* t_ls_pick stays set: the job's output PUTs come after this point. The
+     * next job's start (phase a) clears it. */
+}
+
+/* Every PUT a picked job makes, appended to <prefix>_<n>.puts: u32 ea, u32
+ * size, u32 lsa, u32 0 (host order), then the bytes. Set as the runtime's PUT
+ * observer while HDFURY_EDGE_LSDUMP is armed. */
+extern "C" void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
+static void edge_put_observe(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
+{
+    if (t_ls_pick < 0 || size > 0x40000u) return;
+    char path[520];
+    snprintf(path, sizeof path, "%s_%03d.puts", g_ls_prefix, t_ls_pick);
+    if (FILE* f = fopen(path, "ab")) {
+        const uint32_t h[4] = { ea, size, (uint32_t)(ls - ctx->ls), 0 };
+        fwrite(h, sizeof h, 1, f);
+        fwrite(ls, 1, size, f);
+        fclose(f);
+    }
 }
 
 extern "C" int hdfury_edge_cull_observe(spu_context* ctx)
