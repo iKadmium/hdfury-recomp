@@ -134,6 +134,166 @@ void ls_write(const spu_context* ctx, int n, const char* sfx)
 }
 }  // namespace
 
+
+/* HDFURY_EDGE_REPEAT=<delay s>,<seconds>: how often Edge repeats itself.
+ * Every job gets an input key at 0x67E8 (its configuration, its parameter
+ * block's scale/offset/count/stride, and its vertex records); the PUT
+ * observer hashes the index list it writes and notes whether its per-vertex
+ * term is all ffffff00; the hole's PUT ends the job. Every 5 s: jobs, distinct
+ * keys, repeats, keys whose index list differed (the key would be unsafe),
+ * and jobs whose per-vertex term varied. */
+#include <unordered_map>
+#include <vector>
+namespace {
+int g_rep_state = -1;                 // -1 unread, 0 off, 1 on, 2 done
+std::chrono::steady_clock::time_point g_rep_start, g_rep_end, g_rep_last;
+std::mutex g_rep_mu;
+std::unordered_map<uint64_t, uint64_t> g_rep_map;
+unsigned long long g_rep_jobs, g_rep_new, g_rep_conflict, g_rep_term_var, g_rep_term_none, g_rep_term_const;
+unsigned long long g_rep_cls[4][2][4];
+/* Same configuration and parameters, different vertex bytes: where they differ. */
+std::unordered_map<uint64_t, std::vector<uint8_t>> g_rep_first;
+unsigned long long g_rep_vdiff, g_rep_vsame, g_rep_offhist[64], g_rep_diffbytes, g_rep_diffrecs, g_rep_recs;
+thread_local int t_rep_cls_s, t_rep_cls_m;
+thread_local int t_rep_on;
+thread_local uint64_t t_rep_key, t_rep_idx;
+thread_local uint32_t t_rep_hole, t_rep_nv, t_rep_ni;
+thread_local int t_rep_term;          // -1 none seen, 0 constant, 1 varies
+
+uint64_t fnv(uint64_t h, const uint8_t* p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001B3ull; }
+    return h;
+}
+}  // namespace
+
+static void edge_put_observe(spu_context*, uint32_t, const uint8_t*, uint32_t);
+extern "C" void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
+
+static void edge_repeat_begin(spu_context* ctx)
+{
+    t_rep_on = 0;
+    if (g_rep_state == 0 || g_rep_state == 2) return;
+    if (g_rep_state < 0) {
+        std::lock_guard<std::mutex> lock(g_rep_mu);
+        if (g_rep_state < 0) {
+            const char* e = getenv("HDFURY_EDGE_REPEAT");
+            g_rep_state = 0;
+            if (!e || !*e) return;
+            double delay = atof(e), secs = 10;
+            if (const char* c = strchr(e, ',')) secs = atof(c + 1);
+            const auto now = std::chrono::steady_clock::now();
+            g_rep_start = now + std::chrono::microseconds((long long)(delay * 1e6));
+            g_rep_end = g_rep_start + std::chrono::microseconds((long long)(secs * 1e6));
+            g_rep_last = g_rep_start;
+            g_spu_put_observer = edge_put_observe;
+            g_rep_state = 1;
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < g_rep_start) return;
+    if (now >= g_rep_end) {
+        std::lock_guard<std::mutex> lock(g_rep_mu);
+        if (g_rep_state == 1) {
+            g_rep_state = 2;
+            fprintf(stderr, "[edge-repeat] done: %llu jobs, %zu distinct inputs\n", g_rep_jobs, g_rep_map.size());
+        }
+        return;
+    }
+    const uint32_t ctxa = ctx->gpr[88]._u32[0] & (SPU_LS_SIZE - 1);
+    const uint32_t src = ctx->gpr[82]._u32[0] & (SPU_LS_SIZE - 1);
+    const uint32_t blk = ctx->gpr[84]._u32[0] & (SPU_LS_SIZE - 1);
+    if (ctxa + 16 > SPU_LS_SIZE || blk + 0x38 > SPU_LS_SIZE) return;
+    auto be32 = [&](uint32_t a) { const uint8_t* q = ctx->ls + a; return (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; };
+    t_rep_nv = ((uint32_t)ctx->ls[ctxa + 8] << 8) | ctx->ls[ctxa + 9];
+    t_rep_ni = ((uint32_t)ctx->ls[ctxa + 10] << 8) | ctx->ls[ctxa + 11];
+    const uint32_t stride = be32(blk + 0x34);
+    if (stride == 0 || stride > 64 || src + t_rep_nv * stride > SPU_LS_SIZE) return;
+    uint64_t h = 0xCBF29CE484222325ull;
+    h = fnv(h, ctx->ls + ctxa, 16);
+    h = fnv(h, ctx->ls + blk + 0x10, 0x28);
+    h = fnv(h, ctx->ls + src, (size_t)t_rep_nv * stride);
+    t_rep_key = h;
+    {   /* the configuration-and-parameters key, and the byte-level comparison */
+        uint64_t k2 = fnv(0xCBF29CE484222325ull, ctx->ls + ctxa, 16);
+        k2 = fnv(k2, ctx->ls + blk + 0x10, 0x28);
+        const size_t n = (size_t)t_rep_nv * stride;
+        std::lock_guard<std::mutex> lock(g_rep_mu);
+        auto it = g_rep_first.find(k2);
+        if (it == g_rep_first.end()) {
+            if (g_rep_first.size() < 20000) g_rep_first.emplace(k2, std::vector<uint8_t>(ctx->ls + src, ctx->ls + src + n));
+        } else if (it->second.size() == n) {
+            const uint8_t* a = it->second.data(); const uint8_t* b = ctx->ls + src;
+            if (memcmp(a, b, n) == 0) g_rep_vsame++;
+            else {
+                g_rep_vdiff++;
+                for (size_t r = 0; r < t_rep_nv; r++) {
+                    int d = 0;
+                    for (uint32_t o = 0; o < stride; o++)
+                        if (a[r * stride + o] != b[r * stride + o]) { g_rep_offhist[o]++; g_rep_diffbytes++; d = 1; }
+                    g_rep_diffrecs += d;
+                }
+                g_rep_recs += t_rep_nv;
+            }
+        }
+    }
+    t_rep_cls_s = stride == 14 ? 0 : stride == 18 ? 1 : stride == 22 ? 2 : 3;
+    /* identity 3x4 at context +0xA0 = static geometry */
+    t_rep_cls_m = !(be32(ctxa + 0xA0) == 0x3F800000u && be32(ctxa + 0xA4) == 0 &&
+                    be32(ctxa + 0xB4) == 0x3F800000u && be32(ctxa + 0xC8) == 0x3F800000u);
+    t_rep_hole = be32(blk + 4);
+    t_rep_idx = 0;
+    t_rep_term = -1;
+    t_rep_on = 1;
+}
+
+static void edge_repeat_put(uint32_t ea, const uint8_t* ls, uint32_t size)
+{
+    if (!t_rep_on) return;
+    if (ea == t_rep_hole) {
+        t_rep_on = 0;
+        std::lock_guard<std::mutex> lock(g_rep_mu);
+        g_rep_jobs++;
+        auto it = g_rep_map.find(t_rep_key);
+        unsigned long long* c = g_rep_cls[t_rep_cls_s][t_rep_cls_m];
+        c[0]++; c[2] += t_rep_nv;
+        if (it == g_rep_map.end()) { g_rep_map.emplace(t_rep_key, t_rep_idx); g_rep_new++; c[1]++; c[3] += t_rep_nv; }
+        else if (it->second != t_rep_idx) g_rep_conflict++;
+        if (t_rep_term < 0) g_rep_term_none++; else if (t_rep_term) g_rep_term_var++; else g_rep_term_const++;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - g_rep_last >= std::chrono::seconds(5)) {
+            g_rep_last = now;
+            fprintf(stderr, "[edge-repeat] %llu jobs: %llu distinct inputs (%.1f%% repeats), %llu index conflicts; "
+                            "per-vertex term: %llu constant, %llu varying, %llu none\n",
+                    g_rep_jobs, g_rep_new, 100.0 * (double)(g_rep_jobs - g_rep_new) / (double)g_rep_jobs,
+                    g_rep_conflict, g_rep_term_const, g_rep_term_var, g_rep_term_none);
+            fprintf(stderr, "[edge-repeat]   same config+params: %llu identical vertex data, %llu different "
+                            "(%.1f%% of their records differ); differing bytes by record offset:",
+                    g_rep_vsame, g_rep_vdiff, g_rep_recs ? 100.0 * (double)g_rep_diffrecs / (double)g_rep_recs : 0.0);
+            for (int o = 0; o < 24; o++) fprintf(stderr, " %d:%llu", o, g_rep_offhist[o]);
+            fprintf(stderr, "\n");
+            static const char* sn[4] = { "14", "18", "22", "??" };
+            for (int a = 0; a < 4; a++)
+                for (int b = 0; b < 2; b++) {
+                    const unsigned long long* c = g_rep_cls[a][b];
+                    if (!c[0]) continue;
+                    fprintf(stderr, "[edge-repeat]   stride %s %-6s: %8llu jobs, %5.1f%% new; %10llu vertices, %5.1f%% in new jobs\n",
+                            sn[a], b ? "moving" : "static", c[0], 100.0 * (double)c[1] / (double)c[0],
+                            c[2], 100.0 * (double)c[3] / (double)c[2]);
+                }
+        }
+        return;
+    }
+    const uint32_t isz = (t_rep_ni * 2 + 15) & ~15u;
+    if (!t_rep_idx && size == isz) { t_rep_idx = fnv(0xCBF29CE484222325ull, ls, size); return; }
+    if (t_rep_term < 0 && size == t_rep_nv * 4) {
+        int var = 0;
+        for (uint32_t i = 0; i < size; i += 4)
+            if (ls[i] != 0xFF || ls[i + 1] != 0xFF || ls[i + 2] != 0xFF || ls[i + 3] != 0) { var = 1; break; }
+        t_rep_term = var;
+    }
+}
+
 /* The job is picked at its main function (LS 0x6500), then snapshotted at
  * each phase: <prefix>_<n>.a.ls at 0x6500, .b.ls after the job manager has
  * handed it its buffers (0x6650), .pre.ls just before the calls that
@@ -177,6 +337,7 @@ extern "C" int hdfury_edge_phase_b(spu_context* ctx)
 
 extern "C" int hdfury_edge_predecode_observe(spu_context* ctx)
 {
+    edge_repeat_begin(ctx);
     if (t_ls_pick < 0) return 0;
     std::lock_guard<std::mutex> lock(g_ls_mu);
     ls_write(ctx, t_ls_pick, ".pre.ls");
@@ -201,6 +362,7 @@ static void edge_lsdump(spu_context* ctx)
 extern "C" void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
 static void edge_put_observe(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
+    edge_repeat_put(ea, ls, size);
     if (t_ls_pick < 0 || size > 0x40000u) return;
     char path[520];
     snprintf(path, sizeof path, "%s_%03d.puts", g_ls_prefix, t_ls_pick);

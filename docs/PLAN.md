@@ -508,6 +508,29 @@ to **02.51**) into native executables, built on
        - Left to work out: what the per-vertex term computes, the input
          index compression, the ring allocation (where outputs go), and the
          draw splitting in the hole.
+     - Direction (user, 2026-12-05): not pretending to be a PS3. Do what the
+       game needs, mostly faithfully, in the way that suits the target
+       hardware; the SPU side should eventually go away, so no effort on a
+       faster SPU copy of something being replaced. Most of Edge is PS3
+       plumbing we don't need (job manager, DMA, local store, ring, holes,
+       SPU culling, storage formats). The game-visible parts: the job
+       completes for the job manager, the draw lands at its place in the
+       stream with the right indices and per-vertex term.
+     - Repeat rate (`HDFURY_EDGE_REPEAT=<delay s>,<seconds>`, a key per job
+       from its configuration, parameters and vertex records): ~50% of
+       jobs repeat an earlier input; ~37% of vertices are in jobs with new
+       inputs, static geometry included. Among jobs whose configuration and
+       parameters repeat exactly, 55% have different vertex data, but only
+       ~10% of their records differ, at every byte offset (positions too).
+       The data is complete when hashed (the input region doesn't change
+       between 0x67E8 and culling). So some vertex buffers are rewritten a
+       few records at a time every frame, by something else (PPU or another
+       job): baked lighting, animated track parts or LOD blending are
+       candidates. Index conflicts (same key, different index list) also
+       occur: the index input belongs in any memo key.
+       Next: find what writes those vertex buffers (the job's GET addresses,
+       and who writes them), before choosing between memoising and a
+       straight native implementation.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a
