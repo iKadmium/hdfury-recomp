@@ -617,6 +617,22 @@ to **02.51**) into native executables, built on
          crowd on the lifted path. RPCS3 (after its shaders compile) shows
          it opaque: the lifted path was losing the glass; native is right.
        - **Native Edge is the default** (HDFURY_EDGE_NATIVE=0 for lifted).
+     - Race profile after native Edge (2026-12-05, ~50 fps): ppu main 98%
+       (~37% waiting for the RSX reference, ~17% spinning on SPU job
+       counters), the mixer's spu job thread 98%, the RSX thread ~73% and
+       on the critical path, SPURS workers 50-64% (74% of SPU samples
+       idle). The RSX thread: per-draw index rewriting ~33%, vertex
+       byte-swap copies ~18%, texture hashing ~14%.
+     - Done (patch 0020): contiguous index runs of a draw merge as they
+       arrive (they are one stream), so Edge-style 256-index pieces take the
+       raw-index path: 1.69M of 2.23M raw draws in a race, and the index
+       rewriting left the RSX profile. PS3RECOMP_ENG_MERGE_RUNS=0 turns it
+       off. A-B-B-A: off 53.2 / 53.1, on 56.4 (+6%; the other "on" run's
+       race window started early and is left out).
+     - Next on the RSX thread: vk_raw_copy (now ~22%), FIFO parsing (~16%),
+       texture hashing (~13%), fragment-program reads and hashes (~14%).
+     - Ship shadows render as white quads, on the lifted Edge path too:
+       an RSX-side bug (shadow texture / depth sampling), to investigate.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

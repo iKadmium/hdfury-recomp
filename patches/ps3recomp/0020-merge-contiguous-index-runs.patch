@@ -1,0 +1,41 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1525,6 +1525,7 @@
+ static int s_raw_off, s_raw_stats;
+ /* PS3RECOMP_ENG_RAW_INDICES=0: raw vertices keep the CPU index rebuild. */
+ static int s_raw_idx_off, s_raw_force_off;
++static unsigned long long s_raw_idx_n;   /* draws that took raw indices (stats) */
+ static unsigned long long s_raw_n[8];   /* 0 raw, 1 backend refused, 2.. not planned */
+ static int eng_texture_full_rehash(u32 span, u32 last_full_frame)
+ {
+@@ -3124,6 +3125,16 @@
+ {
+     (void)user; (void)r;
+     dc.n_packets++;
++    /* A run that continues the previous one extends it (hdfury-recomp local
++     * patch). The runs of a draw are one index stream (dc_fetch concatenates
++     * them), and Edge-style command lists split one list into 256-index
++     * pieces; merged, the draw can take the raw-index path. */
++    static int merge = -1;   /* PS3RECOMP_ENG_MERGE_RUNS=0 keeps every run separate */
++    if (merge < 0) { const char* e = getenv("PS3RECOMP_ENG_MERGE_RUNS"); merge = !(e && strcmp(e, "0") == 0); }
++    if (merge && dc.n_idx && dc.idx[dc.n_idx - 1].first + dc.idx[dc.n_idx - 1].count == first) {
++        dc.idx[dc.n_idx - 1].count += count;
++        return;
++    }
+     if (dc.n_idx >= ENG_MAX_BATCHES) return;
+     dc.idx[dc.n_idx].first = first;
+     dc.idx[dc.n_idx].count = count;
+@@ -4084,10 +4095,11 @@
+                                           dc.raw_idx ? dc.ri_size : 0u,
+                                           dc.raw_idx ? dc.ri_voff : 0) == 0;
+         s_raw_n[drawn ? 0 : 1]++;
++        if (drawn && dc.raw_idx) s_raw_idx_n++;
+         if (s_raw_stats && ((s_raw_n[0] + s_raw_n[1]) & 0xFFFFu) == 0)
+-            fprintf(stderr, "[rsx engine] raw vertices: %llu draws raw, %llu refused by the backend,"
++            fprintf(stderr, "[rsx engine] raw vertices: %llu draws raw (%llu with raw indices), %llu refused by the backend,"
+                             " not planned: %llu format/layout, %llu offset, %llu mapping\n",
+-                    s_raw_n[0], s_raw_n[1], s_raw_n[2], s_raw_n[3], s_raw_n[4]);
++                    s_raw_n[0], s_raw_idx_n, s_raw_n[1], s_raw_n[2], s_raw_n[3], s_raw_n[4]);
+         if (!drawn && dc.raw_idx) {
+             /* Raw indices refused: build the draw the CPU way from the start. */
+             dc.raw = dc.raw_idx = 0;
