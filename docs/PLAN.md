@@ -631,6 +631,26 @@ to **02.51**) into native executables, built on
        race window started early and is left out).
      - Next on the RSX thread: vk_raw_copy (now ~22%), FIFO parsing (~16%),
        texture hashing (~13%), fragment-program reads and hashes (~14%).
+     - Done (patch 0021): zero-copy vertices. With VK_EXT_external_memory_host
+       (the instance now asks for Vulkan 1.1) each RSX IO mapping is imported
+       once as a vertex buffer, and a raw binding inside one is bound in
+       place: no copy, no CPU byte swap. Its attributes are fetched as
+       unsigned integers and the vertex shader swaps and converts them
+       (snorm16, half, sint16, float32, unorm8, uint8, CMP32 with the copy
+       path's rounding); each such layout gets its own vertex module, rewritten
+       from the pipeline's HLSL (layout slot i = the i-th declared input,
+       named after its RSX register). Anything it can't describe, or a
+       device without the extension, keeps the copy. PS3RECOMP_VK_ZERO_COPY=0
+       turns it off; PS3RECOMP_VK_ZC_TYPES (mask of RSX vertex types) and
+       PS3RECOMP_VK_ZC_SNAPSHOT=1 (decode in the shader, copy at record time)
+       are diagnostics. In a race ~90% of raw draws read in place;
+       vk_raw_copy fell from ~22% to ~4.5% of the RSX thread (the rest is
+       index lists).
+       - Measured with the laptop throttling (~30 fps all round): A-B-B-A
+         copy 32.0 / 26.9, zero-copy 29.1 / 25.7, no gain. In that state the
+         main thread and the mixer's interpreter thread are saturated and
+         the RSX thread has slack, so the saving doesn't reach the frame
+         rate. Re-measure cool; it matters more where CPU is scarce (ARM).
      - Fixed: white ship shadows, a native-Edge bug (from PR #16). Ship
        shadows are a re-draw of the track under each ship without the sun
        (lightmap + vertex light only), blended in where the ship's depth map
