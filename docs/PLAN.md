@@ -427,6 +427,196 @@ to **02.51**) into native executables, built on
        expansion in Edge's loop even before the float work): keeping SPU
        registers in host registers within a function, the remaining
        write-diagnostic calls, dispatch lookups. Or native Edge.
+     - Native Edge: decided 2026-12-05. Clean reverse engineering from the
+       game's own module, never copying code; the lifted module is the oracle
+       (differential tests, job by job), and any job the native code doesn't
+       recognise keeps running lifted. If stuck, stop and ask before
+       consulting anything else.
+     - Edge job inventory (`HDFURY_EDGE_INVENTORY=<file>,<delay s>,<max>`,
+       game/edge_inventory.cpp; observer hooks in the job module at LS
+       0x6500, the job's main function, and 0x6830, its call to culling).
+       10,000 race jobs (~23,000 a second, ~560 a frame):
+       - The job wrapper gets r3 = 0xDBD780 (shared state, main memory),
+         r4 = the command-buffer hole's EA (0x40xxxxxx), r5/r6 small
+         offsets or sizes, r7-r9 floats near 1/128, r10 = 0. It DMAs its
+         real inputs itself.
+       - Edge's context (LS 0x3F680 at the culling call) starts with a
+         16-byte configuration: `83 hh 10 10 10 10 10 00 | nv:16 ni:16 |
+         FFFFFFFF`. hh x 16 is the hole size (112-272 bytes, the hole-fill
+         sizes seen in the timeline); nv/ni the vertex and index counts
+         (8-1,360 vertices, ~2.2 indices a vertex). **Every job has the same
+         format bytes** (all 0x10, skinning-matrix format 0): one vertex and
+         index format family, no skinning.
+       - Then input-stream pointers (+0x10-0x1C, +0x50-0x5C), a 3x4 transform
+         at +0xA0 (identity for 63%: static geometry), a 4x4 view-projection
+         at +0xE0, the viewport at +0xD4 (1280x720, and 512/256/128 for the
+         shadow-map passes), the screen transform at +0x120, pass flags at
+         +0x140, and a stream layout at +0x15C/+0x160 (`1/01000000` or
+         `3/01020900`: likely one vs three vertex streams). Culling flavor
+         2 for the main view, 3 for the shadow passes.
+       - So the native version needs one input format, one index scheme,
+         one output format, two stream layouts and the pass variants.
+         Next: the input vertex format and index compression, from the code
+         that reads the streams.
+     - Edge input format, part 1 (local-store snapshots at four points of
+       the job, `HDFURY_EDGE_LSDUMP`; scripts in tools/edge-re/):
+       - Phases: the job manager hands over buffers (0x65CC-0x664C,
+         indirect calls through the job's argument block), `0x96F0` builds
+         Edge's context, `0x124D0(context, r82, ...)` decodes the vertices
+         (and `0x12600` follows), then culling. The raw stream is in local
+         store before the main function starts.
+       - The job's parameter block (`r84`, LS 0x3F600): shared state EA,
+         hole EA, position scale (3 floats, +0x10), position offset (3
+         floats, +0x20), a count (1 or 3, +0x30), record stride (+0x34: 14,
+         18 or 22 bytes).
+       - Vertex stream (`r82`): interleaved big-endian records of that
+         stride; position = three int16 at offset 0, decoded as
+         int16 x scale + offset per axis (single precision). **15,752 of
+         15,752 vertices in 24 jobs match Edge's decoded table exactly.**
+         The rest of a 14-byte record looks like a packed normal (32 bits)
+         and two half floats; 18 and 22 add attributes.
+       - Normals: in static jobs the normal table matches the 32-bit word at
+         record offset +6, X11Y11Z10 (x in the low bits) with the PS3
+         rule (2c+1)/(2^n-1), exactly (tools/edge-re/match_attributes.py).
+         The other tables at the culling call hold derived data (world-space
+         positions, normals with a plane-distance-like w), not decoded
+         inputs; attributes culling doesn't need (likely the half-float
+         pair at +10) probably pass through to the output untouched.
+       - So what must be reproduced exactly is Edge's **output**: the vertex
+         records it writes to the ring, the index list, and the hole's
+         commands. Next: capture those per job (the job's DMA puts) and
+         compare them with the input records; then index decompression.
+     - Edge output (every PUT a captured job makes, via a runtime PUT
+       observer, patch 0018; tools/edge-re/output_shapes.py). For all 24
+       jobs:
+       - **Edge outputs no vertices.** The RSX reads positions, normals and
+         the rest straight from the game's own vertex buffer in main memory
+         (the 14/18/22-byte records; what the raw vertex path already sees).
+       - It outputs a **16-bit index list** to the ring: exactly the job's
+         index count x 2, rounded up to 16 bytes (culling off: every
+         triangle).
+       - Most jobs also output **one 4-byte value per vertex**, bound as
+         vertex attribute 3, 4 or 5 (format 0x444: 4 x unsigned byte, stride
+         4). It is computed, not copied: `ffffff00` for most vertices, and
+         smoothly varying values (`84210d84`, `c9321484`, ...) for tens to
+         hundreds of vertices in some jobs. Likely per-vertex dynamic light
+         (ship glow, weapons on nearby track). Four of 24 jobs have none.
+       - The hole: that attribute's format and offset (`0x174C`-`0x1754`,
+         `0x168C`-`0x1694`, when present), `0x1714 = 0`, the index array
+         (`0x181C`, `0x1820`), begin triangles (`0x1808 = 5`), indexed draws
+         (`0x1824` x n), end.
+       - Left to work out: what the per-vertex term computes, the input
+         index compression, the ring allocation (where outputs go), and the
+         draw splitting in the hole.
+     - Direction (user, 2026-12-05): not pretending to be a PS3. Do what the
+       game needs, mostly faithfully, in the way that suits the target
+       hardware; the SPU side should eventually go away, so no effort on a
+       faster SPU copy of something being replaced. Most of Edge is PS3
+       plumbing we don't need (job manager, DMA, local store, ring, holes,
+       SPU culling, storage formats). The game-visible parts: the job
+       completes for the job manager, the draw lands at its place in the
+       stream with the right indices and per-vertex term.
+     - Repeat rate (`HDFURY_EDGE_REPEAT=<delay s>,<seconds>`, a key per job
+       from its configuration, parameters and vertex records): ~50% of
+       jobs repeat an earlier input; ~37% of vertices are in jobs with new
+       inputs, static geometry included. Among jobs whose configuration and
+       parameters repeat exactly, 55% have different vertex data, but only
+       ~10% of their records differ, at every byte offset (positions too).
+       The data is complete when hashed (the input region doesn't change
+       between 0x67E8 and culling). So some vertex buffers are rewritten a
+       few records at a time every frame, by something else (PPU or another
+       job): baked lighting, animated track parts or LOD blending are
+       candidates. Index conflicts (same key, different index list) also
+       occur: the index input belongs in any memo key.
+       Next: find what writes those vertex buffers (the job's GET addresses,
+       and who writes them), before choosing between memoising and a
+       straight native implementation.
+     - **The index list isn't compressed.** In every captured job the exact
+       list Edge outputs is at LS 0x14800 when the job starts (plain
+       big-endian u16), and with culling off Edge sends that same buffer
+       to the ring (tools/edge-re/index_source.py). Nothing to decompress
+       or memoise.
+     - A job's inputs (GET observer in patch 0018; job_inputs.py): the Edge
+       module's own code (~67 KB, fetched again for every job), the index
+       list and the vertex records, both from the RSX-visible part of main
+       memory (0x4xxxxxxx: the GPU can read them in place), plus the
+       parameter block and job state.
+     - So with culling off, Edge's whole job is: copy an index list the GPU
+       could read where it is, compute the per-vertex term, write a few
+       commands into the hole. **The native replacement:** at the job's
+       start, write the hole's commands with the index array pointing at
+       the game's own index list (no copy, no ring), compute the per-vertex
+       term natively (later on the GPU), and complete the job for the job
+       manager. What's left to reverse-engineer: the per-vertex term, the
+       hole's exact layout (draw splitting, `0x1714`), and how a job signals
+       completion.
+     - The hole's layout (tools/edge-re: captured holes): when there's a term,
+       its array format and offset (`0x1740 + 4*slot = 0x444`, `0x1680 +
+       4*slot`); `0x1714 = 0`; the index array (`0x181C` offset, `0x1820 =
+       0x11`: main memory, u16); begin triangles (`0x1808 = 5`); draw
+       arguments under non-incrementing `0x1824`, each `(count-1)<<24 |
+       first`, 256 indices apiece; end (`0x1808 = 0`); NOPs to the hole's
+       size. The term is present when the parameter block's +0x38 is set;
+       its slot follows the record stride (14 -> 3, 18 -> 4, 22 -> 5). A job
+       ends through the main function's epilogue (0x68E0: link register at
+       sp+0x4C0, a 1,200-byte frame, r80-r97 and r126); the job manager
+       does the rest.
+     - **Experiment: `HDFURY_EDGE_NATIVE=1` (game/edge_inventory.cpp, off by
+       default).** At 0x67E8 the port writes the hole itself (index array
+       at the game's own index list, found by the GET into LS 0x14800; the
+       per-vertex term as a constant "unlit" 1,1,1,0 through the
+       attribute's constant value, array disabled), does the epilogue and
+       ends the job: no SPU code past Edge's context setup, no ring, no
+       DMA. 1.86M of 1.86M race jobs went native (5 fell back), rendering
+       intact apart from the missing dynamic vertex light; SPU hole fills
+       fell from ~3M a run to ~12. Race A-B-B-A: **47.4 / 32.5 vs 31.1 /
+       26.9 fps (~+38%)**. To ship it: the real per-vertex term.
+     - The per-vertex term, from captures (`HDFURY_EDGE_LSDUMP` now takes
+       `,<every>` to sample jobs across time, and records the GETs after
+       the job starts in `.gets2`; tools/edge-re/light_*.py):
+       - It is lighting from a **light list** the job fetches after its
+         start: the EA in the parameter block's +0x38 (0x00A6C880 /
+         0x00A6D880, double-buffered per frame), 32 bytes per light,
+         3-4 lights: position (x, y, z, 1), colour (r, g, b; e.g.
+         40/10/4, 30/6/0.1, 296/74/29.6, 700/50/0), and a float `w`.
+         The same light can appear twice with `w` and `1/w`.
+       - Deterministic: identical vertices get identical values.
+       - **Colour, exact** (2,010 of 2,010 lit vertices): bytes 0-2 =
+         R x C / max(C) for the lighting light, R in 128..255.
+       - **Lit mask, ~96%**: a vertex is lit when it faces a light
+         (N.L > 0, N the vertex normal rotated to world space, which is
+         Edge's table at context +0x14) and is within a radius; r =
+         max(w, 1/w) gets ~4% wrong, so `w` means something else.
+       - **A ~ 134.4 + 3.95 N.L - 10.45 d/r** (mean error ~1.7);
+         unlit = ff ff ff 00.
+       - **R (the intensity) is unexplained**: no correlation with distance,
+         N.L, a specular term, or the record's bytes.
+       - Read from the code instead (0x6DA0 block of the main function,
+         0x7118-0x7DD8; tools/edge-re/light_model.py):
+         - The record's fourth position float is a falloff exponent p, the
+           last float the radius R. Parameter block +0x30 is a flag word:
+           bit 1 = light in world space (positions and normals through the
+           context matrix at +0xA0, columns; normals renormalised).
+         - Lights whose sphere misses the vertex bounding box are dropped;
+           the kept ones are compacted in place with R rewritten as 1/R
+           (which is what the "reciprocal pairs" in earlier captures were).
+         - acc += C x max(N.L, 0) x max(1 - d/R, 0)^p. For p != 1 Edge's
+           light direction is normalised per lane (component k divided by
+           the length of components k..k+2 of (L - P, p - 1)): kept.
+         - Encoded as a shared exponent: the largest channel's float
+           exponent e; rgb = channel x 2^(134 - e); a = e + 2; no light =
+           ff ff ff 00. R "noise" was the mantissa.
+         - From job-start data only: 5,413 of 5,538 lit vertices to the bit,
+           110 within one step, 15 off (SPU reciprocal estimates, pow).
+       - Native lighting: HDFURY_EDGE_NATIVE computes it on the CPU into a
+         16 MB guest ring mapped for the RSX (local patch 0019: host-side
+         guest allocation and IO mapping); jobs with nothing lit keep the
+         constant. HDFURY_EDGE_VERIFY=1 runs Edge lifted and compares what
+         native would have written: triangles identical, lit masks identical.
+       - The green stand glass: opaque with native Edge, see-through over the
+         crowd on the lifted path. RPCS3 (after its shaders compile) shows
+         it opaque: the lifted path was losing the glass; native is right.
+       - **Native Edge is the default** (HDFURY_EDGE_NATIVE=0 for lifted).
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

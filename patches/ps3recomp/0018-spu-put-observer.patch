@@ -1,0 +1,58 @@
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -662,6 +662,14 @@
+           } }
+         /* GET: main memory -> local store */
+         memcpy(ls_ptr, ea_ptr, size);
++        /* A GET observer (hdfury-recomp local patch), like the PUT one. */
++        {
++            extern void (*volatile g_spu_get_observer)(spu_context*, uint32_t ea,
++                                                       const uint8_t* ls, uint32_t size);
++            void (*obs)(spu_context*, uint32_t, const uint8_t*, uint32_t) = g_spu_get_observer;
++            if (__builtin_expect(obs != 0, 0))
++                obs(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size);
++        }
+         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
+          * dword = the completion-word EA arriving in a job buffer. */
+         { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
+@@ -745,6 +753,16 @@
+             extern void spu_lockline_unlock(void);
+             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+             spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
++            /* A PUT observer (hdfury-recomp local patch): NULL unless a
++             * diagnostic sets it; called with every PUT before the copy, from
++             * the SPU's own thread. */
++            {
++                extern void (*volatile g_spu_put_observer)(spu_context*, uint32_t ea,
++                                                           const uint8_t* ls, uint32_t size);
++                void (*obs)(spu_context*, uint32_t, const uint8_t*, uint32_t) = g_spu_put_observer;
++                if (__builtin_expect(obs != 0, 0))
++                    obs(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size);
++            }
+             /* GCM_HOLE_TRACE=1 (hdfury-recomp): report PUTs that overwrite a
+              * command-buffer hole (a self-JUMP), naming the writer. */
+             {
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -50,6 +50,12 @@
+ #include <stdio.h>
+ #include "ps3emu/log_first.h"
+ 
++/* The PUT observer spu_dma.h calls (hdfury-recomp local patch): NULL unless a
++ * diagnostic sets it. */
++void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
++/* And the GET observer (same patch). */
++void (*volatile g_spu_get_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
++
+ /* Sync-model ring-drain: the wwsjob PM's job ring drains only when jobs mark
+  * their record's "done" bit (0x8000 in the record's first halfword @LS 0xDF0).
+  * On hardware the async load-completion INTERRUPT sets it; our loads complete
+@@ -602,7 +608,7 @@
+                  * callee did, and the caller ran on out of order. In WipEout HD
+                  * that broke the Edge job's output and the track vanished.)
+                  * SPU_IRQ_DEFER=0 turns deferral off. */
+-                static _Thread_local unsigned t_irq_defer;
++static _Thread_local unsigned t_irq_defer;
+                 static int s_defer_on = -1;
+                 if (s_defer_on < 0) { const char* e = getenv("SPU_IRQ_DEFER"); s_defer_on = !(e && e[0] == '0'); }
+                 const int defer = s_defer_on && t_irq_defer < 64 &&
