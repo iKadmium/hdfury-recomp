@@ -550,6 +550,27 @@ to **02.51**) into native executables, built on
        manager. What's left to reverse-engineer: the per-vertex term, the
        hole's exact layout (draw splitting, `0x1714`), and how a job signals
        completion.
+     - The hole's layout (tools/edge-re: captured holes): when there's a term,
+       its array format and offset (`0x1740 + 4*slot = 0x444`, `0x1680 +
+       4*slot`); `0x1714 = 0`; the index array (`0x181C` offset, `0x1820 =
+       0x11`: main memory, u16); begin triangles (`0x1808 = 5`); draw
+       arguments under non-incrementing `0x1824`, each `(count-1)<<24 |
+       first`, 256 indices apiece; end (`0x1808 = 0`); NOPs to the hole's
+       size. The term is present when the parameter block's +0x38 is set;
+       its slot follows the record stride (14 -> 3, 18 -> 4, 22 -> 5). A job
+       ends through the main function's epilogue (0x68E0: link register at
+       sp+0x4C0, a 1,200-byte frame, r80-r97 and r126); the job manager
+       does the rest.
+     - **Experiment: `HDFURY_EDGE_NATIVE=1` (game/edge_inventory.cpp, off by
+       default).** At 0x67E8 the port writes the hole itself (index array
+       at the game's own index list, found by the GET into LS 0x14800; the
+       per-vertex term as a constant "unlit" 1,1,1,0 through the
+       attribute's constant value, array disabled), does the epilogue and
+       ends the job: no SPU code past Edge's context setup, no ring, no
+       DMA. 1.86M of 1.86M race jobs went native (5 fell back), rendering
+       intact apart from the missing dynamic vertex light; SPU hole fills
+       fell from ~3M a run to ~12. Race A-B-B-A: **47.4 / 32.5 vs 31.1 /
+       26.9 fps (~+38%)**. To ship it: the real per-vertex term.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

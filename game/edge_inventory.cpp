@@ -355,8 +355,117 @@ extern "C" int hdfury_edge_phase_b(spu_context* ctx)
     return 0;
 }
 
+
+/* ---- HDFURY_EDGE_NATIVE=1: skip the Edge job (experiment) ----------------
+ * With culling off, an Edge job copies an index list the RSX could read where
+ * it is, computes a per-vertex term, and writes a few commands into its
+ * command-buffer hole. Here, at the point Edge has built its context (0x67E8),
+ * the port writes the hole itself and the job ends:
+ *   - the index array points at the game's own index list (the GET that
+ *     filled LS 0x14800), drawn as triangles in chunks of 256 as Edge does;
+ *   - the per-vertex term, when the job has one (parameter block +0x38), is
+ *     the constant "unlit" ff ff ff 00: the attribute's array is disabled and
+ *     its constant value set (1, 1, 1, 0). Dynamic vertex light is missing.
+ *     Its slot follows the record stride (14 -> 3, 18 -> 4, 22 -> 5).
+ * Then the main function's epilogue (0x68E0) is done here: the saved link
+ * register, the 1,200-byte frame, r80-r97 and r126; the hook returns 1 and
+ * the inserted SPU_RET returns to the job manager. Anything unexpected runs
+ * the lifted job as before. Counts every 5 s. */
+extern "C" void gcm_note_spu_put(uint32_t ea, uint32_t size);
+extern "C" uint8_t* vm_base;
+namespace {
+int g_nat = -1;
+std::atomic<unsigned long long> g_nat_done, g_nat_fall[6];
+std::chrono::steady_clock::time_point g_nat_last;
+std::mutex g_nat_mu;
+
+inline void be_put(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+inline uint32_t ls_be(const spu_context* c, uint32_t a) { const uint8_t* q = c->ls + (a & (SPU_LS_SIZE - 1)); return (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; }
+
+int nat_fall(int why) { g_nat_fall[why]++; return 0; }
+}  // namespace
+
+static int edge_native(spu_context* ctx)
+{
+    if (g_nat == 0) return 0;
+    if (g_nat < 0) {
+        const char* e = getenv("HDFURY_EDGE_NATIVE");
+        g_nat = e && *e == '1';
+        if (!g_nat) return 0;
+        g_spu_get_observer = edge_get_observe;
+        g_nat_last = std::chrono::steady_clock::now();
+        fprintf(stderr, "[edge-native] on: Edge jobs write their holes natively (constant vertex term)\n");
+    }
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - g_nat_last >= std::chrono::seconds(5)) {
+            std::lock_guard<std::mutex> lock(g_nat_mu);
+            if (now - g_nat_last >= std::chrono::seconds(5)) {
+                g_nat_last = now;
+                fprintf(stderr, "[edge-native] %llu jobs native; lifted: %llu no index GET, %llu address, %llu hole too small, %llu stride, %llu other\n",
+                        g_nat_done.load(), g_nat_fall[0].load(), g_nat_fall[1].load(), g_nat_fall[2].load(),
+                        g_nat_fall[3].load(), g_nat_fall[4].load());
+            }
+        }
+    }
+    const uint32_t cx = ctx->gpr[88]._u32[0] & (SPU_LS_SIZE - 1);
+    const uint32_t blk = ctx->gpr[84]._u32[0] & (SPU_LS_SIZE - 1);
+    const uint32_t ni = ((uint32_t)ctx->ls[cx + 10] << 8) | ctx->ls[cx + 11];
+    const uint32_t hole_bytes = (uint32_t)ctx->ls[cx + 1] * 16u;
+    const uint32_t hole = ls_be(ctx, blk + 4);
+    const uint32_t stride = ls_be(ctx, blk + 0x34);
+    const int term = ls_be(ctx, blk + 0x38) != 0;
+    if (!ni || ni % 3) return nat_fall(4);
+    const int slot = stride == 14 ? 3 : stride == 18 ? 4 : stride == 22 ? 5 : -1;
+    if (term && slot < 0) return nat_fall(3);
+    /* the index list: the latest GET into LS 0x14800 of the right size */
+    uint32_t iea = 0;
+    for (unsigned k = 0; k < 64 && k < t_get_n; k++) {
+        const uint32_t* r = t_get_ring[(t_get_n - 1 - k) & 63];
+        if (r[2] == 0x14800 && r[1] >= ni * 2 && r[1] < ni * 2 + 32) { iea = r[0]; break; }
+    }
+    if (!iea) return nat_fall(0);
+    if (iea < 0x40000000u || iea >= 0x50000000u || hole < 0x40000000u || hole >= 0x50000000u) return nat_fall(1);
+    /* the commands */
+    uint32_t w[80]; unsigned n = 0;
+    if (term) {
+        w[n++] = (1u << 18) | (0x1740u + 4u * (uint32_t)slot); w[n++] = 0;          /* array off */
+        w[n++] = (4u << 18) | (0x1C00u + 16u * (uint32_t)slot);                     /* constant  */
+        w[n++] = 0x3F800000u; w[n++] = 0x3F800000u; w[n++] = 0x3F800000u; w[n++] = 0;
+    }
+    w[n++] = (1u << 18) | 0x1714u; w[n++] = 0;
+    w[n++] = (2u << 18) | 0x181Cu; w[n++] = iea - 0x40000000u; w[n++] = 0x11;        /* main, u16 */
+    w[n++] = (1u << 18) | 0x1808u; w[n++] = 5;                                      /* triangles */
+    const uint32_t nargs = (ni + 255) / 256;
+    if (n + 1 + nargs + 2 > hole_bytes / 4 || n + 1 + nargs + 2 > 80) return nat_fall(2);
+    w[n++] = 0x40000000u | (nargs << 18) | 0x1824u;
+    for (uint32_t a = 0; a < nargs; a++) {
+        const uint32_t first = a * 256, cnt = ni - first < 256 ? ni - first : 256;
+        w[n++] = ((cnt - 1) << 24) | first;
+    }
+    w[n++] = (1u << 18) | 0x1808u; w[n++] = 0;
+    /* into the hole, its first word (the self-jump the walker parks on) last */
+    uint8_t* dst = vm_base + hole;
+    for (unsigned i = n; i < hole_bytes / 4; i++) be_put(dst + 4 * i, 0);
+    for (unsigned i = 1; i < n; i++) be_put(dst + 4 * i, w[i]);
+    std::atomic_thread_fence(std::memory_order_release);
+    be_put(dst, w[0]);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    gcm_note_spu_put(hole, hole_bytes);
+    /* the main function's epilogue (0x68E0) */
+    const uint32_t sp = ctx->gpr[1]._u32[0] & (SPU_LS_SIZE - 1);
+    ctx->gpr[0] = spu_ls_read128(ctx, sp + 0x4C0);
+    for (int k = 0; k < 4; k++) ctx->gpr[1]._u32[k] += 1200u;
+    const uint32_t nsp = ctx->gpr[1]._u32[0] & (SPU_LS_SIZE - 1);
+    for (int r = 80; r <= 97; r++) ctx->gpr[r] = spu_ls_read128(ctx, nsp - 0x10u * (uint32_t)(r - 79));
+    ctx->gpr[126] = spu_ls_read128(ctx, nsp - 0x130u);
+    g_nat_done++;
+    return 1;
+}
+
 extern "C" int hdfury_edge_predecode_observe(spu_context* ctx)
 {
+    if (edge_native(ctx)) return 1;
     edge_repeat_begin(ctx);
     if (t_ls_pick < 0) return 0;
     std::lock_guard<std::mutex> lock(g_ls_mu);

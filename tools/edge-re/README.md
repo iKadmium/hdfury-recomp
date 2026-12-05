@@ -38,6 +38,7 @@ The delays count from the first Edge job (the intro has some); with
 | `vertex_term.py <prefix>` | snapshots + puts | whether the 4-byte per-vertex output copies input bytes |
 | `index_source.py <prefix>` | snapshots + puts | where the output index list already sits before decoding |
 | `job_inputs.py <prefix>` | snapshots + gets | the main-memory addresses of a job's index list and vertex records |
+| `hole_layout.py <prefix>` | snapshots + puts | each job's hole words, term slot and the context fields beside them |
 
 ## What's known
 
