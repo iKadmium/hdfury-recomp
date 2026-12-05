@@ -1,0 +1,68 @@
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -139,6 +139,32 @@
+     return CELL_OK;
+ }
+ 
++/* Host-side allocation from the main pool (hdfury-recomp local patch): for
++ * buffers the port itself places in guest memory. Returns the address, 0 on
++ * failure. */
++uint32_t sys_memory_host_allocate(uint32_t size)
++{
++    uint32_t alignment = 0x100000u;
++    uint32_t rounded = (size + alignment - 1u) & ~(alignment - 1u);
++    if (!size || !rounded) return 0;
++    bump_lock();
++    if (rounded > SYS_MEM_USER_TOTAL - s_total_allocated) { bump_unlock(); return 0; }
++    int slot = -1;
++    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i)
++        if (!g_sys_mem_allocs[i].active) { slot = i; break; }
++    uint32_t addr = slot < 0 ? 0 : user_address(rounded, alignment);
++    if (!addr || vm_commit(addr, rounded) != CELL_OK) { bump_unlock(); return 0; }
++    memset(vm_to_host(addr), 0, rounded);
++    sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
++    a->active = 1; a->addr = addr; a->size = rounded;
++    a->container_id = 0; a->page_size = alignment;
++    s_total_allocated += rounded;
++    if (addr + rounded > g_sys_mem_bump_ptr) g_sys_mem_bump_ptr = addr + rounded;
++    bump_unlock();
++    fprintf(stderr, "[sys_memory] host allocate(size=0x%X) -> 0x%08X\n", rounded, addr);
++    return addr;
++}
++
+ int64_t sys_memory_allocate(ppu_context* ctx)
+ {
+     return memory_allocate(LV2_ARG_U64(ctx, 0), LV2_ARG_U32(ctx, 1), 0, LV2_ARG_PTR(ctx, 2));
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -4042,8 +4042,20 @@
+ }
+ 
+ /* NID: 0x2A6FBA9C */
++/* The guest entry point writes the offset to a guest pointer; the port's own
++ * buffers (hdfury-recomp local patch) take it in host memory. */
++static s32 gcm_map_main_memory(u32 ea, u32 size, u32* host_offset, u32 guest_offset);
+ s32 cellGcmMapMainMemory(u32 ea, u32 size, u32* offset)
+ {
++    return gcm_map_main_memory(ea, size, 0, (u32)(uintptr_t)offset);
++}
++s32 cellGcmMapMainMemoryHost(u32 ea, u32 size, u32* io_out)
++{
++    return gcm_map_main_memory(ea, size, io_out, 0);
++}
++static s32 gcm_map_main_memory(u32 ea, u32 size, u32* host_offset, u32 guest_offset)
++{
++    u32* offset = (u32*)(uintptr_t)(host_offset ? 1u : guest_offset);
+     /* Log the REQUEST before validating it. Every rejection below used to
+      * happen before the only printf in this function, so a title whose
+      * mapping we refused looked -- in the log -- like a title that never asked.
+@@ -4099,7 +4111,8 @@
+ 
+     populate_offset_table(ea, io_offset, size);
+ 
+-    vm_write32((uint32_t)(uintptr_t)offset, io_offset);   /* guest out-param */
++    if (host_offset) *host_offset = io_offset;
++    else vm_write32(guest_offset, io_offset);   /* guest out-param */
+     return CELL_OK;
+ }
+ 

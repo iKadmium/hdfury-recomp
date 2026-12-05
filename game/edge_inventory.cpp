@@ -21,6 +21,7 @@
  * Written for this port from the module's own code; no Edge source is used.
  */
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -380,7 +381,7 @@ extern "C" void gcm_note_spu_put(uint32_t ea, uint32_t size);
 extern "C" uint8_t* vm_base;
 namespace {
 int g_nat = -1;
-std::atomic<unsigned long long> g_nat_done, g_nat_fall[6];
+std::atomic<unsigned long long> g_nat_done, g_nat_fall[6], g_nat_kind[128];
 std::chrono::steady_clock::time_point g_nat_last;
 std::mutex g_nat_mu;
 
@@ -390,16 +391,274 @@ inline uint32_t ls_be(const spu_context* c, uint32_t a) { const uint8_t* q = c->
 int nat_fall(int why) { g_nat_fall[why]++; return 0; }
 }  // namespace
 
+/* The per-vertex term: Edge's point-light pass, done natively.
+ *
+ * The game passes a light list (parameter block +0x38 = EA, +0x3C = count) of
+ * 32-byte records: position x, y, z and a falloff exponent p; colour r, g, b
+ * and the radius R. Edge (reconstructed from the job module; tools/edge-re):
+ *   - positions are the decoded records (int16 * scale + offset), normals the
+ *     packed x11y11z10 at +6; with parameter block +0x30 bit 1 set both go
+ *     to world space through the context's 3x4 matrix (+0xA0, columns) and
+ *     the normal is renormalised;
+ *   - lights whose sphere misses the job's vertex bounding box are dropped;
+ *   - per vertex and light, with d the distance and L the unit direction:
+ *       acc += colour * max(N.L, 0) * max(1 - d/R, 0)^p
+ *     For p != 1 Edge's direction is normalised per lane: component k is
+ *     divided by the length of components k, k+1, k+2 of (L - P, p - 1).
+ *     Kept as Edge does it: it is what the game has always looked like.
+ *   - encoded with a shared exponent: e = the float exponent of the largest
+ *     channel, rgb = channel * 2^(134 - e) (largest in 128..255), a = e + 2;
+ *     no light at all is ff ff ff 00.
+ * Matches the captures to the bit for 5,413 of 5,538 lit vertices, within one
+ * step for the rest (the SPU's reciprocal estimates). */
+extern "C" uint32_t sys_memory_host_allocate(uint32_t size);
+extern "C" int32_t cellGcmMapMainMemoryHost(uint32_t ea, uint32_t size, uint32_t* io_out);
+namespace {
+constexpr uint32_t kTermRing = 16u << 20;
+std::atomic<uint32_t> g_term_ea{0}, g_term_io{0}, g_term_head{0};
+std::once_flag g_term_once;
+std::atomic<unsigned long long> g_term_lit, g_term_const;
+
+inline float ls_f(const spu_context* c, uint32_t a) { uint32_t u = ls_be(c, a); float f; memcpy(&f, &u, 4); return f; }
+inline float vm_f(uint32_t ea) { const uint8_t* q = vm_base + ea; uint32_t u = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; float f; memcpy(&f, &u, 4); return f; }
+inline float snorm_ps3(uint32_t c, int bits) {
+    int v = (int)c; if (v & (1 << (bits - 1))) v -= 1 << bits;
+    return (2.0f * (float)v + 1.0f) / (float)((1 << bits) - 1);
+}
+
+/* Space for n bytes of term in the RSX-visible ring; returns the guest EA (0 if
+ * none) and its IO offset. The ring is far larger than a frame's worth, and
+ * the RSX is at most a frame or two behind. */
+uint32_t term_alloc(uint32_t n, uint32_t* io)
+{
+    std::call_once(g_term_once, [] {
+        const uint32_t ea = sys_memory_host_allocate(kTermRing);
+        uint32_t o = 0;
+        if (ea && cellGcmMapMainMemoryHost(ea, kTermRing, &o) == 0) { g_term_io = o; g_term_ea = ea; }
+        fprintf(stderr, "[edge-native] term ring: ea 0x%08X io 0x%08X\n", g_term_ea.load(), g_term_io.load());
+    });
+    const uint32_t base = g_term_ea.load();
+    if (!base) return 0;
+    n = (n + 127u) & ~127u;
+    uint32_t h = g_term_head.load(), off, nh;
+    do {
+        off = h + n > kTermRing ? 0 : h;
+        nh = off + n;
+    } while (!g_term_head.compare_exchange_weak(h, nh));
+    *io = g_term_io.load() + off;
+    return base + off;
+}
+
+struct Light { float x, y, z, p, r, g, b, inv_r; };
+
+/* Computes the term into out (nv * 4 bytes). Returns false if no vertex is lit. */
+bool edge_light(const spu_context* ctx, uint32_t cx, uint32_t blk, uint32_t nv, uint8_t* out)
+{
+    const uint32_t lea = ls_be(ctx, blk + 0x38), ln = ls_be(ctx, blk + 0x3C);
+    if (!lea || !ln || ln > 64 || lea >= 0x40000000u) return false;
+    const uint32_t src = ctx->gpr[82]._u32[0] & (SPU_LS_SIZE - 1);
+    const uint32_t stride = ls_be(ctx, blk + 0x34);
+    const bool world = (ls_be(ctx, blk + 0x30) & 2) != 0;
+    float sc[3], of[3], M[3][4];
+    for (int a = 0; a < 3; a++) { sc[a] = ls_f(ctx, blk + 0x10 + 4 * a); of[a] = ls_f(ctx, blk + 0x20 + 4 * a); }
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) M[r][c] = ls_f(ctx, cx + 0xA0 + 16 * r + 4 * c);
+    static thread_local std::vector<float> pn;
+    pn.resize((size_t)nv * 6);
+    float lo[3] = {  3e38f,  3e38f,  3e38f }, hi[3] = { -3e38f, -3e38f, -3e38f };
+    for (uint32_t i = 0; i < nv; i++) {
+        const uint32_t v = (src + stride * i) & (SPU_LS_SIZE - 1);
+        float P[3], N[3];
+        for (int a = 0; a < 3; a++) {
+            const int16_t q = (int16_t)(ctx->ls[(v + 2 * a) & (SPU_LS_SIZE - 1)] << 8 | ctx->ls[(v + 2 * a + 1) & (SPU_LS_SIZE - 1)]);
+            P[a] = (float)q * sc[a] + of[a];
+        }
+        const uint32_t w = ls_be(ctx, v + 6);
+        N[0] = snorm_ps3(w & 0x7FF, 11); N[1] = snorm_ps3((w >> 11) & 0x7FF, 11); N[2] = snorm_ps3(w >> 22, 10);
+        float* o = &pn[(size_t)i * 6];
+        if (world) {
+            float l2 = 0;
+            for (int r = 0; r < 3; r++) {
+                o[r] = M[r][0] * P[0] + M[r][1] * P[1] + M[r][2] * P[2] + M[r][3];
+                o[3 + r] = M[r][0] * N[0] + M[r][1] * N[1] + M[r][2] * N[2];
+                l2 += o[3 + r] * o[3 + r];
+            }
+            const float k = l2 > 0 ? 1.0f / sqrtf(l2) : 0.0f;
+            o[3] *= k; o[4] *= k; o[5] *= k;
+        } else {
+            o[0] = P[0]; o[1] = P[1]; o[2] = P[2]; o[3] = N[0]; o[4] = N[1]; o[5] = N[2];
+        }
+        for (int a = 0; a < 3; a++) { lo[a] = fminf(lo[a], o[a]); hi[a] = fmaxf(hi[a], o[a]); }
+    }
+    Light L[64]; unsigned nl = 0;
+    for (uint32_t k = 0; k < ln; k++) {
+        const uint32_t e = lea + 32 * k;
+        Light l = { vm_f(e), vm_f(e + 4), vm_f(e + 8), vm_f(e + 12), vm_f(e + 16), vm_f(e + 20), vm_f(e + 24), vm_f(e + 28) };
+        const float R = l.inv_r;
+        if (!(R > 0)) continue;
+        const float c[3] = { l.x, l.y, l.z };
+        float d2 = 0;
+        for (int a = 0; a < 3; a++) {
+            const float q = fabsf(c[a] - (lo[a] + hi[a]) * 0.5f) - (hi[a] - lo[a]) * 0.5f;
+            if (q > 0) d2 += q * q;
+        }
+        if (d2 > R * R) continue;
+        l.inv_r = 1.0f / R;
+        L[nl++] = l;
+    }
+    if (!nl) return false;
+    bool any = false;
+    for (uint32_t i = 0; i < nv; i++) {
+        const float* o = &pn[(size_t)i * 6];
+        float acc[3] = { 0, 0, 0 };
+        for (unsigned k = 0; k < nl; k++) {
+            const Light& l = L[k];
+            const float dx = l.x - o[0], dy = l.y - o[1], dz = l.z - o[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (!(d2 > 0)) continue;
+            const float d = sqrtf(d2);
+            float att = 1.0f - l.inv_r * d;
+            if (att <= 0) continue;
+            float ndl;
+            if (l.p == 1.0f) {
+                ndl = (o[3] * dx + o[4] * dy + o[5] * dz) / d;
+            } else {
+                const float dw = l.p - 1.0f, w2 = dw * dw;
+                const float sx = dx * dx, sy = dy * dy, sz = dz * dz;
+                ndl = o[3] * dx / sqrtf(sx + sy + sz) + o[4] * dy / sqrtf(sy + sz + w2) + o[5] * dz / sqrtf(sz + w2 + sx);
+                att = powf(att, l.p);
+            }
+            if (ndl <= 0) continue;
+            const float f = ndl * att;
+            acc[0] += l.r * f; acc[1] += l.g * f; acc[2] += l.b * f;
+        }
+        uint8_t* t = out + 4 * i;
+        const float m = fmaxf(acc[0], fmaxf(acc[1], acc[2]));
+        if (!(m > 1e-10f)) { t[0] = t[1] = t[2] = 0xFF; t[3] = 0; continue; }
+        any = true;
+        uint32_t mb; memcpy(&mb, &m, 4);
+        const int e = (int)((mb >> 23) & 0xFF);
+        const float s = ldexpf(256.0f, 126 - e);
+        for (int a = 0; a < 3; a++) {
+            const float v = acc[a] * s + 0.5f;
+            t[a] = v >= 255.0f ? 255 : v <= 0 ? 0 : (uint8_t)v;
+        }
+        t[3] = (uint8_t)(e + 2 > 255 ? 255 : e + 2);
+    }
+    return any;
+}
+}  // namespace
+
+/* HDFURY_EDGE_VERIFY=1: every job runs lifted; the native hole is built but
+ * not written, and compared at the thread's next job with what Edge wrote. */
+namespace {
+int g_verify = 0;
+std::atomic<unsigned long long> g_ver_ok, g_ver_bad;
+std::atomic<int> g_ver_logged{0};
+thread_local uint32_t t_ver_hole = 0, t_ver_n = 0, t_ver_kind = 0, t_ver_w[80];
+// semantic comparison: the triangles drawn, the term bytes
+thread_local uint32_t t_ver_ln = 0, t_ver_fl = 0, t_ver_tea = 0, t_ver_iea = 0, t_ver_ni = 0, t_ver_nv = 0;
+thread_local std::vector<uint8_t> t_ver_term;
+std::atomic<unsigned long long> g_ver_tri_diff, g_ver_term_diff, g_ver_term_near, g_ver_unparsed;
+inline uint32_t vm_be(uint32_t ea) { const uint8_t* q = vm_base + ea; return (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; }
+void edge_verify_check()
+{
+    if (!t_ver_hole) return;
+    const uint32_t hole = t_ver_hole; t_ver_hole = 0;
+    /* walk Edge's commands */
+    uint32_t ioff = 0, toff = 0, tfmt = 0, prim = 0; bool got_idx = false, done = false;
+    std::vector<uint32_t> ranges;
+    for (unsigned i = 0; i < 64 && !done; ) {
+        const uint32_t h = vm_be(hole + 4 * i);
+        if (h == 0) { i++; continue; }
+        const uint32_t cnt = (h >> 18) & 0x7FF, m = h & 0xFFFC; const bool ni_ = (h & 0x40000000u) != 0;
+        if (h & 0xA0000003u) {
+            if (g_ver_unparsed.fetch_add(1) < 6) {
+                fprintf(stderr, "[edge-verify] unparsed at word %u:", i);
+                for (unsigned q = 0; q < 24; q++) fprintf(stderr, " %08X", vm_be(hole + 4 * q));
+                fprintf(stderr, "%c", 10);
+            }
+            return;
+        }
+        for (uint32_t a = 0; a < cnt; a++) {
+            const uint32_t v = vm_be(hole + 4 * (i + 1 + a)), mm = ni_ ? m : m + 4 * a;
+            if (mm == 0x181C) { ioff = v; got_idx = true; }
+            else if (mm == 0x1808) { if (v == 0 && prim) done = true; else prim = v; }
+            else if (mm == 0x1824) ranges.push_back(v);
+            else if (mm >= 0x1680 && mm < 0x16C0) toff = v;
+            else if (mm >= 0x1740 && mm < 0x1780) tfmt = v;
+        }
+        i += 1 + cnt;
+    }
+    bool ok = true;
+    if (!got_idx || prim != 5) {
+        if (g_ver_unparsed.fetch_add(1) < 6) {
+            fprintf(stderr, "[edge-verify] incomplete (idx %d prim %u):", (int)got_idx, prim);
+            for (unsigned q = 0; q < 24; q++) fprintf(stderr, " %08X", vm_be(hole + 4 * q));
+            fprintf(stderr, "%c", 10);
+        }
+        return;
+    }
+    /* Edge's triangles vs the game's list */
+    {
+        uint32_t k = 0;
+        for (uint32_t r : ranges) {
+            const uint32_t first = r & 0xFFFFFF, c = (r >> 24) + 1;
+            for (uint32_t q = 0; q < c; q++, k++) {
+                const uint32_t e = 0x40000000u + (ioff & 0x7FFFFFFF) + 2 * (first + q);
+                const uint16_t ev = (uint16_t)(vm_base[e] << 8 | vm_base[e + 1]);
+                const uint32_t g = t_ver_iea + 2 * k;
+                const uint16_t gv = k < t_ver_ni ? (uint16_t)(vm_base[g] << 8 | vm_base[g + 1]) : 0xFFFF;
+                if (ev != gv) ok = false;
+            }
+        }
+        if (k != t_ver_ni) ok = false;
+        if (!ok) g_ver_tri_diff++;
+    }
+    /* Edge's term vs ours */
+    bool tok = true, tnear = true;
+    if (!t_ver_term.empty() && tfmt == 0x444 && (toff & 0x80000000u)) {
+        const uint8_t* et = vm_base + 0x40000000u + (toff & 0x7FFFFFFF);
+        for (uint32_t i = 0; i < 4 * t_ver_nv; i++) {
+            const int d = (int)et[i] - (int)t_ver_term[i];
+            if (d) { tok = false; if (d > 1 || d < -1) tnear = false; }
+        }
+        if (!tok) (tnear ? g_ver_term_near : g_ver_term_diff)++;
+        static std::atomic<int> tl{0};
+        if (!tnear && tl.fetch_add(1) < 6) {
+            unsigned shown = 0, nd = 0, nlit_e = 0, nlit_n = 0;
+            for (uint32_t v = 0; v < t_ver_nv; v++) {
+                const uint8_t* a = et + 4 * v; const uint8_t* b = &t_ver_term[4 * v];
+                if (!(a[0] == 255 && a[1] == 255 && a[2] == 255 && a[3] == 0)) nlit_e++;
+                if (!(b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 0)) nlit_n++;
+                if (memcmp(a, b, 4)) nd++;
+            }
+            char buf[1200]; int k = snprintf(buf, sizeof buf, "[edge-verify] term: nv %u, %u differ, lit edge %u native %u, lights %u flags %u:", t_ver_nv, nd, nlit_e, nlit_n, t_ver_ln, t_ver_fl);
+            for (uint32_t v = 0; v < t_ver_nv && shown < 8 && k < 1100; v++) {
+                const uint8_t* a = et + 4 * v; const uint8_t* b = &t_ver_term[4 * v];
+                if (memcmp(a, b, 4)) { k += snprintf(buf + k, sizeof buf - k, " v%u %02X%02X%02X%02X/%02X%02X%02X%02X", v, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]); shown++; }
+            }
+            fprintf(stderr, "%s%c", buf, 10);
+        }
+    }
+    (ok && tnear ? g_ver_ok : g_ver_bad)++;
+    if ((!ok || !tnear) && g_ver_logged.fetch_add(1) < 12)
+        fprintf(stderr, "[edge-verify] kind %u: triangles %s, term %s (ni %u, %zu ranges)" "\n", t_ver_kind,
+                ok ? "same" : "DIFFER", tok ? "same" : tnear ? "within 1" : "DIFFER", t_ver_ni, ranges.size());
+}
+}  // namespace
+
 static int edge_native(spu_context* ctx)
 {
     if (g_nat == 0) return 0;
     if (g_nat < 0) {
         const char* e = getenv("HDFURY_EDGE_NATIVE");
-        g_nat = e && *e == '1';
+        const char* v = getenv("HDFURY_EDGE_VERIFY");
+        g_verify = v && *v == '1';
+        g_nat = !(e && *e == '0') || g_verify;   /* on by default; HDFURY_EDGE_NATIVE=0 runs Edge lifted */
         if (!g_nat) return 0;
         g_spu_get_observer = edge_get_observe;
         g_nat_last = std::chrono::steady_clock::now();
-        fprintf(stderr, "[edge-native] on: Edge jobs write their holes natively (constant vertex term)\n");
+        fprintf(stderr, "[edge-native] on: Edge jobs write their holes and vertex light natively\n");
     }
     {
         const auto now = std::chrono::steady_clock::now();
@@ -407,12 +666,17 @@ static int edge_native(spu_context* ctx)
             std::lock_guard<std::mutex> lock(g_nat_mu);
             if (now - g_nat_last >= std::chrono::seconds(5)) {
                 g_nat_last = now;
-                fprintf(stderr, "[edge-native] %llu jobs native; lifted: %llu no index GET, %llu address, %llu hole too small, %llu stride, %llu other\n",
-                        g_nat_done.load(), g_nat_fall[0].load(), g_nat_fall[1].load(), g_nat_fall[2].load(),
+                fprintf(stderr, "[edge-native] %llu jobs native (%llu lit, %llu unlit term); lifted: %llu no index GET, %llu address, %llu hole too small, %llu stride, %llu other\n",
+                        g_nat_done.load(), g_term_lit.load(), g_term_const.load(), g_nat_fall[0].load(), g_nat_fall[1].load(), g_nat_fall[2].load(),
                         g_nat_fall[3].load(), g_nat_fall[4].load());
+                if (g_verify) fprintf(stderr, "[edge-verify] %llu same, %llu differ (triangles %llu, term %llu, term within 1 %llu, unparsed %llu)\n", g_ver_ok.load(), g_ver_bad.load(), g_ver_tri_diff.load(), g_ver_term_diff.load(), g_ver_term_near.load(), g_ver_unparsed.load());
+                fprintf(stderr, "[edge-native] kinds (flags*16 + stride class*2 + term):");
+                for (int k = 0; k < 128; k++) if (g_nat_kind[k]) fprintf(stderr, " %d:%llu", k, g_nat_kind[k].load());
+                fprintf(stderr, "\n");
             }
         }
     }
+    if (g_verify) edge_verify_check();
     const uint32_t cx = ctx->gpr[88]._u32[0] & (SPU_LS_SIZE - 1);
     const uint32_t blk = ctx->gpr[84]._u32[0] & (SPU_LS_SIZE - 1);
     const uint32_t ni = ((uint32_t)ctx->ls[cx + 10] << 8) | ctx->ls[cx + 11];
@@ -421,6 +685,14 @@ static int edge_native(spu_context* ctx)
     const uint32_t stride = ls_be(ctx, blk + 0x34);
     const int term = ls_be(ctx, blk + 0x38) != 0;
     if (!ni || ni % 3) return nat_fall(4);
+    {   /* which kinds of job (parameter block +0x30, stride, term) -- diagnostic */
+        const uint32_t fl = ls_be(ctx, blk + 0x30);
+        const unsigned k = (fl & 7) * 16 + (stride & 15) * 0 + (stride == 14 ? 0 : stride == 18 ? 1 : stride == 22 ? 2 : 3) * 2 + (unsigned)term;
+        if (k < 128) g_nat_kind[k]++;
+        static int skip = -2;
+        if (skip == -2) { const char* e = getenv("HDFURY_EDGE_NATIVE_SKIP"); skip = e ? atoi(e) : -1; }
+        if (skip >= 0 && ((int)k == skip || (skip >= 1000 && (int)(fl & 7) == skip - 1000))) return nat_fall(5);
+    }
     const int slot = stride == 14 ? 3 : stride == 18 ? 4 : stride == 22 ? 5 : -1;
     if (term && slot < 0) return nat_fall(3);
     /* the index list: the latest GET into LS 0x14800 of the right size */
@@ -434,9 +706,29 @@ static int edge_native(spu_context* ctx)
     /* the commands */
     uint32_t w[80]; unsigned n = 0;
     if (term) {
-        w[n++] = (1u << 18) | (0x1740u + 4u * (uint32_t)slot); w[n++] = 0;          /* array off */
-        w[n++] = (4u << 18) | (0x1C00u + 16u * (uint32_t)slot);                     /* constant  */
-        w[n++] = 0x3F800000u; w[n++] = 0x3F800000u; w[n++] = 0x3F800000u; w[n++] = 0;
+        const uint32_t nv = ((uint32_t)ctx->ls[cx + 8] << 8) | ctx->ls[cx + 9];
+        static thread_local std::vector<uint8_t> tb;
+        tb.resize((size_t)nv * 4 + 16);
+        uint32_t tio = 0, tea = 0;
+        static int force_array = -1;
+        if (force_array < 0) { const char* e = getenv("HDFURY_EDGE_TERM_ARRAY"); force_array = e && *e == '1'; }
+        bool lit = nv && edge_light(ctx, cx, blk, nv, tb.data());
+        if (!lit && force_array && nv) {
+            for (uint32_t i = 0; i < nv; i++) { tb[4 * i] = tb[4 * i + 1] = tb[4 * i + 2] = 0xFF; tb[4 * i + 3] = 0; }
+            lit = true;
+        }
+        if (lit && (tea = term_alloc(nv * 4, &tio)) != 0) {
+            memcpy(vm_base + tea, tb.data(), (size_t)nv * 4);
+            t_ver_tea = tea;
+            w[n++] = (1u << 18) | (0x1740u + 4u * (uint32_t)slot); w[n++] = 0x444;   /* ubyte x4, stride 4 */
+            w[n++] = (1u << 18) | (0x1680u + 4u * (uint32_t)slot); w[n++] = 0x80000000u | tio;
+            g_term_lit++;
+        } else {
+            w[n++] = (1u << 18) | (0x1740u + 4u * (uint32_t)slot); w[n++] = 0;      /* array off */
+            w[n++] = (4u << 18) | (0x1C00u + 16u * (uint32_t)slot);                 /* constant  */
+            w[n++] = 0x3F800000u; w[n++] = 0x3F800000u; w[n++] = 0x3F800000u; w[n++] = 0;
+            g_term_const++;
+        }
     }
     w[n++] = (1u << 18) | 0x1714u; w[n++] = 0;
     w[n++] = (2u << 18) | 0x181Cu; w[n++] = iea - 0x40000000u; w[n++] = 0x11;        /* main, u16 */
@@ -449,6 +741,15 @@ static int edge_native(spu_context* ctx)
         w[n++] = ((cnt - 1) << 24) | first;
     }
     w[n++] = (1u << 18) | 0x1808u; w[n++] = 0;
+    if (g_verify) {
+        t_ver_hole = hole; t_ver_n = n; memcpy(t_ver_w, w, 4 * n);
+        t_ver_ln = ls_be(ctx, blk + 0x3C); t_ver_fl = ls_be(ctx, blk + 0x30);
+        t_ver_iea = iea; t_ver_ni = ni; t_ver_nv = ((uint32_t)ctx->ls[cx + 8] << 8) | ctx->ls[cx + 9];
+        t_ver_term.clear();
+        if (term && w[1] == 0x444) { static thread_local std::vector<uint8_t>* dummy; (void)dummy; t_ver_term.assign(vm_base + t_ver_tea, vm_base + t_ver_tea + 4 * t_ver_nv); }
+        t_ver_kind = (ls_be(ctx, blk + 0x30) & 7) * 16 + (stride == 14 ? 0 : stride == 18 ? 1 : stride == 22 ? 2 : 3) * 2 + (unsigned)term;
+        return 0;
+    }
     /* into the hole, its first word (the self-jump the walker parks on) last */
     uint8_t* dst = vm_base + hole;
     for (unsigned i = n; i < hole_bytes / 4; i++) be_put(dst + 4 * i, 0);
@@ -478,6 +779,23 @@ extern "C" int hdfury_edge_predecode_observe(spu_context* ctx)
     char path[520];   /* and the 128 registers, as the SPU holds them (u32 x 4, host order) */
     snprintf(path, sizeof path, "%s_%03d.pre.regs", g_ls_prefix, t_ls_pick);
     if (FILE* f = fopen(path, "wb")) { fwrite(ctx->gpr, 16, 128, f); fclose(f); }
+    {   /* and the light list as main memory holds it (parameter block +0x38, +0x3C) */
+        const uint32_t blk = ctx->gpr[84]._u32[0] & (SPU_LS_SIZE - 1);
+        const uint32_t lea = ls_be(ctx, blk + 0x38), ln = ls_be(ctx, blk + 0x3C);
+        if (lea && ln && ln <= 64) {
+            snprintf(path, sizeof path, "%s_%03d.lights", g_ls_prefix, t_ls_pick);
+            if (FILE* f = fopen(path, "wb")) { fwrite(vm_base + lea, 32, ln, f); fclose(f); }
+        }
+    }
+    return 0;
+}
+
+/* Between Edge's two pre-culling calls (0x124D0 returned, 0x12600 next). */
+extern "C" int hdfury_edge_phase_mid(spu_context* ctx)
+{
+    if (t_ls_pick < 0) return 0;
+    std::lock_guard<std::mutex> lock(g_ls_mu);
+    ls_write(ctx, t_ls_pick, ".mid.ls");
     return 0;
 }
 

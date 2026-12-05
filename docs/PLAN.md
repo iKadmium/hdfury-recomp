@@ -591,9 +591,32 @@ to **02.51**) into native executables, built on
          unlit = ff ff ff 00.
        - **R (the intensity) is unexplained**: no correlation with distance,
          N.L, a specular term, or the record's bytes.
-       - Fitting has reached its limit. Next: read Edge's lighting function
-         itself (the one that writes the term buffer after culling: 0x8310,
-         0x9A00 or 0x7F80) for the exact rules: what `w` is, what drives R.
+       - Read from the code instead (0x6DA0 block of the main function,
+         0x7118-0x7DD8; tools/edge-re/light_model.py):
+         - The record's fourth position float is a falloff exponent p, the
+           last float the radius R. Parameter block +0x30 is a flag word:
+           bit 1 = light in world space (positions and normals through the
+           context matrix at +0xA0, columns; normals renormalised).
+         - Lights whose sphere misses the vertex bounding box are dropped;
+           the kept ones are compacted in place with R rewritten as 1/R
+           (which is what the "reciprocal pairs" in earlier captures were).
+         - acc += C x max(N.L, 0) x max(1 - d/R, 0)^p. For p != 1 Edge's
+           light direction is normalised per lane (component k divided by
+           the length of components k..k+2 of (L - P, p - 1)): kept.
+         - Encoded as a shared exponent: the largest channel's float
+           exponent e; rgb = channel x 2^(134 - e); a = e + 2; no light =
+           ff ff ff 00. R "noise" was the mantissa.
+         - From job-start data only: 5,413 of 5,538 lit vertices to the bit,
+           110 within one step, 15 off (SPU reciprocal estimates, pow).
+       - Native lighting: HDFURY_EDGE_NATIVE computes it on the CPU into a
+         16 MB guest ring mapped for the RSX (local patch 0019: host-side
+         guest allocation and IO mapping); jobs with nothing lit keep the
+         constant. HDFURY_EDGE_VERIFY=1 runs Edge lifted and compares what
+         native would have written: triangles identical, lit masks identical.
+       - The green stand glass: opaque with native Edge, see-through over the
+         crowd on the lifted path. RPCS3 (after its shaders compile) shows
+         it opaque: the lifted path was losing the glass; native is right.
+       - **Native Edge is the default** (HDFURY_EDGE_NATIVE=0 for lifted).
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

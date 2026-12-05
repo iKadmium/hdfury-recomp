@@ -43,6 +43,7 @@ The delays count from the first Edge job (the intro has some); with
 | `light_source.py <prefix>` | snapshots + puts + gets2 | the light records and the GET that brought them |
 | `light_rules.py <prefix>` | as above | checks the lit rule and colour rule over all lit jobs, fits A |
 | `light_misses.py <prefix>` | as above | vertices the lit rule gets wrong |
+| `light_model.py <prefix> lo pow [jobs]` | snapshots + regs + .lights | the reconstructed lighting from job-start data vs the captured term |
 
 `capture_lib.py` is the shared loader.
 

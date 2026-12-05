@@ -199,6 +199,7 @@ set(HDFURY_JOBMOD_HOOKS
     "jobmod_f976d268e0cf_e0030:00006500:hdfury_edge_job_observe"
     "jobmod_f976d268e0cf_e0030:00006650:hdfury_edge_phase_b"
     "jobmod_f976d268e0cf_e0030:000067E8:hdfury_edge_predecode_observe"
+    "jobmod_f976d268e0cf_e0030:00006814:hdfury_edge_phase_mid"
     "jobmod_f976d268e0cf_e0030:00006830:hdfury_edge_cull_observe")
 hdfury_apply_spu_hooks("${_jobmods_dir}" "${HDFURY_JOBMOD_HOOKS}")
 file(GLOB _jobmod_sources "${_jobmods_dir}/*/spu_recomp.c")
