@@ -125,6 +125,10 @@ char g_ls_prefix[480];
 std::chrono::steady_clock::time_point g_ls_start;
 unsigned g_ls_left, g_ls_big, g_ls_done;
 thread_local int t_ls_pick = -1;   // this thread's current job's snapshot number
+/* The last GETs this thread made (the job manager fetches a job's buffers
+ * before the job starts): ea, size, lsa. */
+thread_local uint32_t t_get_ring[64][3];
+thread_local unsigned t_get_n;
 
 void ls_write(const spu_context* ctx, int n, const char* sfx)
 {
@@ -300,6 +304,12 @@ static void edge_repeat_put(uint32_t ea, const uint8_t* ls, uint32_t size)
  * transform the vertices (0x67E8), and .ls at the culling call (0x6830). */
 static void edge_put_observe(spu_context*, uint32_t, const uint8_t*, uint32_t);
 extern "C" void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
+extern "C" void (*volatile g_spu_get_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
+static void edge_get_observe(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
+{
+    uint32_t* r = t_get_ring[t_get_n++ & 63];
+    r[0] = ea; r[1] = size; r[2] = (uint32_t)(ls - ctx->ls);
+}
 extern "C" int hdfury_edge_phase_a(spu_context* ctx)
 {
     std::lock_guard<std::mutex> lock(g_ls_mu);
@@ -319,10 +329,20 @@ extern "C" int hdfury_edge_phase_a(spu_context* ctx)
         g_ls_start = std::chrono::steady_clock::now() + std::chrono::microseconds((long long)(delay * 1e6));
         g_ls_state = 1;
         g_spu_put_observer = edge_put_observe;
+        g_spu_get_observer = edge_get_observe;
     }
     if (!g_ls_left || std::chrono::steady_clock::now() < g_ls_start) return 0;
     t_ls_pick = (int)g_ls_done;
     ls_write(ctx, t_ls_pick, ".a.ls");
+    {   /* the GETs that brought this job in, oldest first: u32 ea, size, lsa */
+        char path[520];
+        snprintf(path, sizeof path, "%s_%03d.gets", g_ls_prefix, t_ls_pick);
+        if (FILE* f = fopen(path, "wb")) {
+            const unsigned n = t_get_n < 64 ? t_get_n : 64;
+            for (unsigned i = 0; i < n; i++) fwrite(t_get_ring[(t_get_n - n + i) & 63], 12, 1, f);
+            fclose(f);
+        }
+    }
     g_ls_done++; g_ls_left--;
     return 0;
 }

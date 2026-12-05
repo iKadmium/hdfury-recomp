@@ -531,6 +531,25 @@ to **02.51**) into native executables, built on
        Next: find what writes those vertex buffers (the job's GET addresses,
        and who writes them), before choosing between memoising and a
        straight native implementation.
+     - **The index list isn't compressed.** In every captured job the exact
+       list Edge outputs is at LS 0x14800 when the job starts (plain
+       big-endian u16), and with culling off Edge sends that same buffer
+       to the ring (tools/edge-re/index_source.py). Nothing to decompress
+       or memoise.
+     - A job's inputs (GET observer in patch 0018; job_inputs.py): the Edge
+       module's own code (~67 KB, fetched again for every job), the index
+       list and the vertex records, both from the RSX-visible part of main
+       memory (0x4xxxxxxx: the GPU can read them in place), plus the
+       parameter block and job state.
+     - So with culling off, Edge's whole job is: copy an index list the GPU
+       could read where it is, compute the per-vertex term, write a few
+       commands into the hole. **The native replacement:** at the job's
+       start, write the hole's commands with the index array pointing at
+       the game's own index list (no copy, no ring), compute the per-vertex
+       term natively (later on the GPU), and complete the job for the job
+       manager. What's left to reverse-engineer: the per-vertex term, the
+       hole's exact layout (draw splitting, `0x1714`), and how a job signals
+       completion.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

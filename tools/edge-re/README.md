@@ -12,7 +12,9 @@ scripts read are game data, so they stay under the git-ignored `out/`.
   parameters (at its main function, LS 0x6500) to `<file>`, and Edge's context
   at its call to culling (0x6830) to `<file>.ctx`.
 - `HDFURY_EDGE_LSDUMP=<prefix>,<delay s>,<count>`: for `<count>` jobs, every DMA PUT
-  the job makes (`<prefix>_<n>.puts`, through the runtime's PUT observer, patch
+  the job makes (`<prefix>_<n>.puts`), the last 64 GETs before it started
+  (`<prefix>_<n>.gets`: the job manager fetches its buffers first), through the
+  runtime's PUT and GET observers (patch
   0018), and the whole
   local store at four points: `<prefix>_<n>.a.ls` (0x6500), `.b.ls` (0x6650,
   after the job manager hands over its buffers), `.pre.ls` (0x67E8, before the
@@ -34,6 +36,8 @@ The delays count from the first Edge job (the intro has some); with
 | `job_output.py <prefix> [n]` | snapshots + puts | one job's outgoing transfers, labelled |
 | `output_shapes.py <prefix>` | snapshots + puts | every job's output and decoded hole commands |
 | `vertex_term.py <prefix>` | snapshots + puts | whether the 4-byte per-vertex output copies input bytes |
+| `index_source.py <prefix>` | snapshots + puts | where the output index list already sits before decoding |
+| `job_inputs.py <prefix>` | snapshots + gets | the main-memory addresses of a job's index list and vertex records |
 
 ## What's known
 
