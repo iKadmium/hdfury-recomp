@@ -631,8 +631,18 @@ to **02.51**) into native executables, built on
        race window started early and is left out).
      - Next on the RSX thread: vk_raw_copy (now ~22%), FIFO parsing (~16%),
        texture hashing (~13%), fragment-program reads and hashes (~14%).
-     - Ship shadows render as white quads, on the lifted Edge path too:
-       an RSX-side bug (shadow texture / depth sampling), to investigate.
+     - Fixed: white ship shadows, a native-Edge bug (from PR #16). Ship
+       shadows are a re-draw of the track under each ship without the sun
+       (lightmap + vertex light only), blended in where the ship's depth map
+       says it's occluded; in track already in shadow they vanish, as in
+       RPCS3. The re-draw's vertex program reads Edge's term from slot 4,
+       but native Edge picked the slot from the record stride (22 -> 5), so
+       slot 4 kept a stale array whose bytes decoded (rgb x 2^(255a - 128))
+       to huge light: white. Edge's term callback (0x41A8) takes the slot
+       from the job's attribute table: the index of ID 0x868F8229 in the 16
+       words at parameter block +0x40; native now does the same. (The
+       "white quads" seen on the lifted path were the track's raised pads,
+       real geometry.)
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a
