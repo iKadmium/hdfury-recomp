@@ -693,7 +693,15 @@ static int edge_native(spu_context* ctx)
         if (skip == -2) { const char* e = getenv("HDFURY_EDGE_NATIVE_SKIP"); skip = e ? atoi(e) : -1; }
         if (skip >= 0 && ((int)k == skip || (skip >= 1000 && (int)(fl & 7) == skip - 1000))) return nat_fall(5);
     }
-    const int slot = stride == 14 ? 3 : stride == 18 ? 4 : stride == 22 ? 5 : -1;
+    /* The term's attribute slot: as the game's term callback (0x41A8) finds
+     * it, the index of the attribute ID 0x868F8229 in the job's 16-entry
+     * attribute table (parameter block +0x40). Main-pass jobs put it after
+     * the record's own attributes (slot 3/4/5 for strides 14/18/22); shadow
+     * re-draws of the same meshes put it elsewhere (slot 4 for 22-byte
+     * track records), so the stride alone is not enough. */
+    int slot = -1;
+    for (int k = 0; k < 16; k++)
+        if (ls_be(ctx, blk + 0x40 + 4u * (uint32_t)k) == 0x868F8229u) { slot = k; break; }
     if (term && slot < 0) return nat_fall(3);
     /* the index list: the latest GET into LS 0x14800 of the right size */
     uint32_t iea = 0;
