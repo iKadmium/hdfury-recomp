@@ -123,7 +123,7 @@ std::mutex g_ls_mu;
 int g_ls_state = -1;
 char g_ls_prefix[480];
 std::chrono::steady_clock::time_point g_ls_start;
-unsigned g_ls_left, g_ls_big, g_ls_done;
+unsigned g_ls_left, g_ls_big, g_ls_done, g_ls_every = 1, g_ls_seen;
 thread_local int t_ls_pick = -1;   // this thread's current job's snapshot number
 /* The last GETs this thread made (the job manager fetches a job's buffers
  * before the job starts): ea, size, lsa. */
@@ -326,12 +326,17 @@ extern "C" int hdfury_edge_phase_a(spu_context* ctx)
         double delay = c1 ? atof(c1 + 1) : 0;
         const char* c2 = c1 ? strchr(c1 + 1, ',') : nullptr;
         g_ls_left = c2 ? (unsigned)atoi(c2 + 1) : 32;
+        /* ,<every>: take every <every>-th job (spread over time; 80
+         * consecutive jobs are a few milliseconds of one frame) */
+        const char* c3 = c2 ? strchr(c2 + 1, ',') : nullptr;
+        if (c3 && atoi(c3 + 1) > 0) g_ls_every = (unsigned)atoi(c3 + 1);
         g_ls_start = std::chrono::steady_clock::now() + std::chrono::microseconds((long long)(delay * 1e6));
         g_ls_state = 1;
         g_spu_put_observer = edge_put_observe;
         g_spu_get_observer = edge_get_observe;
     }
     if (!g_ls_left || std::chrono::steady_clock::now() < g_ls_start) return 0;
+    if (g_ls_seen++ % g_ls_every) return 0;
     t_ls_pick = (int)g_ls_done;
     ls_write(ctx, t_ls_pick, ".a.ls");
     {   /* the GETs that brought this job in, oldest first: u32 ea, size, lsa */
@@ -481,6 +486,15 @@ static void edge_lsdump(spu_context* ctx)
     if (t_ls_pick < 0) return;
     std::lock_guard<std::mutex> lock(g_ls_mu);
     ls_write(ctx, t_ls_pick, ".ls");
+    {   /* and the GET ring again: what arrived since the job started */
+        char path[520];
+        snprintf(path, sizeof path, "%s_%03d.gets2", g_ls_prefix, t_ls_pick);
+        if (FILE* f = fopen(path, "wb")) {
+            const unsigned n = t_get_n < 64 ? t_get_n : 64;
+            for (unsigned i = 0; i < n; i++) fwrite(t_get_ring[(t_get_n - n + i) & 63], 12, 1, f);
+            fclose(f);
+        }
+    }
     /* t_ls_pick stays set: the job's output PUTs come after this point. The
      * next job's start (phase a) clears it. */
 }

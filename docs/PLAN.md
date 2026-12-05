@@ -571,6 +571,29 @@ to **02.51**) into native executables, built on
        intact apart from the missing dynamic vertex light; SPU hole fills
        fell from ~3M a run to ~12. Race A-B-B-A: **47.4 / 32.5 vs 31.1 /
        26.9 fps (~+38%)**. To ship it: the real per-vertex term.
+     - The per-vertex term, from captures (`HDFURY_EDGE_LSDUMP` now takes
+       `,<every>` to sample jobs across time, and records the GETs after
+       the job starts in `.gets2`; tools/edge-re/light_*.py):
+       - It is lighting from a **light list** the job fetches after its
+         start: the EA in the parameter block's +0x38 (0x00A6C880 /
+         0x00A6D880, double-buffered per frame), 32 bytes per light,
+         3-4 lights: position (x, y, z, 1), colour (r, g, b; e.g.
+         40/10/4, 30/6/0.1, 296/74/29.6, 700/50/0), and a float `w`.
+         The same light can appear twice with `w` and `1/w`.
+       - Deterministic: identical vertices get identical values.
+       - **Colour, exact** (2,010 of 2,010 lit vertices): bytes 0-2 =
+         R x C / max(C) for the lighting light, R in 128..255.
+       - **Lit mask, ~96%**: a vertex is lit when it faces a light
+         (N.L > 0, N the vertex normal rotated to world space, which is
+         Edge's table at context +0x14) and is within a radius; r =
+         max(w, 1/w) gets ~4% wrong, so `w` means something else.
+       - **A ~ 134.4 + 3.95 N.L - 10.45 d/r** (mean error ~1.7);
+         unlit = ff ff ff 00.
+       - **R (the intensity) is unexplained**: no correlation with distance,
+         N.L, a specular term, or the record's bytes.
+       - Fitting has reached its limit. Next: read Edge's lighting function
+         itself (the one that writes the term buffer after culling: 0x8310,
+         0x9A00 or 0x7F80) for the exact rules: what `w` is, what drives R.
      - Game logic is tied to frames: in one race at ~14-15 fps the HUD's race
        timer went 0:01.5 -> 0:12.4 in 20.4 s of wall time (frame dumps
        10.2 s apart), ~0.53x real time. Either a fixed step per frame or a

@@ -39,6 +39,12 @@ The delays count from the first Edge job (the intro has some); with
 | `index_source.py <prefix>` | snapshots + puts | where the output index list already sits before decoding |
 | `job_inputs.py <prefix>` | snapshots + gets | the main-memory addresses of a job's index list and vertex records |
 | `hole_layout.py <prefix>` | snapshots + puts | each job's hole words, term slot and the context fields beside them |
+| `term_lit.py <prefix>` | snapshots + puts | lit vertices of each job (term found through the hole) |
+| `light_source.py <prefix>` | snapshots + puts + gets2 | the light records and the GET that brought them |
+| `light_rules.py <prefix>` | as above | checks the lit rule and colour rule over all lit jobs, fits A |
+| `light_misses.py <prefix>` | as above | vertices the lit rule gets wrong |
+
+`capture_lib.py` is the shared loader.
 
 ## What's known
 
