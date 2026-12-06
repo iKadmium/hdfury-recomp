@@ -25,6 +25,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -256,13 +257,199 @@ void shadow_check(const spu_context* c)
     }
 }
 
+
+/* HDFURY_MSDSP_CAPTURE=<dir>[,<count>]: save the I3DL2 reverb's calls for
+ * offline work: per call, the whole local store and the reverb's main-memory
+ * instance block, before and after (cap_NNN.bin; the plugin runs as usual).
+ * Header: 'RVB1', r3..r7 (in, out, params, state, ctx), instance ea, size. */
+constexpr uint32_t kI3dl2Hdr[4] = { 0x437C5A02u, 0x43261A82u, 0x4358B102u, 0x438CF982u };
+constexpr uint32_t kI3dl2Process = 0xC40, kI3dl2Inst = 0x27400;
+struct Capture { int active = 0; FILE* f = nullptr; uint32_t ea = 0; };
+thread_local Capture t_cap;
+int g_cap_left = -1, g_cap_skip = 0; std::string g_cap_dir; int g_cap_seq = 0;
+
+void capture_after(const spu_context* c)
+{
+    if (!t_cap.active) return;
+    t_cap.active = 0;
+    fwrite(c->ls, 1, SPU_LS_SIZE, t_cap.f);
+    fwrite(vm_base + t_cap.ea, 1, kI3dl2Inst, t_cap.f);
+    fclose(t_cap.f); t_cap.f = nullptr;
+}
+
+void capture_before(const spu_context* c)
+{
+    if (g_cap_left < 0) {
+        g_cap_left = 0;
+        if (const char* e = getenv("HDFURY_MSDSP_CAPTURE")) {
+            g_cap_dir = e; g_cap_left = 40;
+            const size_t comma = g_cap_dir.find(',');
+            if (comma != std::string::npos) {
+                g_cap_left = atoi(g_cap_dir.c_str() + comma + 1);
+                const size_t c2 = g_cap_dir.find(',', comma + 1);   /* ,<skip>: calls to let pass first */
+                if (c2 != std::string::npos) g_cap_skip = atoi(g_cap_dir.c_str() + c2 + 1);
+                g_cap_dir.resize(comma);
+            }
+        }
+    }
+    if (g_cap_left <= 0) return;
+    const uint32_t pc = c->pc;
+    if (pc < kSlot + kI3dl2Process) return;
+    const uint32_t base = pc - kI3dl2Process;
+    for (int k = 0; k < 4; k++) if (ls32(c, base + 4u * (uint32_t)k) != kI3dl2Hdr[k]) return;
+    uint32_t r[5]; for (int k = 0; k < 5; k++) r[k] = c->gpr[3 + k]._u32[0] & (SPU_LS_SIZE - 1);
+    if (g_cap_skip > 0) { g_cap_skip--; return; }
+    int32_t idx = (int32_t)ls32(c, r[4]); if (idx == -1) idx = 0;
+    const uint32_t ea = ls32(c, r[2]) + kI3dl2Inst * (uint32_t)idx;
+    char path[512]; snprintf(path, sizeof path, "%s/cap_%03d.bin", g_cap_dir.c_str(), g_cap_seq++);
+    FILE* f = fopen(path, "wb");
+    if (!f) { g_cap_left = 0; return; }
+    const uint32_t hdr[8] = { 0x31425652u, r[0], r[1], r[2], r[3], r[4], ea, kI3dl2Inst };
+    fwrite(hdr, 4, 8, f);
+    fwrite(c->ls, 1, SPU_LS_SIZE, f);
+    fwrite(vm_base + ea, 1, kI3dl2Inst, f);
+    t_cap.active = 1; t_cap.f = f; t_cap.ea = ea;
+    if (--g_cap_left == 0) fprintf(stderr, "[msdsp] capture done (%d calls)\n", g_cap_seq);
+}
+
+
+/* I3DL2 reverb, silence fast path. The reverb's instance (0x27400 bytes at
+ * params[0] + 0x27400*idx in main memory) is a header and parameter words
+ * around its delay memory: a 5312-sample ring at +0xE0 (position at +0x10), a
+ * 14912-sample ring at +0x53E0 (position at +0x08), eight feedback lines
+ * (positions at +0x13D00, lengths at +0x13D20) and four allpasses (position
+ * and length+1 at +0x23E00, +0x24780, +0x25100, +0x25A80). In a race most of
+ * its instances run on silence with empty delay memory, where the whole call
+ * is: output zeros, advance every position by the block length. */
+constexpr uint32_t kRvbParamRanges[][2] = {
+    { 0, 0xE0 }, { 0x13CE0, 0x13DC0 }, { 0x23E00, 0x23E10 }, { 0x24780, 0x24790 }, { 0x25100, 0x25110 }, { 0x25A80, 0x25A90 } };
+constexpr uint32_t kRvbAllpass[4] = { 0x23E00, 0x24780, 0x25100, 0x25A80 };
+
+inline uint32_t vm32(uint32_t ea) { const uint8_t* q = vm_base + ea; return (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; }
+inline void vm32_put(uint32_t ea, uint32_t v) { uint8_t* q = vm_base + ea; q[0] = (uint8_t)(v >> 24); q[1] = (uint8_t)(v >> 16); q[2] = (uint8_t)(v >> 8); q[3] = (uint8_t)v; }
+
+/* Delay memory all zero (everything outside the parameter words). */
+bool rvb_memory_silent(uint32_t ea)
+{
+    const uint8_t* m = vm_base + ea;
+    uint32_t at = 0;
+    for (const auto& r : kRvbParamRanges) {
+        for (uint32_t o = at; o < r[0]; o += 8) { uint64_t v; memcpy(&v, m + o, 8); if (v) return false; }
+        at = r[1];
+    }
+    for (uint32_t o = at; o < kI3dl2Inst; o += 8) { uint64_t v; memcpy(&v, m + o, 8); if (v) return false; }
+    return true;
+}
+
+/* The position updates of a silent call, applied to the instance at ea. */
+void rvb_advance(uint32_t ea, uint32_t n)
+{
+    auto adv = [&](uint32_t off, uint32_t mod) { if (mod) vm32_put(ea + off, (vm32(ea + off) + n) % mod); };
+    adv(0x08, 14912);
+    adv(0x10, 5312);
+    for (uint32_t k = 0; k < 8; k++) adv(0x13D00 + 4 * k, vm32(ea + 0x13D20 + 4 * k));
+    /* An allpass position runs 1..L-1 (L the stored word): it wraps only past L-1. */
+    for (uint32_t a : kRvbAllpass) { const uint32_t l = vm32(ea + a + 4); if (l > 1) vm32_put(ea + a, (vm32(ea + a) + n - 1) % (l - 1) + 1); }
+}
+
+struct RvbPending { int active = 0; uint32_t ea = 0, out = 0, count = 0; std::vector<uint8_t> want; };
+thread_local RvbPending t_rvb;
+struct RvbStat { unsigned long long calls = 0, silent = 0, ok = 0, bad = 0; } g_rvb;
+std::map<uint32_t, uint32_t> g_rvb_quiet;   /* instance ea -> fast calls since the last full check */
+
+void rvb_report()
+{
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) return;
+    last = now;
+    fprintf(stderr, "[msdsp] reverb: %llu calls, %llu silent%s", g_rvb.calls, g_rvb.silent, g_mode == 1 ? "" : "\n");
+    if (g_mode == 1) fprintf(stderr, " (shadow: %llu match, %llu differ)" "\n", g_rvb.ok, g_rvb.bad);
+}
+
+void rvb_shadow_check(const spu_context* c)
+{
+    if (!t_rvb.active) return;
+    t_rvb.active = 0;
+    bool same = memcmp(vm_base + t_rvb.ea, t_rvb.want.data(), kI3dl2Inst) == 0;
+    for (uint32_t i = 0; same && i < t_rvb.count; i++) if (ls32(c, t_rvb.out + 4 * i) & 0x7FFFFFFFu) same = false;
+    std::lock_guard<std::mutex> lock(g_stat_mu);
+    if (same) g_rvb.ok++;
+    else if (g_rvb.bad++ < 12) {
+        for (uint32_t o = 0; o < kI3dl2Inst; o += 4)
+            if (memcmp(vm_base + t_rvb.ea + o, t_rvb.want.data() + o, 4)) {
+                uint32_t w; memcpy(&w, t_rvb.want.data() + o, 4);
+                fprintf(stderr, "[msdsp] reverb fast path differs at +0x%X: plugin %u, predicted %u" "\n", o, vm32(t_rvb.ea + o),
+                        (w >> 24) | (w >> 8 & 0xFF00u) | (w << 8 & 0xFF0000u) | (w << 24));
+            }
+    }
+}
+
+/* Returns 1 when the call was done here. */
+int rvb_hook(spu_context* ctx)
+{
+    const uint32_t pc = ctx->pc;
+    if (pc < kSlot + kI3dl2Process) return 0;
+    const uint32_t base = pc - kI3dl2Process;
+    for (int k = 0; k < 4; k++) if (ls32(ctx, base + 4u * (uint32_t)k) != kI3dl2Hdr[k]) return 0;
+    const uint32_t in = ctx->gpr[3]._u32[0] & (SPU_LS_SIZE - 1), out = ctx->gpr[4]._u32[0] & (SPU_LS_SIZE - 1);
+    const uint32_t params = ctx->gpr[5]._u32[0] & (SPU_LS_SIZE - 1), mctx = ctx->gpr[7]._u32[0] & (SPU_LS_SIZE - 1);
+    int32_t idx = (int32_t)ls32(ctx, mctx); if (idx == -1) idx = 0;
+    const uint32_t ea = ls32(ctx, params) + kI3dl2Inst * (uint32_t)idx;
+    uint32_t n, nch; shape(ctx, mctx, &n, &nch);
+    const uint32_t count = n * nch;
+    bool silent = true;
+    for (uint32_t i = 0; silent && i < count; i++) if (ls32(ctx, in + 4 * i) & 0x7FFFFFFFu) silent = false;
+    {
+        std::lock_guard<std::mutex> lock(g_stat_mu);
+        g_rvb.calls++;
+        if (!silent) { g_rvb_quiet.erase(ea); rvb_report(); return 0; }
+        auto it = g_rvb_quiet.find(ea);
+        const bool trusted = g_mode == 2 && it != g_rvb_quiet.end() && it->second < 64;
+        if (!trusted) {
+            if (!rvb_memory_silent(ea)) { g_rvb_quiet.erase(ea); rvb_report(); return 0; }
+            g_rvb_quiet[ea] = 0;
+        } else it->second++;
+        g_rvb.silent++;
+        rvb_report();
+    }
+    if (g_mode == 1) {
+        /* Predict, let the plugin run, compare at the next call. */
+        t_rvb.want.assign(vm_base + ea, vm_base + ea + kI3dl2Inst);
+        std::vector<uint8_t> save = t_rvb.want;
+        rvb_advance(ea, n);
+        t_rvb.want.assign(vm_base + ea, vm_base + ea + kI3dl2Inst);
+        memcpy(vm_base + ea, save.data(), kI3dl2Inst);
+        t_rvb.active = 1; t_rvb.ea = ea; t_rvb.out = out; t_rvb.count = count;
+        return 0;
+    }
+    rvb_advance(ea, n);
+    for (uint32_t i = 0; i < count; i++) lsf_put(ctx, out + 4 * i, 0.0f);
+    for (int k = 0; k < 4; k++) ctx->gpr[3]._u32[k] = 0;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+    return 1;
+}
+
 int native_hook(spu_context* ctx)
 {
     if (g_prefix[0]) trace_hook(ctx);
     const uint32_t pc = ctx->pc;
     if ((int)ctx->image_id != kMixerImage) return 0;
     if (g_mode == 1) shadow_check(ctx);
+    capture_after(ctx);
+    if (pc >= kSlot && pc < kSlotEnd) capture_before(ctx);
+    if (g_mode == 1) rvb_shadow_check(ctx);
+    {   /* HDFURY_MSDSP_LSDUMP=<file>,<pc hex>: save the local store once, at a call to pc */
+        static const char* d = getenv("HDFURY_MSDSP_LSDUMP");
+        static uint32_t at = d && strchr(d, ',') ? (uint32_t)strtoul(strchr(d, ',') + 1, nullptr, 16) : 0;
+        if (at && pc == at) {
+            std::string f(d, strchr(d, ',') - d);
+            if (FILE* o = fopen(f.c_str(), "wb")) { fwrite(ctx->ls, 1, SPU_LS_SIZE, o); fclose(o); }
+            at = 0;
+        }
+    }
     if (pc < kSlot || pc >= kSlotEnd) return 0;
+    if (g_mode && (!getenv("HDFURY_MSDSP_ONLY") || strstr(getenv("HDFURY_MSDSP_ONLY"), "reverb")) && rvb_hook(ctx)) return 1;
     static const char* only = getenv("HDFURY_MSDSP_ONLY");   /* comma list of plugin names */
     for (const Plugin& p : kPlugins) {
         if (pc < kSlot + p.process) continue;
@@ -318,7 +505,7 @@ struct Init {
             fprintf(stderr, "[msdsp] tracing plugin calls -> %s_*\n", g_prefix);
         }
         g_last = g_stat_last = std::chrono::steady_clock::now();
-        if (g_mode || g_prefix[0]) g_spu_branch_hook = native_hook;
+        if (g_mode || g_prefix[0] || getenv("HDFURY_MSDSP_CAPTURE")) g_spu_branch_hook = native_hook;
         if (g_mode) fprintf(stderr, "[msdsp] native effects: %s\n", g_mode == 1 ? "shadow (compare only)" : "on");
     }
 } g_init;
