@@ -512,8 +512,11 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
          * RIPs as RVAs (symbolize offline against hdfury.exe). */
         if (getenv("HDFURY_THREAD_RIP")) {
             const Row* pick = NULL;
+            /* HDFURY_THREAD_RIP_NAME=<name>: sample the busiest thread with that name instead. */
+            const char* want = getenv("HDFURY_THREAD_RIP_NAME");
             for (auto& r : rows)
-                if (r.name.rfind("ppu", 0) != 0 && r.name.rfind("spu", 0) != 0 && r.name.rfind("spurs", 0) != 0) { pick = &r; break; }
+                if (want ? r.name == want
+                         : (r.name.rfind("ppu", 0) != 0 && r.name.rfind("spu", 0) != 0 && r.name.rfind("spurs", 0) != 0)) { pick = &r; break; }
             HANDLE th = pick ? OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, pick->tid) : NULL;
             if (th) {
                 const HMODULE self = GetModuleHandleA(NULL);

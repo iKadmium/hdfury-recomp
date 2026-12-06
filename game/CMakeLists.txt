@@ -57,6 +57,17 @@ set(PS3RECOMP_SPU_ALLOW_DATA_WORDS ON)
 set(HDFURY_SPU_BLOBS "0x6F7380:11648:0xA00" CACHE STRING
     "Raw SPU blobs in the EBOOT to lift, as vaddr:size:ls_base;...")
 set(_spu_inputs "${GAME_ELF}")
+# MultiStream DSP plugins (mstream_dsp_*.pic) the race's effect chain runs:
+# the mixer copies each to the heap and DMAs its code into one slot at LS
+# 0x37000, so they were interpreted. Lifted at that base and registered as
+# signature overlays (audio_inventory.cpp), they run natively.
+#   the three windows loaded in a race, 12288 bytes each as the mixer DMAs
+#   them. A window spans several packed plugin files, so the ELF headers inside
+#   it are scrubbed (":scrub") or the lift's scanner takes them for images.
+# Off for now: lifted this way the mixer hangs the intro (see docs/PLAN.md).
+#   "0x6B4F80:12288:0x37000:scrub;0x6B9180:12288:0x37000:scrub;0x6BBC80:12288:0x37000:scrub"
+set(HDFURY_MS_DSP_BLOBS "")
+set(HDFURY_SPU_ALL_BLOBS ${HDFURY_SPU_BLOBS} ${HDFURY_MS_DSP_BLOBS})
 
 # The Wws_Job policy module resumes jobs at saved mid-function addresses (after
 # a DMA-list stall interrupt, or a yield); lift every call's return address as
@@ -64,16 +75,24 @@ set(_spu_inputs "${GAME_ELF}")
 set(PS3RECOMP_SPU_RETURN_ENTRIES
     spu_57c32470defd573ccf1bed058cd0edd99a195a11300fc27cf108834c3dc01947)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/spu_blobs")
-foreach(blob IN LISTS HDFURY_SPU_BLOBS)
+foreach(blob IN LISTS HDFURY_SPU_ALL_BLOBS)
     string(REPLACE ":" ";" _b "${blob}")
     list(GET _b 0 _vaddr)
     list(GET _b 1 _size)
     list(GET _b 2 _base)
+    set(_flags "")
+    list(LENGTH _b _nb)
+    if(_nb GREATER 3)
+        list(GET _b 3 _f)
+        if(_f STREQUAL "scrub")
+            set(_flags "--scrub-elf-magic")
+        endif()
+    endif()
     set(_out "${CMAKE_CURRENT_BINARY_DIR}/spu_blobs/blob_${_vaddr}.elf")
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/extract_spu_blob.py"
                 --ps3recomp-tools "${PS3RECOMP_DIR}/tools" --elf "${GAME_ELF}"
-                --vaddr ${_vaddr} --size ${_size} --base ${_base} --out "${_out}"
+                --vaddr ${_vaddr} --size ${_size} --base ${_base} --out "${_out}" ${_flags}
         RESULT_VARIABLE _rc OUTPUT_QUIET)
     if(NOT _rc EQUAL 0)
         message(FATAL_ERROR "extracting SPU blob ${blob} failed")
@@ -84,6 +103,33 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/tools/extract_spu_blob.py")
 
 ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${_spu_inputs})
+
+# The MultiStream plugins' lifted image ids, for their overlay registration:
+# "<vaddr>:<image id>,..." from the lift's inventory.
+set(HDFURY_MS_DSP_IDS "")
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/generated_spu/inventory.json" _inv)
+string(JSON _np LENGTH "${_inv}" programs)
+math(EXPR _last "${_np} - 1")
+foreach(blob IN LISTS HDFURY_MS_DSP_BLOBS)
+    string(REPLACE ":" ";" _b "${blob}")
+    list(GET _b 0 _vaddr)
+    foreach(i RANGE ${_last})
+        string(JSON _occ GET "${_inv}" programs ${i} occurrences)
+        if(_occ MATCHES "blob_${_vaddr}\\.elf")
+            string(JSON _id GET "${_inv}" programs ${i} image_id)
+            string(JSON _st GET "${_inv}" programs ${i} status)
+            if(_st STREQUAL "registered")
+                # The overlay's signature: its first 16 bytes (in this
+                # segment, file offset = vaddr - 0x10000).
+                math(EXPR _fo "${_vaddr} - 0x10000")
+                file(READ "${GAME_ELF}" _sig OFFSET ${_fo} LIMIT 16 HEX)
+                list(APPEND HDFURY_MS_DSP_IDS "${_vaddr}:${_id}:${_sig}")
+            endif()
+        endif()
+    endforeach()
+endforeach()
+string(REPLACE ";" "," HDFURY_MS_DSP_IDS "${HDFURY_MS_DSP_IDS}")
+message(STATUS "Game:            MultiStream DSP overlays: ${HDFURY_MS_DSP_IDS}")
 
 # Port-owned replacements for lifted SPU routines, as image:func_addr:hook.
 # Each hook is called first thing in the lifted function; when it returns
@@ -230,10 +276,15 @@ add_executable(hdfury
     stubs.cpp
     spurs_lfqueue.cpp
     edge_inventory.cpp
+    audio_inventory.cpp
+    ms_dsp_overlays.cpp
+    ms_dsp_native.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${SPU_SOURCES})
+set_source_files_properties(ms_dsp_overlays.cpp PROPERTIES
+    COMPILE_DEFINITIONS "HDFURY_MS_DSP_IDS=\"${HDFURY_MS_DSP_IDS}\"")
 
 # The lifted PPU code is its own object library so its compiles can run in a
 # smaller Ninja pool: each ~600k-line TU needs gigabytes of RAM, and a

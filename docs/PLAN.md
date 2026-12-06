@@ -651,6 +651,32 @@ to **02.51**) into native executables, built on
          main thread and the mixer's interpreter thread are saturated and
          the RSX thread has slack, so the saving doesn't reach the frame
          rate. Re-measure cool; it matters more where CPU is scarce (ARM).
+     - Audio (in progress, branch native/audio-dsp): the mixer thread (the
+       MultiStream SPU, image 506692475) spends a core interpreting ~14M SPU
+       instructions/s of DSP plugins. MultiStream is linked into the EBOOT;
+       its plugins (mstream_dsp_*.pic) are small SPU ELFs packed in the EBOOT
+       (code segment at vaddr 0x80). The game loads the ones it uses into a
+       heap pack; the mixer DMAs a 12 KB window of it into LS 0x37000 and
+       calls each plugin's entry (+0x90/+0x98 from its base) and process
+       function. Code loaded at run time isn't lifted, so all of it is
+       interpreted.
+       - The race chain: window A = aux_send 0x37000, aux_return 0x37A00,
+         filter 0x37E80, an I3DL2 front end 0x38400 (which loads and runs the
+         10 KB I3DL2 reverb as window B), para_eq 0x38D00, softclip 0x39400;
+         window C = multi_compressor. The reverb is the hot part.
+       - Every process call is (r3 in, r4 out, r5 params, r6 state, r7 mixer
+         context); params begin with their main-memory address (the game
+         writes them: cellMSCoreGetDSPParamAddr). Two call sites: per bus
+         (lr 0x4130) and master (lr 0x4240). E.g. filter params 24000 Hz,
+         Q 0.707, gain 1; para_eq state holds biquad coefficients.
+       - Tooling: patch 0022 g_spu_branch_hook (a port hook on SPU indirect
+         branches; returning nonzero does the callee's work) and
+         PS3RECOMP_SPU_EXTRA_FUNCS; HDFURY_MSDSP_TRACE (ms_dsp_native.cpp),
+         HDFURY_AUDIO_GETS (audio_inventory.cpp), HDFURY_THREAD_RIP_NAME.
+       - Lifting the plugin windows as overlays hung the intro (stale
+         dispatch); off. Plan: implement the chain natively behind the hook
+         (filter, para EQ, softclip, multiband compressor, I3DL2 reverb,
+         aux send/return), plugin by plugin, A/B by ear.
      - Fixed: white ship shadows, a native-Edge bug (from PR #16). Ship
        shadows are a re-draw of the track under each ship without the sun
        (lightmap + vertex light only), blended in where the ship's depth map
