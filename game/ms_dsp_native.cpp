@@ -18,6 +18,7 @@
  */
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -79,15 +80,198 @@ int trace_hook(spu_context* ctx)
     return 0;   /* observe only: the plugin still runs */
 }
 
+/* ---- native effects ----------------------------------------------------------
+ * A plugin is recognised by the 16 header bytes at its base (the start of its
+ * code segment, vaddr 0x80); its process function is base + 0x70 and is called
+ * as process(r3 in, r4 out, r5 params, r6 state, r7 mixer context), returning
+ * 0 in r3. Floats are big-endian in local store.
+ *
+ * HDFURY_MSDSP=shadow computes each implemented effect alongside the plugin and
+ * compares at the next plugin call (after the plugin has written its output);
+ * HDFURY_MSDSP=native does the work instead of the plugin. */
+inline float lsf(const spu_context* c, uint32_t a) { const uint32_t u = ls32(c, a); float f; memcpy(&f, &u, 4); return f; }
+inline void lsf_put(spu_context* c, uint32_t a, float f)
+{
+    uint32_t u; memcpy(&u, &f, 4);
+    uint8_t* p = c->ls + (a & (SPU_LS_SIZE - 1));
+    p[0] = (uint8_t)(u >> 24); p[1] = (uint8_t)(u >> 16); p[2] = (uint8_t)(u >> 8); p[3] = (uint8_t)u;
+}
+
+int g_mode = 0;   /* 0 off, 1 shadow, 2 native */
+
+/* Soft clip (mstream_dsp_softclip): x = in * drive, then the classic piecewise
+ * cubic -- 2x below 1/3, sign * (4|x| - 3x^2 - 1/3) up to 2/3, sign above --
+ * times the output gain, clamped to [-1, 1]. drive/gain are the param pair for
+ * the context's channel-pair index (context +0; -1 means pair 0). No state.
+ * The sample count is the context's word at +44. */
+void softclip(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+{
+    const int32_t pair = (int32_t)ls32(c, mctx);
+    const uint32_t po = params + (pair == -1 ? 0u : (uint32_t)pair * 8u);
+    const float drive = lsf(c, po), gain = lsf(c, po + 4);
+    uint32_t n = ls32(c, mctx + 44) & ~3u;
+    n = (n + 31u) & ~31u;   /* the plugin runs whole 32-sample blocks */
+    for (uint32_t i = 0; i < n; i++) {
+        const float x = lsf(c, in + 4 * i) * drive, a = fabsf(x);
+        const float s = x > 0 ? 1.0f : -1.0f;
+        float y = a <= (1.0f / 3.0f) ? 2.0f * x : a <= (2.0f / 3.0f) ? s * (4.0f * a - 3.0f * a * a - 1.0f / 3.0f) : s;
+        y *= gain;
+        out[i] = y > 1.0f ? 1.0f : y < -1.0f ? -1.0f : y;
+    }
+    *n_out = n;
+}
+
+/* Guest main memory, big-endian. */
+extern "C" uint8_t* vm_base;
+inline float vmf(uint32_t ea) { const uint8_t* q = vm_base + ea; const uint32_t u = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; float f; memcpy(&f, &u, 4); return f; }
+inline void vmf_put(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); uint8_t* q = vm_base + ea; q[0] = (uint8_t)(u >> 24); q[1] = (uint8_t)(u >> 16); q[2] = (uint8_t)(u >> 8); q[3] = (uint8_t)u; }
+
+bool g_commit_state = false;   /* native mode: write the instance block back, as the plugin's PUT does */
+
+/* Filter (mstream_dsp_filter): a direct-form-I biquad. Its 384-byte instance
+ * block lives in main memory at params[0] (the plugin DMAs it in and back out):
+ * b0, b1, b2 at +12i, feedback c1, c2 (already negated) at +100+12i, history at
+ * +0xC0/+0xC4 (input) and +0x100/+0x104 (output), +8i; i is the context's
+ * channel-pair index. 1024 floats in the buffer = 2 planar channels of 512. */
+void filter(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+{
+    const uint32_t blk = ls32(c, params);
+    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
+    const uint32_t count = ls32(c, mctx + 44);
+    const uint32_t nch = count > 1023 ? 2 : 1, n = count > 1023 ? 512 : count;
+    const uint32_t co = blk + 12u * (uint32_t)idx, h = blk + 8u * (uint32_t)idx;
+    const float b0 = vmf(co), b1 = vmf(co + 4), b2 = vmf(co + 8), c1 = vmf(co + 100), c2 = vmf(co + 104);
+    /* As the plugin does it: the whole buffer runs as ONE stream (channel 1
+     * starts from channel 0's tail), and only the history at the end of
+     * channel 0 is kept for the next block. */
+    float x1 = vmf(h + 0xC0), x2 = vmf(h + 0xC4), y1 = vmf(h + 0x100), y2 = vmf(h + 0x104);
+    float sx1 = 0, sx2 = 0, sy1 = 0, sy2 = 0;
+    for (uint32_t i = 0; i < nch * n; i++) {
+        const float x = lsf(c, in + 4 * i);
+        /* The plugin's fused order: v = fma(x2, b2, fma(x1, b1, x*b0)),
+         * y = fma(c2, y2, fma(c1, y1, v)). The poles sit near the unit circle,
+         * so a different rounding order drifts audibly far from it. */
+        const float v = fmaf(x2, b2, fmaf(x1, b1, x * b0));
+        const float y = fmaf(c2, y2, fmaf(c1, y1, v));
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+        out[i] = y;
+        if (i == n - 1) { sx1 = x1; sx2 = x2; sy1 = y1; sy2 = y2; }
+    }
+    if (g_commit_state) { vmf_put(h + 0xC0, sx1); vmf_put(h + 0xC4, sx2); vmf_put(h + 0x100, sy1); vmf_put(h + 0x104, sy2); }
+    *n_out = nch * n;
+}
+
+struct Plugin { uint32_t hdr[4]; uint32_t process; const char* name; void (*fn)(const spu_context*, uint32_t, uint32_t, uint32_t, float*, uint32_t*); };
+const Plugin kPlugins[] = {
+    { { 0x423A8402u, 0x43429882u, 0x43554102u, 0x422E2382u }, 0x70,  "softclip", softclip },
+    { { 0x4247C002u, 0x43C3EA82u, 0x43C75102u, 0x43589F82u }, 0x350, "filter",   filter },
+};
+
+/* Shadow comparison: the native result waits until the plugin has run. */
+struct Pending { int active = 0; const Plugin* p = nullptr; uint32_t out = 0, n = 0; std::vector<float> want, dump_in; std::vector<uint8_t> dump_blk; };
+thread_local Pending t_pending;
+std::mutex g_stat_mu;
+struct Stat { unsigned long long calls = 0, exact = 0, close = 0, off = 0; double maxerr = 0; };
+std::map<const Plugin*, Stat> g_stats;
+std::chrono::steady_clock::time_point g_stat_last;
+
+void shadow_check(const spu_context* c)
+{
+    Pending& p = t_pending;
+    if (!p.active) return;
+    p.active = 0;
+    double maxerr = 0; unsigned diff = 0;
+    for (uint32_t i = 0; i < p.n; i++) {
+        const double e = fabs((double)lsf(c, p.out + 4 * i) - p.want[i]);
+        if (e > 0) diff++;
+        if (e > maxerr) maxerr = e;
+    }
+    std::lock_guard<std::mutex> lock(g_stat_mu);
+    Stat& s = g_stats[p.p];
+    if (maxerr >= 1e-5 && s.off == 0 && p.dump_in.size()) {
+        /* HDFURY_MSDSP_DUMP=<file>: the first mismatching call's input, instance
+         * block (as it was before the call) and the plugin's output. */
+        if (const char* d = getenv("HDFURY_MSDSP_DUMP")) {
+            if (FILE* f = fopen(d, "wb")) {
+                const uint32_t n = p.n;
+                fwrite(&n, 4, 1, f);
+                fwrite(p.dump_in.data(), 4, n, f);
+                fwrite(p.dump_blk.data(), 1, p.dump_blk.size(), f);
+                for (uint32_t i = 0; i < n; i++) { float v = lsf(c, p.out + 4 * i); fwrite(&v, 4, 1, f); }
+                fclose(f);
+            }
+        }
+    }
+    if (maxerr >= 1e-5 && s.off < 3) {
+        uint32_t first = 0;
+        while (first < p.n && fabs((double)lsf(c, p.out + 4 * first) - p.want[first]) < 1e-5) first++;
+        fprintf(stderr, "[msdsp] %s mismatch: n %u, first at %u:", p.p->name, p.n, first);
+        for (uint32_t i = first > 2 ? first - 2 : 0; i < p.n && i < first + 4; i++)
+            fprintf(stderr, " [%u] plugin %.6g native %.6g", i, lsf(c, p.out + 4 * i), p.want[i]);
+        fprintf(stderr, "\n");
+    }
+    s.calls++;
+    if (!diff) s.exact++; else if (maxerr < 1e-5) s.close++; else s.off++;
+    if (maxerr > s.maxerr) s.maxerr = maxerr;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_stat_last >= std::chrono::seconds(10)) {
+        g_stat_last = now;
+        for (auto& kv : g_stats)
+            fprintf(stderr, "[msdsp] shadow %s: %llu calls, %llu exact, %llu within 1e-5, %llu off (max err %.3g)\n",
+                    kv.first->name, kv.second.calls, kv.second.exact, kv.second.close, kv.second.off, kv.second.maxerr);
+    }
+}
+
+int native_hook(spu_context* ctx)
+{
+    if (g_prefix[0]) trace_hook(ctx);
+    const uint32_t pc = ctx->pc;
+    if ((int)ctx->image_id != kMixerImage) return 0;
+    if (g_mode == 1) shadow_check(ctx);
+    if (pc < kSlot || pc >= kSlotEnd) return 0;
+    for (const Plugin& p : kPlugins) {
+        if (pc < kSlot + p.process) continue;
+        const uint32_t base = pc - p.process;
+        if (ls32(ctx, base) != p.hdr[0] || ls32(ctx, base + 4) != p.hdr[1] ||
+            ls32(ctx, base + 8) != p.hdr[2] || ls32(ctx, base + 12) != p.hdr[3]) continue;
+        const uint32_t in = ctx->gpr[3]._u32[0] & (SPU_LS_SIZE - 1), out = ctx->gpr[4]._u32[0] & (SPU_LS_SIZE - 1);
+        const uint32_t params = ctx->gpr[5]._u32[0] & (SPU_LS_SIZE - 1), mctx = ctx->gpr[7]._u32[0] & (SPU_LS_SIZE - 1);
+        static thread_local std::vector<float> buf;
+        buf.resize(8192);
+        uint32_t n = 0;
+        p.fn(ctx, in, params, mctx, buf.data(), &n);
+        if (g_mode == 1) {
+            t_pending.active = 1; t_pending.p = &p; t_pending.out = out; t_pending.n = n;
+            t_pending.want.assign(buf.begin(), buf.begin() + n);
+            t_pending.dump_in.clear(); t_pending.dump_blk.clear();
+            if (getenv("HDFURY_MSDSP_DUMP")) {
+                for (uint32_t i = 0; i < n; i++) t_pending.dump_in.push_back(lsf(ctx, in + 4 * i));
+                const uint32_t blk = ls32(ctx, params);
+                if (blk && blk < 0xF0000000u) t_pending.dump_blk.assign(vm_base + blk, vm_base + blk + 384);
+            }
+            return 0;                       /* the plugin runs; compared at the next call */
+        }
+        for (uint32_t i = 0; i < n; i++) lsf_put(ctx, out + 4 * i, buf[i]);
+        for (int k = 0; k < 4; k++) ctx->gpr[3]._u32[k] = 0;   /* the plugin returns 0 */
+        return 1;
+    }
+    return 0;
+}
+
 struct Init {
     Init()
     {
+        const char* m = getenv("HDFURY_MSDSP");
+        g_mode = m && !strcmp(m, "shadow") ? 1 : m && !strcmp(m, "native") ? 2 : 0;
+        g_commit_state = g_mode == 2;
         const char* e = getenv("HDFURY_MSDSP_TRACE");
-        if (!e || !*e) return;
-        snprintf(g_prefix, sizeof g_prefix, "%s", e);
-        g_last = std::chrono::steady_clock::now();
-        g_spu_branch_hook = trace_hook;
-        fprintf(stderr, "[msdsp] tracing plugin calls -> %s_*\n", g_prefix);
+        if (e && *e) {
+            snprintf(g_prefix, sizeof g_prefix, "%s", e);
+            fprintf(stderr, "[msdsp] tracing plugin calls -> %s_*\n", g_prefix);
+        }
+        g_last = g_stat_last = std::chrono::steady_clock::now();
+        if (g_mode || g_prefix[0]) g_spu_branch_hook = native_hook;
+        if (g_mode) fprintf(stderr, "[msdsp] native effects: %s\n", g_mode == 1 ? "shadow (compare only)" : "on");
     }
 } g_init;
 }  // namespace
