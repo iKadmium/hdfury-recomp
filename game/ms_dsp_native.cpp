@@ -263,8 +263,10 @@ int native_hook(spu_context* ctx)
     if ((int)ctx->image_id != kMixerImage) return 0;
     if (g_mode == 1) shadow_check(ctx);
     if (pc < kSlot || pc >= kSlotEnd) return 0;
+    static const char* only = getenv("HDFURY_MSDSP_ONLY");   /* comma list of plugin names */
     for (const Plugin& p : kPlugins) {
         if (pc < kSlot + p.process) continue;
+        if (only && !strstr(only, p.name)) continue;
         const uint32_t base = pc - p.process;
         if (ls32(ctx, base) != p.hdr[0] || ls32(ctx, base + 4) != p.hdr[1] ||
             ls32(ctx, base + 8) != p.hdr[2] || ls32(ctx, base + 12) != p.hdr[3]) continue;
@@ -285,8 +287,20 @@ int native_hook(spu_context* ctx)
             }
             return 0;                       /* the plugin runs; compared at the next call */
         }
+        {   /* HDFURY_MSDSP_LOG=1: the first native calls of each plugin */
+            static int log = -1; if (log < 0) log = getenv("HDFURY_MSDSP_LOG") ? 1 : 0;
+            static std::map<const Plugin*, int> seen;
+            if (log && seen[&p]++ < 12)
+                fprintf(stderr, "[msdsp] native %s: lr 0x%X in 0x%X out 0x%X params 0x%X ctx 0x%X idx %d count %u p0 0x%X p1 0x%X p2 0x%X wrote %u\n",
+                        p.name, ctx->gpr[0]._u32[0], in, out, params, mctx, (int)ls32(ctx, mctx), ls32(ctx, mctx + 44),
+                        ls32(ctx, params), ls32(ctx, params + 4), ls32(ctx, params + 8), n);
+        }
         for (uint32_t i = 0; i < n; i++) lsf_put(ctx, out + 4 * i, buf[i]);
         for (int k = 0; k < 4; k++) ctx->gpr[3]._u32[k] = 0;   /* the plugin returns 0 */
+        /* ...to its caller: leave pc at the return address, as the plugin's
+         * own bi $r0 would. Left at the plugin, a caller that re-dispatches
+         * on pc runs the call a second time (with r3 = 0 as its input). */
+        ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
         return 1;
     }
     return 0;
