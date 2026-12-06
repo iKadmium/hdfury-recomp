@@ -128,29 +128,24 @@ inline void vmf_put(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); uint8
 
 bool g_commit_state = false;   /* native mode: write the instance block back, as the plugin's PUT does */
 
-/* Filter (mstream_dsp_filter): a direct-form-I biquad. Its 384-byte instance
- * block lives in main memory at params[0] (the plugin DMAs it in and back out):
- * b0, b1, b2 at +12i, feedback c1, c2 (already negated) at +100+12i, history at
- * +0xC0/+0xC4 (input) and +0x100/+0x104 (output), +8i; i is the context's
- * channel-pair index. 1024 floats in the buffer = 2 planar channels of 512. */
-void filter(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+/* The biquad core shared by the filter and parametric EQ plugins (the same SPU
+ * routine in both): a direct-form-I biquad, slot k of a 384-byte instance block
+ * in main memory: b0, b1, b2 at +12k, feedback c1, c2 (already negated) at
+ * +100+12k, history at +0xC0/+0xC4 (input) and +0x100/+0x104 (output), +8k.
+ * As the plugin does it, the whole buffer (nch channels of n, planar) runs as
+ * ONE stream -- channel 1 starts from channel 0's tail -- and only the history
+ * at the end of channel 0 is kept for the next block. In place is fine. */
+void biquad_core(const float* in, float* out, uint32_t blk, uint32_t k, uint32_t n, uint32_t nch)
 {
-    const uint32_t blk = ls32(c, params);
-    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
-    const uint32_t count = ls32(c, mctx + 44);
-    const uint32_t nch = count > 1023 ? 2 : 1, n = count > 1023 ? 512 : count;
-    const uint32_t co = blk + 12u * (uint32_t)idx, h = blk + 8u * (uint32_t)idx;
+    const uint32_t co = blk + 12u * k, h = blk + 8u * k;
     const float b0 = vmf(co), b1 = vmf(co + 4), b2 = vmf(co + 8), c1 = vmf(co + 100), c2 = vmf(co + 104);
-    /* As the plugin does it: the whole buffer runs as ONE stream (channel 1
-     * starts from channel 0's tail), and only the history at the end of
-     * channel 0 is kept for the next block. */
     float x1 = vmf(h + 0xC0), x2 = vmf(h + 0xC4), y1 = vmf(h + 0x100), y2 = vmf(h + 0x104);
     float sx1 = 0, sx2 = 0, sy1 = 0, sy2 = 0;
     for (uint32_t i = 0; i < nch * n; i++) {
-        const float x = lsf(c, in + 4 * i);
+        const float x = in[i];
         /* The plugin's fused order: v = fma(x2, b2, fma(x1, b1, x*b0)),
-         * y = fma(c2, y2, fma(c1, y1, v)). The poles sit near the unit circle,
-         * so a different rounding order drifts audibly far from it. */
+         * y = fma(c2, y2, fma(c1, y1, v)). Near-Nyquist poles amplify any
+         * rounding difference, so keep the order. */
         const float v = fmaf(x2, b2, fmaf(x1, b1, x * b0));
         const float y = fmaf(c2, y2, fmaf(c1, y1, v));
         x2 = x1; x1 = x; y2 = y1; y1 = y;
@@ -158,6 +153,44 @@ void filter(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, f
         if (i == n - 1) { sx1 = x1; sx2 = x2; sy1 = y1; sy2 = y2; }
     }
     if (g_commit_state) { vmf_put(h + 0xC0, sx1); vmf_put(h + 0xC4, sx2); vmf_put(h + 0x100, sy1); vmf_put(h + 0x104, sy2); }
+}
+
+/* The context's buffer shape: 1024 floats or more = 2 planar channels of 512. */
+inline void shape(const spu_context* c, uint32_t mctx, uint32_t* n, uint32_t* nch)
+{
+    const uint32_t count = ls32(c, mctx + 44);
+    *nch = count > 1023 ? 2 : 1; *n = count > 1023 ? 512 : count;
+}
+inline void load_in(const spu_context* c, uint32_t in, float* dst, uint32_t total)
+{
+    for (uint32_t i = 0; i < total; i++) dst[i] = lsf(c, in + 4 * i);
+}
+
+/* Filter (mstream_dsp_filter): one biquad, slot = the context's channel-pair
+ * index (-1 -> 0), instance block at params[0]. */
+void filter(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+{
+    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
+    uint32_t n, nch; shape(c, mctx, &n, &nch);
+    load_in(c, in, out, nch * n);
+    biquad_core(out, out, ls32(c, params), (uint32_t)idx, n, nch);
+    *n_out = nch * n;
+}
+
+/* Parametric EQ (mstream_dsp_para_eq): up to four biquads in series. For
+ * context index idx (-1 -> 0) the instance block is params[0] + 384*(idx>>1),
+ * the bands are slots 4*(idx&1) + 0..3, and the word params[1+idx] enables
+ * them (bit k = band k). Band 0 reads the input; with it off the input is
+ * copied and the enabled bands run in place on the output. */
+void para_eq(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+{
+    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
+    uint32_t n, nch; shape(c, mctx, &n, &nch);
+    const uint32_t blk = ls32(c, params) + 384u * (uint32_t)(idx >> 1), sub = 4u * (uint32_t)(idx & 1);
+    const uint32_t bands = ls32(c, params + 4 + 4 * (uint32_t)idx);
+    load_in(c, in, out, nch * n);
+    for (uint32_t k = 0; k < 4; k++)
+        if (bands & (1u << k)) biquad_core(out, out, blk, sub + k, n, nch);
     *n_out = nch * n;
 }
 
@@ -165,6 +198,7 @@ struct Plugin { uint32_t hdr[4]; uint32_t process; const char* name; void (*fn)(
 const Plugin kPlugins[] = {
     { { 0x423A8402u, 0x43429882u, 0x43554102u, 0x422E2382u }, 0x70,  "softclip", softclip },
     { { 0x4247C002u, 0x43C3EA82u, 0x43C75102u, 0x43589F82u }, 0x350, "filter",   filter },
+    { { 0x420B6202u, 0x42CDF482u, 0x42F11F02u, 0x424FC782u }, 0x358, "para_eq",  para_eq },
 };
 
 /* Shadow comparison: the native result waits until the plugin has run. */
