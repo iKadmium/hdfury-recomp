@@ -1,0 +1,459 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -244,6 +244,21 @@
+ 
+ static IoMapping s_io_mappings[CELL_GCM_MAX_IO_MAPPINGS];
+ static int s_io_mapping_count = 0;
++
++/* The IO mapping holding guest address `ea` (hdfury-recomp local patch): the
++ * Vulkan backend imports whole mappings as vertex buffers. Returns 0 and the
++ * mapping's guest range, or -1. */
++int cellGcm_io_region_for_ea(u32 ea, u32* region_ea, u32* region_size)
++{
++    for (int i = 0; i < CELL_GCM_MAX_IO_MAPPINGS; i++) {
++        const IoMapping* m = &s_io_mappings[i];
++        if (m->active && m->size && ea >= m->ea && ea - m->ea < m->size) {
++            *region_ea = m->ea; *region_size = m->size;
++            return 0;
++        }
++    }
++    return -1;
++}
+ /* One past the highest slot ever handed out since the table was last cleared:
+  * every active slot is below it. Slots are taken first-free, so it stays at
+  * the peak number of simultaneous mappings. Lets gcm_ea2io_range(), which runs
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -126,6 +126,7 @@
+ 
+ #define VK_DECLARE(name) static PFN_##name p##name;
+ static PFN_vkGetInstanceProcAddr pvkGetInstanceProcAddr;
++static PFN_vkGetMemoryHostPointerPropertiesEXT pvkGetMemoryHostPointerPropertiesEXT;   /* local patch */
+ VK_GLOBAL_FNS(VK_DECLARE)
+ VK_INSTANCE_FNS(VK_DECLARE)
+ VK_DEVICE_FNS(VK_DECLARE)
+@@ -239,6 +240,8 @@
+     int              depth_bounds_ok; /* depthBounds enabled                */
+     int              depth_clamp_ok;  /* depthClamp enabled                 */
+     int              indep_blend_ok;  /* independentBlend: per-target MRT state */
++    int              host_import_ok;  /* VK_EXT_external_memory_host enabled */
++    VkDeviceSize     host_import_align;
+     u32              max_dim;         /* maxImageDimension2D of the device  */
+     int              windowed;
+ #ifdef _WIN32
+@@ -3754,8 +3757,9 @@
+     VkPipeline          variant[VK_ENG_TOPOLOGIES];
+     /* Raw-vertex variants (local patch), one per vertex layout and topology:
+      * a program meets few layouts, so a short list searched in order. */
+-    struct vk_eng_rawvar { u8 key[80]; VkPipeline pipe; }* rawv;
++    struct vk_eng_rawvar { u8 key[84]; VkPipeline pipe; VkShaderModule vs; }* rawv;
+     u32                 nrawv;
++    char*               vs_src;          /* zero-copy variants rewrite its inputs */
+ } vk_eng_pipe;
+ 
+ static vk_eng_pipe s_epipe[VK_ENG_MAX_PIPE];
+@@ -4010,6 +4014,7 @@
+     P->rt_count = rt_count;
+     P->rt_fmt = cf;
+     P->cube_mask = vk_eng_cube_units(ps_hlsl);
++    { const size_t n = strlen(vs_hlsl) + 1; P->vs_src = (char*)malloc(n); if (P->vs_src) memcpy(P->vs_src, vs_hlsl, n); }
+     P->used = 1;
+     return slot + 1u;
+ }
+@@ -4021,9 +4026,12 @@
+     vk_eng_pipe* P = &s_epipe[pipeline - 1];
+     for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+         if (P->variant[t]) { const vk_grave g = { .pipe = P->variant[t] }; vk_grave_push(&g); }
+-    for (u32 r = 0; r < P->nrawv; r++)
++    for (u32 r = 0; r < P->nrawv; r++) {
+         if (P->rawv[r].pipe) { const vk_grave g = { .pipe = P->rawv[r].pipe }; vk_grave_push(&g); }
++        if (P->rawv[r].vs) pvkDestroyShaderModule(s_vk.device, P->rawv[r].vs, NULL);
++    }
+     free(P->rawv);
++    free(P->vs_src);
+     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+     memset(P, 0, sizeof *P);
+@@ -4202,12 +4210,196 @@
+     u8           cmp[RSX_DSP_NUM_VERTEX_ATTR];        /* expand CMP32 to snorm16x4 */
+     u32          ostride[RSX_DSP_NUM_VERTEX_ATTR], obytes[RSX_DSP_NUM_VERTEX_ATTR];
+     VkDeviceSize off[RSX_DSP_NUM_VERTEX_ATTR], total;
+-    u8           key[80];
++    u8           be[RSX_DSP_NUM_VERTEX_ATTR];        /* zero-copy: read in place, swapped in the shader */
++    VkBuffer     zbuf[RSX_DSP_NUM_VERTEX_ATTR];
++    VkDeviceSize zoff[RSX_DSP_NUM_VERTEX_ATTR];
++    u32          be_mask;
++    int          allow_be;      /* 0: lay everything out in the ring (the fallback) */
++    u8           key[84];
+     const void*  ri;            /* the guest's index buffer, or NULL */
+     u32          risz;          /* its index size: 2 or 4 */
+     s32          voff;          /* vertexOffset of the draw */
+ } vk_raw;
+ 
++/* ---- zero-copy vertices (local patch) ----------------------------------------
++ * With VK_EXT_external_memory_host, a whole RSX IO mapping of guest memory is
++ * imported once as a vertex buffer, and a raw binding inside one is read by
++ * the GPU where it is: no copy, no CPU byte swap. Its attributes are fetched
++ * as unsigned integers and the vertex shader swaps and converts them
++ * (vk_zc_rewrite_vs). The GPU reads guest memory when the batch runs rather
++ * than when the draw was recorded; the engine waits for the GPU before the
++ * guest sees its references, as for every other resource. */
++extern uint8_t* vm_base;
++extern int cellGcm_io_region_for_ea(u32 ea, u32* region_ea, u32* region_size);
++typedef struct { u8* host; VkDeviceSize size; u32 ea; VkBuffer buf; VkDeviceMemory mem; int failed; } vk_zc_region;
++static vk_zc_region s_zc[8];
++static u32 s_zc_n;
++
++static const vk_zc_region* vk_zc_find(const u8* p, u32 bytes)
++{
++    if (!s_vk.host_import_ok || !vm_base || p < vm_base || (u64)(p - vm_base) + bytes > 0x100000000ull) return NULL;
++    for (u32 i = 0; i < s_zc_n; i++) {
++        const vk_zc_region* z = &s_zc[i];
++        if (p >= z->host && p + bytes <= z->host + z->size) return z->failed ? NULL : z;
++    }
++    u32 rea = 0, rsize = 0;
++    if (cellGcm_io_region_for_ea((u32)(p - vm_base), &rea, &rsize) || s_zc_n == 8) return NULL;
++    for (u32 i = 0; i < s_zc_n; i++) if (s_zc[i].ea == rea) return NULL;   /* known, and too short */
++    vk_zc_region* z = &s_zc[s_zc_n++];
++    memset(z, 0, sizeof *z);
++    z->host = vm_base + rea; z->size = rsize; z->ea = rea; z->failed = 1;
++    const VkDeviceSize al = s_vk.host_import_align;
++    if (((uintptr_t)z->host % al) || (z->size % al)) {
++        VK_LOG("zero-copy: IO mapping 0x%08X+0x%X is not aligned to 0x%llx; it stays copied\n",
++               rea, rsize, (unsigned long long)al);
++        return NULL;
++    }
++    VkMemoryHostPointerPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
++    if (pvkGetMemoryHostPointerPropertiesEXT(s_vk.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++                                             z->host, &hp) != VK_SUCCESS || !hp.memoryTypeBits) {
++        VK_LOG("zero-copy: the driver will not import IO mapping 0x%08X; it stays copied\n", rea);
++        return NULL;
++    }
++    VkExternalMemoryBufferCreateInfo eb = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
++    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = z->size,
++        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
++    if (pvkCreateBuffer(s_vk.device, &bci, NULL, &z->buf) != VK_SUCCESS) { z->buf = VK_NULL_HANDLE; return NULL; }
++    VkMemoryRequirements req;
++    pvkGetBufferMemoryRequirements(s_vk.device, z->buf, &req);
++    u32 type = 0;
++    if (vk_find_memory_type(req.memoryTypeBits & hp.memoryTypeBits, 0, &type) || req.size > z->size) {
++        pvkDestroyBuffer(s_vk.device, z->buf, NULL); z->buf = VK_NULL_HANDLE;
++        VK_LOG("zero-copy: no memory type imports IO mapping 0x%08X; it stays copied\n", rea);
++        return NULL;
++    }
++    VkImportMemoryHostPointerInfoEXT im = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = z->host };
++    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &im,
++        .allocationSize = z->size, .memoryTypeIndex = type };
++    if (pvkAllocateMemory(s_vk.device, &mai, NULL, &z->mem) != VK_SUCCESS ||
++        pvkBindBufferMemory(s_vk.device, z->buf, z->mem, 0) != VK_SUCCESS) {
++        if (z->mem) pvkFreeMemory(s_vk.device, z->mem, NULL);
++        pvkDestroyBuffer(s_vk.device, z->buf, NULL); z->buf = VK_NULL_HANDLE; z->mem = VK_NULL_HANDLE;
++        VK_LOG("zero-copy: importing IO mapping 0x%08X failed; it stays copied\n", rea);
++        return NULL;
++    }
++    z->failed = 0;
++    VK_LOG("zero-copy: imported IO mapping 0x%08X+0x%X as a vertex buffer\n", rea, rsize);
++    return z;
++}
++
++/* The unsigned-integer format a zero-copy attribute is fetched with, and the
++ * alignment that needs; UNDEFINED when the device does not fetch it. */
++static VkFormat vk_zc_format(u32 type, u32 size, u32* align)
++{
++    static const VkFormat f8[4]  = { VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8A8_UINT };
++    static const VkFormat f16[4] = { VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16B16_UINT, VK_FORMAT_R16G16B16A16_UINT };
++    static const VkFormat f32[4] = { VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT };
++    if (size < 1 || size > 4) return VK_FORMAT_UNDEFINED;
++    {   /* PS3RECOMP_VK_ZC_TYPES=<mask of RSX vertex types> narrows zero-copy (diagnostic) */
++        static int mask = -1;
++        if (mask < 0) { const char* e = getenv("PS3RECOMP_VK_ZC_TYPES"); mask = e ? (int)strtol(e, NULL, 0) : 0xFF; }
++        if (!(mask & (1 << type))) return VK_FORMAT_UNDEFINED;
++    }
++    VkFormat v;
++    switch (type) {
++    case RSX_VTX_TYPE_FLOAT:   v = f32[size - 1]; *align = 4; break;
++    case RSX_VTX_TYPE_SNORM16: case RSX_VTX_TYPE_HALF: case RSX_VTX_TYPE_SINT16:
++                               v = f16[size - 1]; *align = 2; break;
++    case RSX_VTX_TYPE_UNORM8: case RSX_VTX_TYPE_UINT8:
++                               v = f8[size - 1];  *align = 1; break;
++    case RSX_VTX_TYPE_CMP32:   v = f16[1];        *align = 2; break;   /* two big-endian halves */
++    default: return VK_FORMAT_UNDEFINED;
++    }
++    VkFormatProperties fp;
++    pvkGetPhysicalDeviceFormatProperties(s_vk.phys, v, &fp);
++    return (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) ? v : VK_FORMAT_UNDEFINED;
++}
++
++/* The vertex program for a zero-copy layout: each in-place attribute's input
++ * becomes a uint4 and passes through its decode. NULL if the text is not the
++ * shape the engine emits. The caller frees the result. */
++static const char* s_zc_why;   /* why the last rewrite failed */
++/* PS3RECOMP_VK_ZC_SNAPSHOT=1 (diagnostic): decode in the shader but copy the
++ * raw bytes into the ring when the draw is recorded, as the copy path does. */
++static int vk_zc_snap(void) { static int v = -1; if (v < 0) { const char* e = getenv("PS3RECOMP_VK_ZC_SNAPSHOT"); v = e && *e == '1'; } return v; }
++static unsigned long long s_zc_n_draws[3];   /* zero-copy draws, ring draws, bindings in place */
++static char* vk_zc_rewrite_vs(const char* src, const vk_raw* r)
++{
++    if (!src) return NULL;
++    size_t cap = strlen(src) + 8192u;
++    char* out = (char*)malloc(cap);
++    char* tmp = (char*)malloc(cap);
++    if (!out || !tmp) { free(out); free(tmp); return NULL; }
++    snprintf(out, cap, "%s", src);
++    char helpers[6144];
++    int hn = snprintf(helpers, sizeof helpers,
++        "uint _zcs16(uint x) { return ((x & 0xFFu) << 8) | ((x >> 8) & 0xFFu); }\n"
++        "uint _zcs32(uint x) { return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24); }\n"
++        "float _zcsn16(uint x) { int v = ((int)(_zcs16(x) << 16)) >> 16; return max((float)v / 32767.0, -1.0); }\n"
++        "float _zcsi16(uint x) { return (float)(((int)(_zcs16(x) << 16)) >> 16); }\n"
++        "float _zch16(uint x) { return f16tof32(_zcs16(x)); }\n"
++        "float _zcf32(uint x) { return asfloat(_zcs32(x)); }\n"
++        "float _zccmp(uint u, int bits) { int s = ((int)(u << (32 - bits))) >> (32 - bits); int d = (1 << (bits - 1)) - 1;\n"
++        "    int q = (s * 32767 + (s < 0 ? -(d / 2) : d / 2)) / d; return (float)clamp(q, -32767, 32767) / 32767.0; }\n");
++    /* The declared inputs, in order: their RSX register numbers. */
++    u32 decl[VK_GUEST_ATTRS], n_decl = 0;
++    {
++        const char* st = strstr(out, "struct VSInput {");
++        const char* en = st ? strstr(st, "};") : NULL;
++        if (!st || !en) { s_zc_why = "no VSInput"; free(out); free(tmp); return NULL; }
++        for (const char* q = st; (q = strstr(q, "    float4 a")) && q < en && n_decl < VK_GUEST_ATTRS; q += 12) {
++            unsigned reg = 0;
++            if (sscanf(q + 12, "%u", &reg) == 1) decl[n_decl++] = reg;
++        }
++    }
++    for (u32 i = 0; i < r->na; i++) {
++        const rsx_be_vertex_attr* a = &r->a[i];
++        if (!r->be[a->binding]) continue;
++        /* Layout slot i is the i-th declared input (locations follow
++         * declaration order); the input is named after its RSX register. */
++        if (i >= n_decl) continue;               /* not declared: never read */
++        const u32 reg = decl[i];
++        char from[64], to[64];
++        snprintf(from, sizeof from, "    float4 a%u:ATTR%u;", reg, reg);
++        snprintf(to, sizeof to, "    uint4 a%u:ATTR%u;", reg, reg);
++        char* at = strstr(out, from);
++        if (!at) { s_zc_why = "input declaration"; free(out); free(tmp); return NULL; }
++        snprintf(tmp, cap, "%.*s%s%s", (int)(at - out), out, to, at + strlen(from));
++        memcpy(out, tmp, strlen(tmp) + 1);
++        snprintf(from, sizeof from, "v[%u]=input.a%u;", reg, reg);
++        snprintf(to, sizeof to, "v[%u]=_zc%u(input.a%u);", reg, reg, reg);
++        at = strstr(out, from);
++        if (!at) { s_zc_why = "input copy"; free(out); free(tmp); return NULL; }
++        snprintf(tmp, cap, "%.*s%s%s", (int)(at - out), out, to, at + strlen(from));
++        memcpy(out, tmp, strlen(tmp) + 1);
++        if (a->type == RSX_VTX_TYPE_CMP32) {
++            hn += snprintf(helpers + hn, sizeof helpers - hn,
++                "float4 _zc%u(uint4 a) { uint w = (_zcs16(a.x) << 16) | _zcs16(a.y);\n"
++                "    return float4(_zccmp(w & 0x7FFu, 11), _zccmp((w >> 11) & 0x7FFu, 11), _zccmp(w >> 22, 10), 1.0); }\n", reg);
++            continue;
++        }
++        const char* conv = a->type == RSX_VTX_TYPE_FLOAT ? "_zcf32(a.%c)"
++                         : a->type == RSX_VTX_TYPE_SNORM16 ? "_zcsn16(a.%c)"
++                         : a->type == RSX_VTX_TYPE_HALF ? "_zch16(a.%c)"
++                         : a->type == RSX_VTX_TYPE_SINT16 ? "_zcsi16(a.%c)"
++                         : a->type == RSX_VTX_TYPE_UNORM8 ? "((float)a.%c / 255.0)" : "((float)a.%c)";
++        hn += snprintf(helpers + hn, sizeof helpers - hn, "float4 _zc%u(uint4 a) { float4 r = float4(0, 0, 0, 1);", reg);
++        for (u32 c = 0; c < a->size; c++) {
++            char e[48]; snprintf(e, sizeof e, conv, "xyzw"[c]);
++            hn += snprintf(helpers + hn, sizeof helpers - hn, " r.%c = %s;", "xyzw"[c], e);
++        }
++        hn += snprintf(helpers + hn, sizeof helpers - hn, " return r; }\n");
++        if (hn >= (int)sizeof helpers - 256) { free(out); free(tmp); return NULL; }
++    }
++    char* m = strstr(out, "VSOutput main(");
++    if (!m) { free(out); free(tmp); return NULL; }
++    snprintf(tmp, cap, "%.*s%s%s", (int)(m - out), out, helpers, m);
++    free(out);
++    return tmp;
++}
++
+ static VkFormat vk_raw_format(u32 type, u32 size)
+ {
+     static const VkFormat f[8][4] = {
+@@ -4281,10 +4473,37 @@
+         r->key[20 + i * 3] = a->offset;
+     }
+     r->key[1] = (u8)r->na;
++    memset(r->be, 0, sizeof r->be);
++    r->be_mask = 0;
++    if (s_vk.host_import_ok && r->allow_be) for (u32 b = 0; b < r->nb; b++) {
++        const rsx_be_vertex_binding* bb = &r->b[b];
++        if (!bb->data || !bb->bytes) continue;
++        int ok = 1, any = 0;
++        VkFormat zf[VK_GUEST_ATTRS];
++        for (u32 i = 0; i < r->na && ok; i++) {
++            const rsx_be_vertex_attr* a = &r->a[i];
++            if (a->binding != b) continue;
++            any = 1;
++            u32 al = 1;
++            zf[i] = vk_zc_format(a->type, a->size, &al);
++            if (zf[i] == VK_FORMAT_UNDEFINED || (((uintptr_t)bb->data + a->offset) % al) || (bb->stride % al)) ok = 0;
++        }
++        if (!ok || !any) continue;
++        const vk_zc_region* z = vk_zc_find((const u8*)bb->data, bb->bytes);
++        if (!z) continue;
++        r->be[b] = 1; r->be_mask |= 1u << b;
++        r->zbuf[b] = z->buf; r->zoff[b] = (VkDeviceSize)((const u8*)bb->data - z->host);
++        for (u32 i = 0; i < r->na; i++) if (r->a[i].binding == b) r->fmt[i] = zf[i];
++        r->cmp[b] = 0;
++        r->key[2 + b] = (u8)bb->stride;
++    }
++    r->key[80] = (u8)r->be_mask; r->key[81] = (u8)(r->be_mask >> 8);
+     r->total = 0;
+     for (u32 b = 0; b < r->nb; b++) {
+         r->ostride[b] = r->b[b].stride;
+         r->obytes[b] = r->b[b].bytes;
++        if (r->be[b] && !vk_zc_snap()) { r->off[b] = 0; r->obytes[b] = 0; continue; }
++        if (r->be[b]) { r->off[b] = r->total; r->total += (r->obytes[b] + 15u) & ~(VkDeviceSize)15u; continue; }
+         if (r->cmp[b]) {
+             for (u32 i = 0; i < r->na; i++)       /* nothing else may read it */
+                 if (r->a[i].binding == b && r->a[i].type != RSX_VTX_TYPE_CMP32) return 0;
+@@ -4392,7 +4611,7 @@
+ /* The raw-layout variant of the bound pipeline for this topology. */
+ static VkPipeline vk_raw_variant(vk_eng_pipe* P, u32 topo_idx, const vk_raw* r)
+ {
+-    u8 key[80];
++    u8 key[84];
+     memcpy(key, r->key, sizeof key);
+     key[79] = (u8)topo_idx;
+     for (u32 i = 0; i < P->nrawv; i++)
+@@ -4407,11 +4626,32 @@
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         .vertexBindingDescriptionCount = r->nb, .pVertexBindingDescriptions = vb,
+         .vertexAttributeDescriptionCount = r->na, .pVertexAttributeDescriptions = va };
+-    VkPipeline pipe = vk_eng_variant_vi(P, topo_idx, &vi);
++    VkShaderModule zvs = VK_NULL_HANDLE;
++    VkPipeline pipe = VK_NULL_HANDLE;
++    if (r->be_mask) {
++        /* Zero-copy: its own vertex module, the in-place inputs decoded. */
++        char* src = vk_zc_rewrite_vs(P->vs_src, r);
++        if (src && !vk_eng_translate(src, RSX_SHADER_STAGE_VERTEX, &zvs)) {
++            const VkShaderModule keep = P->vs;
++            P->vs = zvs;
++            pipe = vk_eng_variant_vi(P, topo_idx, &vi);
++            P->vs = keep;
++        } else {
++            static int said;
++            if (said++ < 4) VK_LOG("zero-copy: a vertex program could not be %s (%s); its draws are copied\n",
++                                   src ? "compiled" : "rewritten", src ? "glslang" : (s_zc_why ? s_zc_why : "shape"));
++            if (zvs) pvkDestroyShaderModule(s_vk.device, zvs, NULL);
++            zvs = VK_NULL_HANDLE;
++        }
++        free(src);
++    } else {
++        pipe = vk_eng_variant_vi(P, topo_idx, &vi);
++    }
+     struct vk_eng_rawvar* n = (struct vk_eng_rawvar*)realloc(P->rawv, (P->nrawv + 1u) * sizeof *n);
+-    if (!n) { if (pipe) pvkDestroyPipeline(s_vk.device, pipe, NULL); return VK_NULL_HANDLE; }
++    if (!n) { if (pipe) pvkDestroyPipeline(s_vk.device, pipe, NULL); if (zvs) pvkDestroyShaderModule(s_vk.device, zvs, NULL); return VK_NULL_HANDLE; }
+     P->rawv = n;
+     memcpy(n[P->nrawv].key, key, sizeof key);
++    n[P->nrawv].vs = zvs;
+     n[P->nrawv++].pipe = pipe;      /* a failure is remembered too: not retried per draw */
+     return pipe;
+ }
+@@ -5046,6 +5286,8 @@
+     if (batched) {
+         if (raw) {
+             for (u32 k = 0; k < raw->nb; k++) {
++                if (raw->be[k] && !vk_zc_snap()) continue;   /* zero-copy: read in place */
++                if (raw->be[k]) { memcpy((u8*)s_eb.vb.ptr + voff + raw->off[k], raw->b[k].data, raw->b[k].bytes); continue; }
+                 u8* d = (u8*)s_eb.vb.ptr + voff + raw->off[k];
+                 if (raw->cmp[k])
+                     vk_raw_cmp_expand((s16*)d, raw->b[k].data, raw->b[k].bytes, raw->b[k].stride);
+@@ -5119,7 +5361,11 @@
+     if (raw) {
+         VkBuffer bufs[RSX_DSP_NUM_VERTEX_ATTR];
+         VkDeviceSize offs[RSX_DSP_NUM_VERTEX_ATTR];
+-        for (u32 k = 0; k < raw->nb; k++) { bufs[k] = vbuf; offs[k] = voff + raw->off[k]; }
++        for (u32 k = 0; k < raw->nb; k++) {
++            const int inplace = raw->be[k] && !vk_zc_snap();
++            bufs[k] = inplace ? raw->zbuf[k] : vbuf;
++            offs[k] = inplace ? raw->zoff[k] : voff + raw->off[k];
++        }
+         pvkCmdBindVertexBuffers(s_vk.cmd, 0, raw->nb, bufs, offs);
+     } else {
+         pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &voff);
+@@ -5158,7 +5404,18 @@
+     if (raw_indices && raw_index_size != 2 && raw_index_size != 4) return 1;
+     r.ri = raw_indices; r.risz = raw_index_size; r.voff = raw_indices ? vertex_offset : 0;
+     r.b = bindings; r.nb = binding_count; r.a = attrs; r.na = attr_count;
++    r.allow_be = 1;
+     if (!vk_raw_prepare(&r)) return 1;
++    if (r.be_mask && s_e2.pipeline && s_e2.pipeline <= VK_ENG_MAX_PIPE && s_epipe[s_e2.pipeline - 1].used &&
++        topology >= 1 && !vk_raw_variant(&s_epipe[s_e2.pipeline - 1], (u32)topology - 1u, &r)) {
++        r.allow_be = 0;                     /* no zero-copy variant: the ring, as before */
++        if (!vk_raw_prepare(&r)) return 1;
++    }
++    s_zc_n_draws[r.be_mask ? 0 : 1]++;
++    for (u32 b = 0; b < r.nb; b++) s_zc_n_draws[2] += r.be[b];
++    if (s_vk.host_import_ok && ((s_zc_n_draws[0] + s_zc_n_draws[1]) & 0x3FFFFu) == 0)
++        VK_LOG("zero-copy: %llu raw draws read in place (%llu bindings), %llu copied\n",
++               s_zc_n_draws[0], s_zc_n_draws[2], s_zc_n_draws[1]);
+     return vk_eng_draw_impl(topology, NULL, vertex_count, 0, &r, indices, index_count);
+ }
+ 
+@@ -5242,7 +5499,9 @@
+ 
+     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                               .pApplicationName = "ps3recomp", .pEngineName = "ps3recomp RSX",
+-                              .apiVersion = VK_API_VERSION_1_0 };
++                              /* 1.1 (local patch): external memory (zero-copy vertices) is core
++                               * there. It names the highest version used, not a requirement. */
++                              .apiVersion = VK_API_VERSION_1_1 };
+     VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                                 .pApplicationInfo = &app };
+     if (s_vk.windowed) {
+@@ -5277,7 +5536,21 @@
+     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                     .queueFamilyIndex = s_vk.queue_family,
+                                     .queueCount = 1, .pQueuePriorities = &prio };
+-    static const char* dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
++    /* VK_EXT_external_memory_host (local patch): guest memory imported as
++     * vertex buffers, read by the GPU where it is (vk_zc_*). Optional. */
++    static const char* dev_exts[2];
++    u32 n_dev_exts = 0;
++    if (s_vk.windowed) dev_exts[n_dev_exts++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
++    {
++        const char* z = getenv("PS3RECOMP_VK_ZERO_COPY");
++        VkPhysicalDeviceProperties dp;
++        pvkGetPhysicalDeviceProperties(s_vk.phys, &dp);
++        if (!(z && strcmp(z, "0") == 0) && dp.apiVersion >= VK_API_VERSION_1_1 &&
++            vk_has_device_extension(s_vk.phys, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
++            dev_exts[n_dev_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
++            s_vk.host_import_ok = 1;
++        }
++    }
+     /* DXT (BC1-3) is how PS3 titles ship most textures; Vulkan gates it
+      * behind a feature, enabled only when the device reports it. */
+     VkPhysicalDeviceFeatures have, want;
+@@ -5302,11 +5575,25 @@
+     s_vk.indep_blend_ok = have.independentBlend ? 1 : 0;
+     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                                .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+-                               .enabledExtensionCount = s_vk.windowed ? 1u : 0u,
+-                               .ppEnabledExtensionNames = s_vk.windowed ? dev_exts : NULL,
++                               .enabledExtensionCount = n_dev_exts,
++                               .ppEnabledExtensionNames = n_dev_exts ? dev_exts : NULL,
+                                .pEnabledFeatures = &want };
+     VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+     if (vk_load_device_functions()) return -1;
++    if (s_vk.host_import_ok) {
++        pvkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
++            pvkGetDeviceProcAddr(s_vk.device, "vkGetMemoryHostPointerPropertiesEXT");
++        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
++        VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp };
++        PFN_vkGetPhysicalDeviceProperties2 gp2 = (PFN_vkGetPhysicalDeviceProperties2)
++            pvkGetInstanceProcAddr(s_vk.instance, "vkGetPhysicalDeviceProperties2");
++        if (gp2) gp2(s_vk.phys, &p2);
++        s_vk.host_import_align = hp.minImportedHostPointerAlignment ? hp.minImportedHostPointerAlignment : 4096u;
++        if (!pvkGetMemoryHostPointerPropertiesEXT || !gp2) s_vk.host_import_ok = 0;
++        VK_LOG("zero-copy vertices: %s (host pointer alignment 0x%llx)\n",
++               s_vk.host_import_ok ? "on" : "off", (unsigned long long)s_vk.host_import_align);
++    }
+     if (s_vk.windowed && vk_load_wsi_device_functions())
+         vk_window_drop("the driver has no swapchain functions");
+     pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
