@@ -561,15 +561,170 @@ int rvb_hook(spu_context* ctx)
     return 1;
 }
 
+
+/* Aux send (mstream_dsp_aux_send): the output is a copy of the input, and
+ * each of the context's sends with a nonzero level accumulates input x level
+ * into a 4 KB slot buffer in main memory. params[0] -> cfg {n0, n1, table};
+ * for idx < n0, send k is the 12-byte table entry idx*n1 + k {descriptor,
+ * slot, level}; the descriptor (128 bytes) holds the bus header address in
+ * word 2 and the slot buffers from word 5. The plugin checks the bus header
+ * (word at +2620 zero, flag byte at +2612 + descriptor word 4 zero) and
+ * otherwise prints and skips; a call that would take such a path, or the
+ * no-bus path, is left to the plugin whole. */
+/* The SPU's single-precision a*b + c: fused, rounded toward zero. (The
+ * product is exact in double; the sum's double rounding can differ from a
+ * true fused truncation only in vanishingly rare ties.) */
+inline float fma_rz(float a, float b, float c)
+{
+    const double r = (double)a * (double)b + (double)c;
+    float f = (float)r;
+    if (fabs((double)f) > fabs(r)) f = nextafterf(f, 0.0f);
+    return f;
+}
+
+constexpr uint32_t kAuxSendHdr[4] = { 0x43643C02u, 0x42D48882u, 0x4344C902u, 0x4362A582u };
+struct AuxSend { uint32_t slot_ea; float level; };
+struct AuxPending { int active = 0; uint32_t out = 0, count = 0; std::vector<std::pair<uint32_t, std::vector<uint8_t>>> want; };
+thread_local AuxPending t_aux;
+struct { unsigned long long calls = 0, native = 0, declined = 0, ok = 0, bad = 0; } g_aux;
+
+void aux_shadow_check(const spu_context* c)
+{
+    if (!t_aux.active) return;
+    t_aux.active = 0;
+    bool same = true;
+    for (auto& w : t_aux.want) if (memcmp(vm_base + w.first, w.second.data(), w.second.size())) same = false;
+    std::lock_guard<std::mutex> lock(g_stat_mu);
+    if (same) g_aux.ok++;
+    else if (g_aux.bad++ < 6)
+        for (auto& w : t_aux.want)
+            for (uint32_t o = 0; o < w.second.size(); o += 4)
+                if (memcmp(vm_base + w.first + o, w.second.data() + o, 4)) {
+                    uint32_t u; memcpy(&u, w.second.data() + o, 4);
+                    const uint32_t be = (u >> 24) | (u >> 8 & 0xFF00u) | (u << 8 & 0xFF0000u) | (u << 24);
+                    fprintf(stderr, "[msdsp] aux send differs at 0x%X+0x%X: plugin %.8g predicted %.8g" "\n", w.first, o, vmf(w.first + o), f32bits(be));
+                    break;
+                }
+}
+
+int aux_hook(spu_context* ctx)
+{
+    const uint32_t pc = ctx->pc;
+    if (pc < kSlot + 0x70) return 0;
+    const uint32_t base = pc - 0x70;
+    for (int k = 0; k < 4; k++) if (ls32(ctx, base + 4u * (uint32_t)k) != kAuxSendHdr[k]) return 0;
+    const uint32_t in = ctx->gpr[3]._u32[0] & (SPU_LS_SIZE - 1), out = ctx->gpr[4]._u32[0] & (SPU_LS_SIZE - 1);
+    const uint32_t params = ctx->gpr[5]._u32[0] & (SPU_LS_SIZE - 1), mctx = ctx->gpr[7]._u32[0] & (SPU_LS_SIZE - 1);
+    int32_t idx = (int32_t)ls32(ctx, mctx); if (idx == -1) idx = 0;
+    const uint32_t count = (ls32(ctx, mctx + 44) + 63) & ~63u;   /* the plugin copies whole 64-float steps */
+    const uint32_t cfg = ls32(ctx, params);
+    const int32_t n0 = (int32_t)vm32(cfg), n1 = (int32_t)vm32(cfg + 4);
+    const uint32_t table = vm32(cfg + 8);
+    AuxSend sends[16]; int ns = 0;
+    if (idx < n0 && n1 > 0) {
+        if (n1 > 16) { std::lock_guard<std::mutex> l(g_stat_mu); g_aux.calls++; g_aux.declined++; return 0; }
+        for (int32_t k = 0; k < n1; k++) {
+            const uint32_t e = table + 12u * (uint32_t)(idx * n1 + k);
+            const uint32_t desc = vm32(e);
+            if (!desc) continue;
+            const float level = vmf(e + 8);
+            if (level == 0.0f) continue;
+            const uint32_t bus = vm32(desc + 8);
+            bool ok = bus != 0 && vm32(bus + 2620) == 0 && vm_base[bus + 2612 + vm32(desc + 16)] == 0;
+            if (!ok) { std::lock_guard<std::mutex> l(g_stat_mu); g_aux.calls++; g_aux.declined++; return 0; }
+            sends[ns++] = { vm32(desc + 20 + 4 * vm32(e + 4)), level };
+        }
+    }
+    {
+        std::lock_guard<std::mutex> l(g_stat_mu);
+        g_aux.calls++; g_aux.native++;
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last >= std::chrono::seconds(10)) {
+            last = now;
+            fprintf(stderr, "[msdsp] aux send: %llu calls, %llu native, %llu left to the plugin", g_aux.calls, g_aux.native, g_aux.declined);
+            if (g_mode == 1) fprintf(stderr, " (shadow: %llu match, %llu differ)", g_aux.ok, g_aux.bad);
+            fprintf(stderr, "\n");
+        }
+    }
+    const uint32_t mix = ls32(ctx, mctx + 44);   /* the mix loop covers count/4 quads in 16-quad steps */
+    const uint32_t mixn = ((mix >> 2) + 15) / 16 * 64;
+    if (g_mode == 1) {
+        t_aux.want.clear();
+        for (int k = 0; k < ns; k++) {
+            std::vector<uint8_t> b(vm_base + sends[k].slot_ea, vm_base + sends[k].slot_ea + 4 * mixn);
+            /* sends to one slot accumulate in order */
+            for (auto& w : t_aux.want) if (w.first == sends[k].slot_ea) { b = w.second; break; }
+            for (uint32_t i = 0; i < mixn; i++) {
+                uint32_t u; memcpy(&u, &b[4 * i], 4);
+                const float acc = f32bits((u >> 24) | (u >> 8 & 0xFF00u) | (u << 8 & 0xFF0000u) | (u << 24));
+                const float y = fma_rz(lsf(ctx, in + 4 * i), sends[k].level, acc);
+                uint32_t v; memcpy(&v, &y, 4);
+                v = (v >> 24) | (v >> 8 & 0xFF00u) | (v << 8 & 0xFF0000u) | (v << 24);
+                memcpy(&b[4 * i], &v, 4);
+            }
+            bool merged = false;
+            for (auto& w : t_aux.want) if (w.first == sends[k].slot_ea) { w.second = b; merged = true; }
+            if (!merged) t_aux.want.emplace_back(sends[k].slot_ea, std::move(b));
+        }
+        t_aux.active = 1; t_aux.out = out; t_aux.count = count;
+        return 0;
+    }
+    for (int k = 0; k < ns; k++)
+        for (uint32_t i = 0; i < mixn; i++) {
+            const uint32_t a = sends[k].slot_ea + 4 * i;
+            vmf_put(a, fma_rz(lsf(ctx, in + 4 * i), sends[k].level, vmf(a)));
+        }
+    if (in != out) for (uint32_t i = 0; i < count; i++) lsf_put(ctx, out + 4 * i, lsf(ctx, in + 4 * i));
+    for (int k = 0; k < 4; k++) ctx->gpr[3]._u32[k] = 0;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+    return 1;
+}
+
+
+/* HDFURY_MSDSP_PROF=1: wall time from each call into the plugin slot to the
+ * mixer's next hooked branch, by (window id = the word at LS 0x37000, pc):
+ * where the mixer's interpreted plugin time goes. */
+struct ProfKey { uint32_t win, pc; bool operator<(const ProfKey& o) const { return win != o.win ? win < o.win : pc < o.pc; } };
+std::map<ProfKey, std::pair<double, unsigned long long>> g_prof;
+ProfKey t_prof_key; std::chrono::steady_clock::time_point t_prof_t0; bool t_prof_open = false;
+void prof_hook(const spu_context* c)
+{
+    static int on = -1; if (on < 0) on = getenv("HDFURY_MSDSP_PROF") ? 1 : 0;
+    if (!on) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (t_prof_open) {
+        auto& e = g_prof[t_prof_key];
+        e.first += std::chrono::duration<double>(now - t_prof_t0).count(); e.second++;
+        t_prof_open = false;
+    }
+    if (c->pc >= kSlot && c->pc < kSlotEnd) { t_prof_key = { ls32(c, kSlot), c->pc }; t_prof_t0 = now; t_prof_open = true; }
+    static auto last = now;
+    if (now - last >= std::chrono::seconds(10)) {
+        const double span = std::chrono::duration<double>(now - last).count();
+        last = now;
+        std::vector<std::pair<double, ProfKey>> v;
+        for (auto& kv : g_prof) v.push_back({ kv.second.first, kv.first });
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        fprintf(stderr, "[msdsp] prof:");
+        for (size_t i = 0; i < v.size() && i < 8; i++)
+            fprintf(stderr, " win %08X pc 0x%05X %.1f%% (%llu)", v[i].second.win, v[i].second.pc, 100.0 * v[i].first / span, g_prof[v[i].second].second);
+        fprintf(stderr, "\n");
+        g_prof.clear();
+    }
+}
+
 int native_hook(spu_context* ctx)
 {
     if (g_prefix[0]) trace_hook(ctx);
     const uint32_t pc = ctx->pc;
     if ((int)ctx->image_id != kMixerImage) return 0;
+    prof_hook(ctx);
     if (g_mode == 1) shadow_check(ctx);
     capture_after(ctx);
     if (pc >= kSlot && pc < kSlotEnd) capture_before(ctx);
     if (g_mode == 1) rvb_shadow_check(ctx);
+    if (g_mode == 1) aux_shadow_check(ctx);
     {   /* HDFURY_MSDSP_LSDUMP=<file>,<pc hex>: save the local store once, at a call to pc */
         static const char* d = getenv("HDFURY_MSDSP_LSDUMP");
         static uint32_t at = d && strchr(d, ',') ? (uint32_t)strtoul(strchr(d, ',') + 1, nullptr, 16) : 0;
@@ -581,6 +736,7 @@ int native_hook(spu_context* ctx)
     }
     if (pc < kSlot || pc >= kSlotEnd) return 0;
     if (g_mode && (!getenv("HDFURY_MSDSP_ONLY") || strstr(getenv("HDFURY_MSDSP_ONLY"), "reverb")) && rvb_hook(ctx)) return 1;
+    if (g_mode && (!getenv("HDFURY_MSDSP_ONLY") || strstr(getenv("HDFURY_MSDSP_ONLY"), "aux_send")) && aux_hook(ctx)) return 1;
     static const char* only = getenv("HDFURY_MSDSP_ONLY");   /* comma list of plugin names */
     for (const Plugin& p : kPlugins) {
         if (pc < kSlot + p.process) continue;
