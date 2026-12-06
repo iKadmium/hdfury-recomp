@@ -195,19 +195,129 @@ void para_eq(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, 
     *n_out = nch * n;
 }
 
+
+/* Multiband compressor (mstream_dsp_multi_compressor and its _ variant), the
+ * level-detector calls: params[1] != 0. The instance's 48-byte record for
+ * context index idx (-1 -> 0) is at params[0] + 48*idx in main memory; the
+ * call copies the input to the output and stores the block's RMS level in the
+ * record's word 0. (params[1] == 0 is the gain stage, left to the plugin.)
+ * Variant 1 measures complex bins [w1, w2] of 512 interleaved (words 1
+ * and 2 of the record): 3 sum(re^2 + im^2) / 512^2; it is bypassed (output left
+ * alone) when the context's word 10 is 1. Variant 2 measures all the samples.
+ * A native level differs from the plugin's in the last bit or so (the SPU's
+ * reciprocal and square-root estimates). */
+inline uint32_t vm32(uint32_t ea);
+thread_local uint32_t t_chk_ea; thread_local float t_chk_val;
+inline void vmf_put_if(uint32_t ea, float f) { if (g_commit_state) vmf_put(ea, f); }   /* a stored word for the shadow check */
+
+
+/* The gain stage of variant 1 (params[1] == 0). Record words: 0 level, 1-2
+ * band (bins), 3 slope, 4 threshold (dB), 5 attack, 6 release (s), 7 makeup,
+ * 8 gain, 9 gain x makeup. The detector levels of the bands selected by
+ * params[3+idx] (of min(params[2], 8)) are averaged; above the threshold the
+ * target gain is 10^((thr + (L - thr) slope) / 20) / level, else 1; the gain
+ * moves toward it by at most 2 d (512/48000 s) / time per block (attack when
+ * falling, release when rising), floored at 1e-5. The block is scaled by
+ * gain x makeup where the plugin's lane label (16 per 32 samples, 0,0,1,1
+ * across each quad) falls in the band; elsewhere it passes unchanged. */
+inline float f32bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+void mcomp_gain(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+{
+    if (ls32(c, mctx + 40) == 1) { *n_out = ~0u; return; }
+    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
+    const uint32_t base = ls32(c, params), rec = base + 48u * (uint32_t)idx;
+    const float floor_gain = powf(10.0f, -100.0f / 20.0f);
+    uint32_t nb = ls32(c, params + 8); if ((int32_t)nb > 8) nb = 8;
+    const uint32_t mask = ls32(c, params + 12 + 4 * (uint32_t)idx);
+    float sum = 0; uint32_t cnt = 0;
+    for (uint32_t k = 0; k < nb; k++) if (mask >> k & 1) { cnt++; sum += vmf(base + 48 * k); }
+    const float avg = cnt ? sum / (float)cnt : sum;
+    const float lvl = avg != 0.0f ? 20.0f * log10f(avg) : NAN;
+    const float thr = vmf(rec + 16);
+    float target = 1.0f;
+    if (lvl > thr && avg > 0.0f) target = powf(10.0f, fmaf(lvl - thr, vmf(rec + 12), thr) / 20.0f) / avg;
+    float prev = vmf(rec + 32);
+    const float d = target - prev;
+    if (floor_gain > prev) { prev = floor_gain; vmf_put_if(rec + 32, prev); }
+    const float tclamp = floor_gain > target ? floor_gain : target;
+    const float block = f32bits(0x3C2EC33Eu);   /* 512/48000 */
+    float step = d;
+    if (prev > tclamp) {   /* falling: attack */
+        const float t = vmf(rec + 20);
+        if (t > 0) { const float m = 2.0f * (d * (block / t)); step = m > d ? m : d; }
+    } else {               /* rising: release */
+        const float t = vmf(rec + 24);
+        if (t > 0) { const float m = 2.0f * (d * (block / t)); step = d > m ? m : d; }
+    }
+    const float g = step + prev;
+    const float gm = vmf(rec + 28) * g;
+    vmf_put_if(rec + 32, g);
+    vmf_put_if(rec + 36, gm);
+    const int32_t lo = (int32_t)vm32(rec + 4), hi = (int32_t)vm32(rec + 8);
+    for (uint32_t i = 0; i < 1024; i++) {
+        const int32_t label = (int32_t)(16 * (i >> 5) + ((i >> 1) & 1));
+        const float x = lsf(c, in + 4 * i);
+        out[i] = (label >= lo && label <= hi) ? x * gm : x;
+    }
+    *n_out = 1024;
+    t_chk_ea = rec + 36; t_chk_val = gm;
+}
+
+void mcomp_level(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out, int variant)
+{
+    t_chk_ea = 0;
+    if (ls32(c, params + 4) == 0) { if (variant == 1) mcomp_gain(c, in, params, mctx, out, n_out); else *n_out = ~0u; return; }
+    if (variant == 1 && ls32(c, mctx + 40) == 1) { *n_out = 0; return; }
+    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
+    const uint32_t rec = ls32(c, params) + 48u * (uint32_t)idx;
+    float level;
+    if (variant == 1) {
+        const int32_t lo = (int32_t)vm32(rec + 4), hi = (int32_t)vm32(rec + 8);
+        float acc[4] = { 0, 0, 0, 0 };
+        for (uint32_t i = 0; i < 1024; i++) {
+            const float x = lsf(c, in + 4 * i);
+            out[i] = x;
+            /* The bin each sample counts as, as the plugin's software-pipelined
+             * loop labels them: 32 samples (16 complex bins) per step, but from
+             * the second step on, its last 16 samples carry the next step's
+             * labels -- bins 16k+8..16k+15 count as 16k+16..16k+23. */
+            const uint32_t step = i >> 5, q = (i >> 2) & 7;
+            const int32_t bin = (int32_t)((step == 0 || q < 4 ? 16 * step + 2 * q : 16 * step + 16 + 2 * (q - 4)) + ((i >> 1) & 1));
+            if (bin >= lo && bin <= hi) acc[i & 3] = fmaf(x * x, 3.0f, acc[i & 3]);
+        }
+        level = sqrtf(((acc[0] + acc[2]) + (acc[1] + acc[3])) / 262144.0f);
+        *n_out = 1024;
+    } else {
+        const uint32_t count = ls32(c, mctx + 44) & ~3u;
+        float acc[16] = {};
+        for (uint32_t i = 0; i < count; i++) { const float x = lsf(c, in + 4 * i); out[i] = x; acc[i & 15] = fmaf(x, x, acc[i & 15]); }
+        float lane[4];
+        for (int l = 0; l < 4; l++) lane[l] = (acc[l] + acc[4 + l]) + (acc[8 + l] + acc[12 + l]);
+        level = count ? sqrtf(((lane[0] + lane[2]) + (lane[1] + lane[3])) / (float)count) : 0.0f;
+        *n_out = count;
+    }
+    if (g_commit_state) vmf_put(rec, level);
+    t_chk_ea = rec; t_chk_val = level;
+}
+void mcomp1(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out) { mcomp_level(c, in, params, mctx, out, n_out, 1); }
+void mcomp2(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out) { mcomp_level(c, in, params, mctx, out, n_out, 2); }
+
 struct Plugin { uint32_t hdr[4]; uint32_t process; const char* name; void (*fn)(const spu_context*, uint32_t, uint32_t, uint32_t, float*, uint32_t*); };
 const Plugin kPlugins[] = {
     { { 0x423A8402u, 0x43429882u, 0x43554102u, 0x422E2382u }, 0x70,  "softclip", softclip },
     { { 0x4247C002u, 0x43C3EA82u, 0x43C75102u, 0x43589F82u }, 0x350, "filter",   filter },
     { { 0x420B6202u, 0x42CDF482u, 0x42F11F02u, 0x424FC782u }, 0x358, "para_eq",  para_eq },
+    { { 0x42805002u, 0x43B75282u, 0x42C06D02u, 0x422D9B82u }, 0xA98, "mcomp",    mcomp1 },
+    { { 0x420FFA02u, 0x43DFEE82u, 0x42EB9902u, 0x425B0F82u }, 0xAF0, "mcomp2",   mcomp2 },
 };
 
 /* Shadow comparison: the native result waits until the plugin has run. */
-struct Pending { int active = 0; const Plugin* p = nullptr; uint32_t out = 0, n = 0; std::vector<float> want, dump_in; std::vector<uint8_t> dump_blk; };
+struct Pending { int active = 0; const Plugin* p = nullptr; uint32_t out = 0, n = 0, chk_ea = 0; float chk_val = 0; std::vector<float> want, dump_in; std::vector<uint8_t> dump_blk; };
 thread_local Pending t_pending;
 std::mutex g_stat_mu;
 struct Stat { unsigned long long calls = 0, exact = 0, close = 0, off = 0; double maxerr = 0; };
 std::map<const Plugin*, Stat> g_stats;
+std::map<std::string, unsigned long long> g_declined;
 std::chrono::steady_clock::time_point g_stat_last;
 
 void shadow_check(const spu_context* c)
@@ -220,6 +330,26 @@ void shadow_check(const spu_context* c)
         const double e = fabs((double)lsf(c, p.out + 4 * i) - p.want[i]);
         if (e > 0) diff++;
         if (e > maxerr) maxerr = e;
+    }
+    if (p.chk_ea) {   /* a word the native version stores: compare with what the plugin stored */
+        const double want = p.chk_val, got = vmf(p.chk_ea);
+        const double e = fabs(got - want) / (fabs(got) > 1e-6 ? fabs(got) : 1e-6) * 1e-3;   /* relative, scaled under the 1e-5 bar */
+        if (e > 0) diff++;
+        if (e > maxerr) maxerr = e;
+        static int shown = 0;
+        if (e >= 1e-5 && shown < 12) {
+            shown++;
+            fprintf(stderr, "[msdsp] %s level: plugin %.7g native %.7g (record words %d %d)\n", p.p->name, got, want,
+                    (int)vm32(p.chk_ea + 4), (int)vm32(p.chk_ea + 8));
+            /* HDFURY_MSDSP_LEVELDUMP=<file>: append lo, hi, the plugin's level and the input */
+            if (const char* d = getenv("HDFURY_MSDSP_LEVELDUMP"))
+                if (FILE* f = fopen(d, "ab")) {
+                    const int32_t w[2] = { (int32_t)vm32(p.chk_ea + 4), (int32_t)vm32(p.chk_ea + 8) };
+                    const float g = (float)got;
+                    fwrite(w, 4, 2, f); fwrite(&g, 4, 1, f); fwrite(p.dump_in.data(), 4, p.dump_in.size(), f);
+                    fclose(f);
+                }
+        }
     }
     std::lock_guard<std::mutex> lock(g_stat_mu);
     Stat& s = g_stats[p.p];
@@ -254,6 +384,7 @@ void shadow_check(const spu_context* c)
         for (auto& kv : g_stats)
             fprintf(stderr, "[msdsp] shadow %s: %llu calls, %llu exact, %llu within 1e-5, %llu off (max err %.3g)\n",
                     kv.first->name, kv.second.calls, kv.second.exact, kv.second.close, kv.second.off, kv.second.maxerr);
+        for (auto& kv : g_declined) fprintf(stderr, "[msdsp] %s: %llu calls left to the plugin\n", kv.first.c_str(), kv.second);
     }
 }
 
@@ -463,11 +594,13 @@ int native_hook(spu_context* ctx)
         buf.resize(8192);
         uint32_t n = 0;
         p.fn(ctx, in, params, mctx, buf.data(), &n);
+        if (n == ~0u) { std::lock_guard<std::mutex> lock(g_stat_mu); g_declined[p.name]++; return 0; }   /* not this kind of call */
         if (g_mode == 1) {
             t_pending.active = 1; t_pending.p = &p; t_pending.out = out; t_pending.n = n;
+            t_pending.chk_ea = t_chk_ea; t_pending.chk_val = t_chk_val; t_chk_ea = 0;
             t_pending.want.assign(buf.begin(), buf.begin() + n);
             t_pending.dump_in.clear(); t_pending.dump_blk.clear();
-            if (getenv("HDFURY_MSDSP_DUMP")) {
+            if (getenv("HDFURY_MSDSP_DUMP") || getenv("HDFURY_MSDSP_LEVELDUMP")) {
                 for (uint32_t i = 0; i < n; i++) t_pending.dump_in.push_back(lsf(ctx, in + 4 * i));
                 const uint32_t blk = ls32(ctx, params);
                 if (blk && blk < 0xF0000000u) t_pending.dump_blk.assign(vm_base + blk, vm_base + blk + 384);
