@@ -674,9 +674,50 @@ to **02.51**) into native executables, built on
          PS3RECOMP_SPU_EXTRA_FUNCS; HDFURY_MSDSP_TRACE (ms_dsp_native.cpp),
          HDFURY_AUDIO_GETS (audio_inventory.cpp), HDFURY_THREAD_RIP_NAME.
        - Lifting the plugin windows as overlays hung the intro (stale
-         dispatch); off. Plan: implement the chain natively behind the hook
-         (filter, para EQ, softclip, multiband compressor, I3DL2 reverb,
-         aux send/return), plugin by plugin, A/B by ear.
+         dispatch); off. Instead the chain is native behind the hook
+         (game/ms_dsp_native.cpp, HDFURY_MSDSP=native|shadow): each plugin
+         is recognised by its 16 header bytes at (pc - process offset); shadow
+         mode computes the native result and compares with the plugin's at
+         the mixer's next hooked branch. A native call returns r3 = 0 with pc
+         at the return address (left at the plugin, the caller re-dispatched
+         it with r3 as input and the mixer stalled).
+       - Native, all checked in shadow over a race: soft clip; filter and para
+         EQ (the same DF1 biquad core; the planar buffer runs as one stream,
+         channel 1 from channel 0's tail, only channel 0's end kept);
+         multiband compressor variant 1 (512 interleaved complex bins, one
+         48-byte record per band: an RMS detector whose software-pipelined
+         loop mislabels bins 16k+8..15 as 16k+16..23, and a gain stage with
+         attack/release); aux send (input copy + input x level into 4 KB slot
+         buffers); I3DL2 reverb (silence fast path, then the full call). The
+         multi_compressor_ variant's gain stage, aux return and the I3DL2
+         front end stay interpreted (small).
+       - The I3DL2 reverb was reverse-engineered with out/raw/spuemu.py, a
+         small SPU emulator replaying captured calls
+         (HDFURY_MSDSP_CAPTURE=<dir>,<n>,<skip>: local store and instance,
+         before and after) exactly, then a clean model (out/raw/rvmodel.py)
+         checked bit-exact against 60 audible calls. Structure: input ->
+         ring1 pre-delay -> two biquads -> ring2; 8 early taps -> first-order
+         allpass -> x, out = x g0; 8-line FDN (one-pole lowpass + gain per
+         line) fed 0.05 x, its sum -> 4 comb-allpass sections -> out += y g1.
+         Channel 1 is the same mono stream one block on, its state discarded.
+         ~96-98% of the 8 instances' calls are silent with empty memory.
+       - Native arithmetic is the SPU's (rv::: truncation, exact two-sum for
+         fused ops, no denormals, zero results +0): reverb, filter and para
+         EQ are bit-exact; the rest within ~1e-6.
+       - Result: the mixer's interpreted work fell from ~14M to ~0.9M SPU
+         steps/s; the mixer thread from ~97% to ~65% of a core. What remains
+         is its own DMA/mixing (mfc_for, memcpy), the native DSP (the exact
+         arithmetic costs; a plain-float path would be cheaper) and waits.
+       - Tools: HDFURY_MSDSP_PROF (wall time per window/entry), _LOG, _ONLY,
+         _DUMP, _LEVELDUMP, _LSDUMP.
+       - A-B-B-A in one sitting (mixer thread / total CPU / race fps):
+         interpreted 93.0% / 454% / 30.7 and 86.6% / 476% / 26.2; native
+         54.8% / 451% / 27.2 and 55.2% / 455% / 26.3. ~35 points off the
+         mixer; the total hardly moves (other threads spin into the slack)
+         and fps is unchanged while throttled.
+       - Seen twice in ~25 runs (with and without native audio): boot stuck
+         on the Autosave Information screen with its spinner; a rerun is
+         fine. Not yet investigated.
      - Fixed: white ship shadows, a native-Edge bug (from PR #16). Ship
        shadows are a re-draw of the track under each ship without the sun
        (lightmap + vertex light only), blended in where the ship's depth map
