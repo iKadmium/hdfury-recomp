@@ -18,6 +18,7 @@
  */
 #include <algorithm>
 #include <chrono>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -129,6 +130,31 @@ inline void vmf_put(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); uint8
 
 bool g_commit_state = false;   /* native mode: write the instance block back, as the plugin's PUT does */
 
+/* SPU single-precision arithmetic (Cell BE SPU ISA section 9): truncation
+ * toward zero, no denormals (an exponent-0 word is zero), any zero result +0. */
+namespace rv {
+/* An SPU zero (biased exponent 0, whatever the fraction) is +0. */
+inline float fz(float f) { uint32_t v; memcpy(&v, &f, 4); return (v & 0x7F800000u) == 0 ? 0.0f : f; }
+/* Truncate s + err (s the double-rounded sum, err its exact error) to single
+ * precision: toward zero, a result below 2^-126 or zero is +0. */
+inline float pack(double s, double err)
+{
+    if (s == 0.0) { s = err; err = 0.0; }
+    uint64_t q; memcpy(&q, &s, 8);
+    if ((q & 0x1FFFFFFFull) == 0 && err != 0.0 && ((err < 0.0) != (s < 0.0))) q -= 1;
+    q &= ~0x1FFFFFFFull;
+    double t; memcpy(&t, &q, 8);
+    if (std::fabs(t) < 1.1754943508222875e-38) return 0.0f;
+    if (std::fabs(t) > (double)FLT_MAX) return t < 0 ? -FLT_MAX : FLT_MAX;
+    return (float)t;
+}
+inline float sum2(double x, double y) { const double s = x + y, bb = s - x; return pack(s, (x - (s - bb)) + (y - bb)); }
+inline float mul(float a, float b) { return pack((double)fz(a) * fz(b), 0.0); }
+inline float add(float a, float b) { return sum2(fz(a), fz(b)); }
+inline float fma(float a, float b, float c) { return sum2((double)fz(a) * fz(b), fz(c)); }       /* a*b + c */
+inline float fnms(float a, float b, float c) { return sum2(-((double)fz(a) * fz(b)), fz(c)); }    /* c - a*b */
+}  // namespace rv
+
 /* The biquad core shared by the filter and parametric EQ plugins (the same SPU
  * routine in both): a direct-form-I biquad, slot k of a 384-byte instance block
  * in main memory: b0, b1, b2 at +12k, feedback c1, c2 (already negated) at
@@ -147,8 +173,8 @@ void biquad_core(const float* in, float* out, uint32_t blk, uint32_t k, uint32_t
         /* The plugin's fused order: v = fma(x2, b2, fma(x1, b1, x*b0)),
          * y = fma(c2, y2, fma(c1, y1, v)). Near-Nyquist poles amplify any
          * rounding difference, so keep the order. */
-        const float v = fmaf(x2, b2, fmaf(x1, b1, x * b0));
-        const float y = fmaf(c2, y2, fmaf(c1, y1, v));
+        const float v = rv::fma(x2, b2, rv::fma(x1, b1, rv::mul(x, b0)));
+        const float y = rv::fma(c2, y2, rv::fma(c1, y1, v));
         x2 = x1; x1 = x; y2 = y1; y1 = y;
         out[i] = y;
         if (i == n - 1) { sx1 = x1; sx2 = x2; sy1 = y1; sy2 = y2; }
@@ -283,14 +309,14 @@ void mcomp_level(const spu_context* c, uint32_t in, uint32_t params, uint32_t mc
              * labels -- bins 16k+8..16k+15 count as 16k+16..16k+23. */
             const uint32_t step = i >> 5, q = (i >> 2) & 7;
             const int32_t bin = (int32_t)((step == 0 || q < 4 ? 16 * step + 2 * q : 16 * step + 16 + 2 * (q - 4)) + ((i >> 1) & 1));
-            if (bin >= lo && bin <= hi) acc[i & 3] = fmaf(x * x, 3.0f, acc[i & 3]);
+            if (bin >= lo && bin <= hi) acc[i & 3] = rv::fma(rv::mul(x, x), 3.0f, acc[i & 3]);
         }
         level = sqrtf(((acc[0] + acc[2]) + (acc[1] + acc[3])) / 262144.0f);
         *n_out = 1024;
     } else {
         const uint32_t count = ls32(c, mctx + 44) & ~3u;
         float acc[16] = {};
-        for (uint32_t i = 0; i < count; i++) { const float x = lsf(c, in + 4 * i); out[i] = x; acc[i & 15] = fmaf(x, x, acc[i & 15]); }
+        for (uint32_t i = 0; i < count; i++) { const float x = lsf(c, in + 4 * i); out[i] = x; acc[i & 15] = rv::fma(x, x, acc[i & 15]); }
         float lane[4];
         for (int l = 0; l < 4; l++) lane[l] = (acc[l] + acc[4 + l]) + (acc[8 + l] + acc[12 + l]);
         level = count ? sqrtf(((lane[0] + lane[2]) + (lane[1] + lane[3])) / (float)count) : 0.0f;
@@ -432,6 +458,15 @@ void capture_before(const spu_context* c)
     if (g_cap_skip > 0) { g_cap_skip--; return; }
     int32_t idx = (int32_t)ls32(c, r[4]); if (idx == -1) idx = 0;
     const uint32_t ea = ls32(c, r[2]) + kI3dl2Inst * (uint32_t)idx;
+    /* Start at an audible call, then follow that one instance. */
+    static uint32_t follow = 0;
+    if (!follow) {
+        bool loud = false;
+        for (uint32_t i = 0; i < 1024 && !loud; i++) if (ls32(c, r[0] + 4 * i) & 0x7FFFFFFFu) loud = true;
+        if (!loud) return;
+        follow = ea;
+    }
+    if (ea != follow) return;
     char path[512]; snprintf(path, sizeof path, "%s/cap_%03d.bin", g_cap_dir.c_str(), g_cap_seq++);
     FILE* f = fopen(path, "wb");
     if (!f) { g_cap_left = 0; return; }
@@ -483,9 +518,143 @@ void rvb_advance(uint32_t ea, uint32_t n)
     for (uint32_t a : kRvbAllpass) { const uint32_t l = vm32(ea + a + 4); if (l > 1) vm32_put(ea + a, (vm32(ea + a) + n - 1) % (l - 1) + 1); }
 }
 
-struct RvbPending { int active = 0; uint32_t ea = 0, out = 0, count = 0; std::vector<uint8_t> want; };
+
+/* I3DL2 reverb, the full call (audible input). Reverse-engineered from the
+ * plugin and checked bit-exact against captured calls: per channel c (the
+ * planar buffer runs as one mono stream, block c continuing from block c-1,
+ * state committed after channel 0 only, as the plugin does):
+ *  1. the input block goes into ring1 at pos1 + D (header word 3); the block
+ *     at pos1 (D samples old) is read back and run through two biquads
+ *     (header words 32.. and 44..: b0 b1 b2 a0 a1 a2 x1 x2 y1 y2);
+ *  2. that goes into ring2 at pos2; eight taps behind it (delays at words
+ *     8..15, gains 16..23) are summed and run through a first-order allpass
+ *     (words 24..29) -> x; the output starts as x * word 0;
+ *  3. an 8-line FDN (header at +0x13CE0: positions, lengths, input weights,
+ *     a one-pole lowpass with an extra previous-output term, and a gain per
+ *     line; lines at +0x13E00, 2048-float slots) is fed 0.05 x; its late sum
+ *     is stored at +0x26400 and run through four "allpasses"
+ *     (w = x + k w[-D], y = w[-D] - k x; +0x23E00..) and mixed into the
+ *     output with gain word 1.
+ * Arithmetic is the SPU's: single precision, fused multiply-add, rounded
+ * toward zero, denormals flushed. A nonzero header word 6 (a rotation that
+ * also enables a cross-instance coupling path) is left to the plugin. */
+namespace rv {
+inline uint32_t u(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+inline void setu(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+inline float f(const uint8_t* p) { const uint32_t v = u(p); float x; memcpy(&x, &v, 4); return x; }
+inline void setf(uint8_t* p, float x) { uint32_t v; memcpy(&v, &x, 4); setu(p, v); }
+inline uint32_t bits(float x) { uint32_t v; memcpy(&v, &x, 4); return v; }
+
+constexpr uint32_t L1 = 14912, L2 = 5312, R2 = 0xE0, R1 = 0x53E0, FH = 0x13CE0, LN = 0x13E00, AP = 0x23E00, LATE = 0x26400;
+constexpr uint32_t kApSec[4] = { 0, 0x980, 0x1300, 0x1C80 };
+
+/* inst: the 0x27400-byte instance (big-endian); in: count raw input words;
+ * out: count floats. Returns false (nothing touched) when not supported. */
+bool process(uint8_t* inst, const uint32_t* in, float* out, uint32_t count)
+{
+    const uint32_t nch = count > 1023 ? 2 : 1, n = count > 1023 ? 512 : count;
+    uint32_t H[56];
+    for (int i = 0; i < 56; i++) H[i] = u(inst + 4 * i);
+    auto Hf = [&](int i) { float x; memcpy(&x, &H[i], 4); return x; };
+    auto Hset = [&](int i, float x) { memcpy(&H[i], &x, 4); };
+    if (Hf(6) != 0.0f) return false;
+    const int32_t pos1 = (int32_t)H[2], D = (int32_t)H[3], pos2 = (int32_t)H[4];
+    if (pos1 < 0 || pos2 < 0 || D < 0 || n > 512) return false;
+    int32_t taps[8]; for (int k = 0; k < 8; k++) taps[k] = (int32_t)H[8 + k];
+    static thread_local std::vector<float> lines;   /* 8 x 512 */
+    lines.resize(8 * 512);
+    float r[512], x[512], late[512], y[512];
+    uint8_t ap[9728];
+    for (uint32_t c = 0; c < nch; c++) {
+        const uint32_t p1 = (uint32_t)(pos1 + (int32_t)(c * n)) % L1, p2 = (uint32_t)(pos2 + (int32_t)(c * n)) % L2;
+        for (uint32_t i = 0; i < n; i++) setu(inst + R1 + 4 * ((p1 + (uint32_t)D + i) % L1), in[c * n + i]);
+        for (uint32_t i = 0; i < n; i++) r[i] = f(inst + R1 + 4 * ((p1 + i) % L1));
+        for (int base : { 32, 44 }) {
+            const float b0 = Hf(base), b1 = Hf(base + 1), b2 = Hf(base + 2), a1 = Hf(base + 4), a2 = Hf(base + 5);
+            float x1 = Hf(base + 6), x2 = Hf(base + 7), y1 = Hf(base + 8), y2 = Hf(base + 9);
+            for (uint32_t i = 0; i < n; i++) {
+                const float v = r[i];
+                const float t = fma(x2, b2, fma(x1, b1, mul(v, b0)));
+                const float o = fma(a2, y2, fma(a1, y1, t));
+                x2 = x1; x1 = v; y2 = y1; y1 = o; r[i] = o;
+            }
+            Hset(base + 6, x1); Hset(base + 7, x2); Hset(base + 8, y1); Hset(base + 9, y2);
+        }
+        for (uint32_t i = 0; i < n; i++) setf(inst + R2 + 4 * ((p2 + i) % L2), r[i]);
+        float g[8]; for (int k = 0; k < 8; k++) g[k] = Hf(16 + k);
+        const float c0 = Hf(24), c1 = Hf(25), cf = Hf(27), h0 = Hf(0);
+        float xp = Hf(28), yp = Hf(29);
+        for (uint32_t i = 0; i < n; i++) {
+            float t[8];
+            for (int k = 0; k < 8; k++) t[k] = f(inst + R2 + 4 * ((p2 + i + L2 * 2 - (uint32_t)taps[k]) % L2));
+            const float er = add(add(fma(t[0], g[0], mul(t[1], g[1])), fma(t[2], g[2], mul(t[3], g[3]))),
+                                 add(fma(t[4], g[4], mul(t[5], g[5])), fma(t[6], g[6], mul(t[7], g[7]))));
+            const float o = fma(yp, cf, fma(xp, c1, mul(er, c0)));
+            xp = er; yp = o; x[i] = o; out[c * n + i] = mul(o, h0);
+        }
+        Hset(28, xp); Hset(29, yp);
+        /* FDN (its header re-read per channel, as the plugin re-fetches it) */
+        uint32_t pos[8], ln[8]; float w[8], lp[8], b[8], a[8], gk[8], op[8], e[8];
+        for (int k = 0; k < 8; k++) {
+            const uint8_t* h = inst + FH;
+            pos[k] = u(h + 0x20 + 4 * k); ln[k] = u(h + 0x40 + 4 * k);
+            w[k] = f(h + 4 * k); lp[k] = f(h + 0x60 + 4 * k); b[k] = f(h + 0x80 + 4 * k); a[k] = f(h + 0xA0 + 4 * k);
+            gk[k] = f(h + 0xC0 + 4 * k); op[k] = f(h + 0xE0 + 4 * k); e[k] = f(h + 0x100 + 4 * k);
+            if (ln[k] == 0 || ln[k] > 2048) return c != 0 ? (void)0, false : false;
+        }
+        for (int k = 0; k < 8; k++)
+            for (uint32_t i = 0; i < n; i++) lines[512 * k + i] = f(inst + LN + 8192 * k + 4 * ((pos[k] + i) % ln[k]));
+        const float gin = f32bits(0x3D4CCCCCu);
+        for (uint32_t t = 0; t < n; t++) {
+            float o[8]; for (int k = 0; k < 8; k++) o[k] = lines[512 * k + t];
+            late[t] = add(add(add(o[0], o[1]), add(o[2], o[3])), add(add(o[4], o[5]), add(o[6], o[7])));
+            const float gx = mul(gin, x[t]);
+            for (int k = 0; k < 8; k++) {
+                lp[k] = fma(op[k], e[k], fma(o[k], a[k], mul(lp[k], b[k])));
+                lines[512 * k + t] = fma(lp[k], gk[k], mul(gx, w[k]));
+                op[k] = o[k];
+            }
+        }
+        if (c == 0) {
+            for (int k = 0; k < 8; k++) {
+                for (uint32_t i = 0; i < n; i++) setf(inst + LN + 8192 * k + 4 * ((pos[k] + i) % ln[k]), lines[512 * k + i]);
+                setu(inst + FH + 0x20 + 4 * k, (pos[k] + n) % ln[k]);
+                setf(inst + FH + 0x60 + 4 * k, lp[k]); setf(inst + FH + 0xE0 + 4 * k, op[k]);
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) setf(inst + LATE + 4 * (c * n + i), late[i]);
+        /* the allpass chain (re-read per channel; committed after channel 0) */
+        memcpy(ap, inst + AP, sizeof ap);
+        memcpy(y, late, sizeof(float) * n);
+        for (uint32_t so : kApSec) {
+            uint32_t p = u(ap + so); const uint32_t L = u(ap + so + 4); const float k = f(ap + so + 8);
+            if (L < 2 || so + 16 + 4 * (L - 1) > sizeof ap) return false;
+            const uint32_t nb = L - 1;
+            if (p < 1 || p > nb) return false;
+            for (uint32_t i = 0; i < n; i++) {
+                uint8_t* cell = ap + so + 16 + 4 * (p - 1);
+                const float bq = f(cell), v = y[i];
+                setf(cell, fma(bq, k, v));
+                y[i] = fnms(v, k, bq);
+                p = p % nb + 1;
+            }
+            setu(ap + so, p);
+        }
+        const float G = Hf(1);
+        for (uint32_t i = 0; i < n; i++) out[c * n + i] = fma(y[i], G, out[c * n + i]);
+        if (c == 0) {
+            memcpy(inst + AP, ap, sizeof ap);
+            H[2] = (uint32_t)(pos1 + (int32_t)n) % L1; H[4] = (uint32_t)(pos2 + (int32_t)n) % L2;
+            for (int i = 0; i < 56; i++) setu(inst + 4 * i, H[i]);
+        }
+    }
+    return true;
+}
+}  // namespace rv
+
+struct RvbPending { int active = 0; uint32_t ea = 0, out = 0, count = 0; std::vector<uint8_t> want; std::vector<float> want_out; };
 thread_local RvbPending t_rvb;
-struct RvbStat { unsigned long long calls = 0, silent = 0, ok = 0, bad = 0; } g_rvb;
+struct RvbStat { unsigned long long calls = 0, silent = 0, ok = 0, bad = 0, full = 0, declined = 0; } g_rvb;
 std::map<uint32_t, uint32_t> g_rvb_quiet;   /* instance ea -> fast calls since the last full check */
 
 void rvb_report()
@@ -494,7 +663,7 @@ void rvb_report()
     const auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::seconds(10)) return;
     last = now;
-    fprintf(stderr, "[msdsp] reverb: %llu calls, %llu silent%s", g_rvb.calls, g_rvb.silent, g_mode == 1 ? "" : "\n");
+    fprintf(stderr, "[msdsp] reverb: %llu calls, %llu silent, %llu audible native, %llu left to the plugin%s", g_rvb.calls, g_rvb.silent, g_rvb.full, g_rvb.declined, g_mode == 1 ? "" : "\n");
     if (g_mode == 1) fprintf(stderr, " (shadow: %llu match, %llu differ)" "\n", g_rvb.ok, g_rvb.bad);
 }
 
@@ -503,7 +672,8 @@ void rvb_shadow_check(const spu_context* c)
     if (!t_rvb.active) return;
     t_rvb.active = 0;
     bool same = memcmp(vm_base + t_rvb.ea, t_rvb.want.data(), kI3dl2Inst) == 0;
-    for (uint32_t i = 0; same && i < t_rvb.count; i++) if (ls32(c, t_rvb.out + 4 * i) & 0x7FFFFFFFu) same = false;
+    if (t_rvb.want_out.empty()) { for (uint32_t i = 0; same && i < t_rvb.count; i++) if (ls32(c, t_rvb.out + 4 * i) & 0x7FFFFFFFu) same = false; }
+    else for (uint32_t i = 0; same && i < t_rvb.count; i++) if (ls32(c, t_rvb.out + 4 * i) != rv::bits(t_rvb.want_out[i])) same = false;
     std::lock_guard<std::mutex> lock(g_stat_mu);
     if (same) g_rvb.ok++;
     else if (g_rvb.bad++ < 12) {
@@ -534,11 +704,11 @@ int rvb_hook(spu_context* ctx)
     {
         std::lock_guard<std::mutex> lock(g_stat_mu);
         g_rvb.calls++;
-        if (!silent) { g_rvb_quiet.erase(ea); rvb_report(); return 0; }
+        if (!silent) { g_rvb_quiet.erase(ea); rvb_report(); goto audible; }
         auto it = g_rvb_quiet.find(ea);
         const bool trusted = g_mode == 2 && it != g_rvb_quiet.end() && it->second < 64;
         if (!trusted) {
-            if (!rvb_memory_silent(ea)) { g_rvb_quiet.erase(ea); rvb_report(); return 0; }
+            if (!rvb_memory_silent(ea)) { g_rvb_quiet.erase(ea); rvb_report(); goto audible; }
             g_rvb_quiet[ea] = 0;
         } else it->second++;
         g_rvb.silent++;
@@ -551,10 +721,33 @@ int rvb_hook(spu_context* ctx)
         rvb_advance(ea, n);
         t_rvb.want.assign(vm_base + ea, vm_base + ea + kI3dl2Inst);
         memcpy(vm_base + ea, save.data(), kI3dl2Inst);
-        t_rvb.active = 1; t_rvb.ea = ea; t_rvb.out = out; t_rvb.count = count;
+        t_rvb.active = 1; t_rvb.ea = ea; t_rvb.out = out; t_rvb.count = count; t_rvb.want_out.clear();
         return 0;
     }
     rvb_advance(ea, n);
+    goto done;
+audible:
+    {
+        static thread_local std::vector<uint32_t> inw; static thread_local std::vector<float> o;
+        inw.resize(count); o.resize(count);
+        for (uint32_t i = 0; i < count; i++) inw[i] = ls32(ctx, in + 4 * i);
+        if (g_mode == 1) {
+            t_rvb.want.assign(vm_base + ea, vm_base + ea + kI3dl2Inst);
+            const bool ok = rv::process(t_rvb.want.data(), inw.data(), o.data(), count);
+            std::lock_guard<std::mutex> lock(g_stat_mu);
+            if (!ok) { g_rvb.declined++; return 0; }
+            g_rvb.full++;
+            t_rvb.want_out = o; t_rvb.active = 1; t_rvb.ea = ea; t_rvb.out = out; t_rvb.count = count;
+            return 0;
+        }
+        if (!rv::process(vm_base + ea, inw.data(), o.data(), count)) { std::lock_guard<std::mutex> lock(g_stat_mu); g_rvb.declined++; return 0; }
+        { std::lock_guard<std::mutex> lock(g_stat_mu); g_rvb.full++; }
+        for (uint32_t i = 0; i < count; i++) lsf_put(ctx, out + 4 * i, o[i]);
+        for (int k = 0; k < 4; k++) ctx->gpr[3]._u32[k] = 0;
+        ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+        return 1;
+    }
+done:
     for (uint32_t i = 0; i < count; i++) lsf_put(ctx, out + 4 * i, 0.0f);
     for (int k = 0; k < 4; k++) ctx->gpr[3]._u32[k] = 0;
     ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
@@ -571,16 +764,8 @@ int rvb_hook(spu_context* ctx)
  * (word at +2620 zero, flag byte at +2612 + descriptor word 4 zero) and
  * otherwise prints and skips; a call that would take such a path, or the
  * no-bus path, is left to the plugin whole. */
-/* The SPU's single-precision a*b + c: fused, rounded toward zero. (The
- * product is exact in double; the sum's double rounding can differ from a
- * true fused truncation only in vanishingly rare ties.) */
-inline float fma_rz(float a, float b, float c)
-{
-    const double r = (double)a * (double)b + (double)c;
-    float f = (float)r;
-    if (fabs((double)f) > fabs(r)) f = nextafterf(f, 0.0f);
-    return f;
-}
+/* The SPU's single-precision a*b + c (fused, toward zero; see rv::). */
+inline float fma_rz(float a, float b, float c) { return rv::fma(a, b, c); }
 
 constexpr uint32_t kAuxSendHdr[4] = { 0x43643C02u, 0x42D48882u, 0x4344C902u, 0x4362A582u };
 struct AuxSend { uint32_t slot_ea; float level; };
