@@ -688,6 +688,14 @@ int main(int argc, char** argv)
      * one frame in 16 sampled at 100+ fps was corrupted, none in 40 paced.
      * PS3RECOMP_GCM_FLIP_PACING=beat restores the old behaviour. */
     if (!getenv("PS3RECOMP_GCM_FLIP_PACING")) set_env("PS3RECOMP_GCM_FLIP_PACING", "adaptive");
+    /* Zero-copy vertices (patch 0021) off until they are safe. The RSX thread
+     * writes the game's labels when it records draws, but the host GPU runs
+     * them a frame or more later; a vertex buffer read in place can be
+     * rewritten by the game in between (it was told the RSX is done with it).
+     * Copies snapshot the data at record time. The menus rebuild UI geometry
+     * every frame and showed it worst (spiky streaks on ship select, at
+     * slowdowns most). PS3RECOMP_VK_ZERO_COPY=1 turns it back on. */
+    if (!getenv("PS3RECOMP_VK_ZERO_COPY")) set_env("PS3RECOMP_VK_ZERO_COPY", "0");
     /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
      * every draw, clear and texture upload was its own submission followed by
      * a wait for the GPU: in the race the game waited on the RSX, which waited

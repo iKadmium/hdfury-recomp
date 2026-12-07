@@ -631,6 +631,15 @@ to **02.51**) into native executables, built on
        race window started early and is left out).
      - Next on the RSX thread: vk_raw_copy (now ~22%), FIFO parsing (~16%),
        texture hashing (~13%), fragment-program reads and hashes (~14%).
+     - Zero-copy vertices are OFF by default (main.cpp sets
+       PS3RECOMP_VK_ZERO_COPY=0; =1 re-enables): read in place, a vertex
+       buffer can be rewritten by the game after the RSX thread has written
+       the label saying it is done with it but before the host GPU has run
+       the draw (a frame or more later). The menus rebuild UI geometry every
+       frame and showed it worst (spiky streaks on ship select, especially at
+       slowdowns); a few times in races. To bring it back safely: zero-copy
+       only buffers the runtime's write-watch shows unwritten across several
+       frames (static meshes); copy dynamic ones through a per-frame ring.
      - Done (patch 0021): zero-copy vertices. With VK_EXT_external_memory_host
        (the instance now asks for Vulkan 1.1) each RSX IO mapping is imported
        once as a vertex buffer, and a raw binding inside one is bound in
