@@ -736,6 +736,13 @@ to **02.51**) into native executables, built on
        - The SPURS workers (~320% by cycles in a race) are now mostly real
          job work: Edge geometry, a bitmap job (jobmod_6a9bbdb29c7f, LS
          0x5820: XOR bits from a value list into a bitmap) and DMA.
+       - SPURS admission accounting (SPURS_ADMIT_STATS=<s>, patch 0024): in
+         a race the Wws job manager (one policy module for every workload)
+         runs ~2.2 cores. EdgeGeom (wid 2+3) 34k runs/s at ~22 us each, ~1.1
+         native Edge jobs per run: ~0.77 core of pure dispatch (the native
+         job itself is tiny). Then RayMesh 42%, LiveRcsBlackBox 30% (3.9 ms
+         runs), LightProbes 27%, MaintParticles 14%, LibMP3 12.5%, Trails and
+         SweepVolume ~9%. Plus ~42k worker wakes/s that find nothing.
        - Tools: HDFURY_THREAD_CPU also reports cycles (QueryThreadCycleTime;
          GetThreadTimes is tick-charged); HDFURY_THREAD_RIP unwinds samples
          into system DLLs to their caller in the exe ([thread-caller]) and
