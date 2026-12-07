@@ -523,6 +523,7 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                 const uintptr_t base = (uintptr_t)self;
                 std::map<unsigned long long, unsigned> hist;
                 std::map<std::string, unsigned> mods;   /* samples outside the exe, by module */
+                std::map<std::string, unsigned> modrva; /* ... and by module offset */
                 for (int k = 0; k < 2000; k++) {
                     DWORD64 rip = 0;
                     if (SuspendThread(th) != (DWORD)-1) {
@@ -540,6 +541,7 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                             if (m) GetModuleFileNameA(m, path, sizeof path);
                             const char* slash = strrchr(path, '\\');
                             mods[slash ? slash + 1 : path]++;
+                            if (m) modrva[std::string(slash ? slash + 1 : path) + " " + std::to_string((unsigned long long)(rip - (uintptr_t)m))]++;
                         }
                     }
                     Sleep(1);
@@ -547,6 +549,7 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                 CloseHandle(th);
                 fprintf(stderr, "[thread-rip] tid %lu (%s):\n", (unsigned long)pick->tid, pick->name.empty() ? "unnamed" : pick->name.c_str());
                 for (auto& kv : mods) fprintf(stderr, "[thread-mod] %-28s %u\n", kv.first.c_str(), kv.second);
+                for (auto& kv : modrva) if (kv.second >= 3) fprintf(stderr, "[thread-modrva] %s %u\n", kv.first.c_str(), kv.second);
                 for (auto& kv : hist) if (kv.second >= 3) fprintf(stderr, "[thread-rip] %llx %u\n", kv.first, kv.second);
             }
         }
