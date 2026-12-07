@@ -636,6 +636,13 @@ int main(int argc, char** argv)
      * hole, the PPU waited for a reference value behind it, and the game froze.
      * (The game runs that race flawlessly on RPCS3-based emulators.) */
     if (!getenv("SPURS_IDLE_PROBE")) set_env("SPURS_IDLE_PROBE", "0");
+    /* Sub-millisecond usleeps wait on a high-resolution timer instead of
+     * spinning to their deadline (ps3recomp's PS3_USLEEP_WAIT_US, opt-in
+     * upstream). LoadingScreenThread polls with 30 us sleeps all race long
+     * (~14k a second) and Audio MS Update with ~800 us ones; spinning kept a
+     * core busy for nothing. A-B-B-A x2: race CPU ~45 points lower, the audio
+     * thread 9% -> 3%, race fps and load time unchanged. 0 restores the spin. */
+    if (!getenv("PS3_USLEEP_WAIT_US")) set_env("PS3_USLEEP_WAIT_US", "20");
     /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
      * every draw, clear and texture upload was its own submission followed by
      * a wait for the GPU: in the race the game waited on the RSX, which waited
