@@ -747,7 +747,7 @@ to **02.51**) into native executables, built on
          inputs 2.0, to entry 2.7, job 4.0, then ~9 us from the job manager's
          exit-to-kernel (LS 0x9C0, after every job) to its next list GET: the
          runtime ended the policy-module run there and the worker slept until
-         the coordinator re-admitted. Patch 0025 (PS3RECOMP_SPURS_SELF_ADMIT,
+         the coordinator re-admitted. Patch 0024 (with the stats; PS3RECOMP_SPURS_SELF_ADMIT,
          default on): the exiting worker makes the coordinator's admission
          decision for its own slot at once (same rules, shared cursor), as the
          kernel does on the SPU. A-B-B-A: idle worker wakes ~39k/20k/s ->
