@@ -680,6 +680,14 @@ int main(int argc, char** argv)
      * A-B-B-A x2: race CPU ~35-45 points lower (SPURS workers ~360% -> ~320%
      * by cycles), fps unchanged. 0 turns it off. */
     if (!getenv("SPU_MFC_LOOKUP_CACHE")) set_env("SPU_MFC_LOOKUP_CACHE", "1");
+    /* Flips complete no more often than 60 Hz (ps3recomp's adaptive pacing,
+     * opt-in upstream). By default the present thread completes a flip on
+     * every display refresh, so on a 120 Hz screen the game ran up to 120
+     * game frames a second -- and its logic is tied to frames, so it ran fast.
+     * With SPURS self-admission the race can exceed 60 in places; uncapped,
+     * one frame in 16 sampled at 100+ fps was corrupted, none in 40 paced.
+     * PS3RECOMP_GCM_FLIP_PACING=beat restores the old behaviour. */
+    if (!getenv("PS3RECOMP_GCM_FLIP_PACING")) set_env("PS3RECOMP_GCM_FLIP_PACING", "adaptive");
     /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
      * every draw, clear and texture upload was its own submission followed by
      * a wait for the GPU: in the race the game waited on the RSX, which waited
