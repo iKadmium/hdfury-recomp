@@ -718,6 +718,29 @@ to **02.51**) into native executables, built on
        - Seen twice in ~25 runs (with and without native audio): boot stuck
          on the Autosave Information screen with its spinner; a rerun is
          fine. Not yet investigated.
+     - Waits and idling (branch perf/main-thread):
+       - sys_lwcond_wait was a 1 ms poll with no-op signals; it now blocks on
+         a host condition variable that signal/signal_all/signal_to wake
+         (local patch 0023; PS3RECOMP_LWCOND_POLL=1 restores the poll). Boot
+         to race loaded 111/117 s -> 40/43 s; race unchanged.
+       - Cool laptop: the race runs ~47-61 fps with no thread saturated (the
+         main thread sleeps in sys_lwcond_wait much of the time); throttled,
+         everything is busy at ~30 fps. "Main thread at 100%" was mostly the
+         throttled state.
+       - Defaults set in main.cpp: PS3_USLEEP_WAIT_US=20 (LoadingScreenThread
+         polls with 30 us sleeps ~14k/s all race, Audio MS Update with
+         ~800 us ones; the spins cost ~45 points of race CPU) and
+         SPU_MFC_LOOKUP_CACHE=1 (every MFC channel access took a process-wide
+         SRW lock to find its engine; ~35-45 points). Race fps unchanged.
+       - Not adopted: PS3RECOMP_SPURS_WORKER_WAKE=1 (no measurable change).
+       - The SPURS workers (~320% by cycles in a race) are now mostly real
+         job work: Edge geometry, a bitmap job (jobmod_6a9bbdb29c7f, LS
+         0x5820: XOR bits from a value list into a bitmap) and DMA.
+       - Tools: HDFURY_THREAD_CPU also reports cycles (QueryThreadCycleTime;
+         GetThreadTimes is tick-charged); HDFURY_THREAD_RIP unwinds samples
+         into system DLLs to their caller in the exe ([thread-caller]) and
+         prints module offsets ([thread-modrva]; resolve with
+         out/raw/pexp.py against a copy of the DLL).
      - Fixed: white ship shadows, a native-Edge bug (from PR #16). Ship
        shadows are a re-draw of the track under each ship without the sun
        (lightmap + vertex light only), blended in where the ship's depth map
