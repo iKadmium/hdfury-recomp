@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include <chrono>
 #include <cstdio>
+#include <string>
 
 #include "spu_context.h"
 
@@ -46,6 +47,36 @@ int stub_kind(const spu_context* c)
     return w0 == 0x20FF3800u ? 1 : 2;
 }
 
+
+/* HDFURY_JM_LSDUMP=<prefix>,<count> (diagnostic): at the job manager's call
+ * into an Edge job (LS 0x4030, Edge's header at 0x4000), save the local store
+ * and the registers to <prefix>_<k>.bin, for <count> jobs spread 1 s apart. */
+void jm_lsdump(const spu_context* ctx)
+{
+    static int left = -1; static std::string prefix; static int k = 0;
+    static std::chrono::steady_clock::time_point last;
+    if (left < 0) {
+        left = 0;
+        if (const char* e = getenv("HDFURY_JM_LSDUMP")) {
+            std::string s(e); const size_t c = s.find(',');
+            if (c != std::string::npos) { prefix = s.substr(0, c); left = atoi(s.c_str() + c + 1); }
+        }
+    }
+    if (left <= 0 || ctx->pc != 0x4030) return;
+    if (ls32(ctx, 0x4000) != 0x42FA3C02u || ls32(ctx, 0x4004) != 0x43CFDC82u) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (k && now - last < std::chrono::seconds(1)) return;
+    last = now;
+    char path[512]; snprintf(path, sizeof path, "%s_%d.bin", prefix.c_str(), k++);
+    if (FILE* f = fopen(path, "wb")) {
+        fwrite(ctx->ls, 1, SPU_LS_SIZE, f);
+        for (int r = 0; r < 128; r++) for (int w = 0; w < 4; w++) { uint32_t v = ctx->gpr[r]._u32[w]; fwrite(&v, 4, 1, f); }
+        fclose(f);
+        fprintf(stderr, "[jm-native] dumped an Edge job entry -> %s" "\n", path);
+    }
+    left--;
+}
+
 int g_on = -1;
 unsigned long long g_done = 0;
 }  // namespace
@@ -55,6 +86,7 @@ unsigned long long g_done = 0;
 extern "C" int hdfury_jm_hook(spu_context* ctx)
 {
     if (g_on < 0) { const char* e = getenv("HDFURY_JM_NATIVE"); g_on = !(e && *e == '0'); }
+    if (ctx->image_id == kJmImage) jm_lsdump(ctx);
     if (!g_on || ctx->image_id != kJmImage || ctx->pc != kStub) return 0;
     const int kind = stub_kind(ctx);
     if (!kind) return 0;
