@@ -455,23 +455,29 @@ extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/syst
 
 #ifdef _WIN32
 #include <tlhelp32.h>
+#include <intrin.h>
 #include <map>
 #include <vector>
 #include <algorithm>
 #include <string>
 /* HDFURY_THREAD_CPU=<seconds>: every <seconds>, the busiest threads of this
  * process by CPU time over the interval, with their names. Reads thread times
- * only (nothing is suspended), so it does not disturb the game. */
+ * only (nothing is suspended), so it does not disturb the game. Two figures:
+ * GetThreadTimes (charged per clock tick: a thread that runs in short bursts
+ * many times a second can be over- or under-charged a lot) and, in brackets,
+ * QueryThreadCycleTime against the TSC (cycles actually run). */
 static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
 {
     const int secs = atoi((const char*)arg) > 0 ? atoi((const char*)arg) : 10;
-    std::map<DWORD, unsigned long long> prev;
+    std::map<DWORD, unsigned long long> prev, prevc;
+    unsigned long long tsc0 = __rdtsc();
     const DWORD pid = GetCurrentProcessId();
     for (;;) {
         Sleep((DWORD)secs * 1000u);
-        struct Row { double pct; DWORD tid; std::string name; };
+        struct Row { double pct, cyc; DWORD tid; std::string name; };
         std::vector<Row> rows;
-        std::map<DWORD, unsigned long long> now;
+        std::map<DWORD, unsigned long long> now, nowc;
+        const unsigned long long tsc1 = __rdtsc(), dtsc = tsc1 - tsc0; tsc0 = tsc1;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) continue;
         THREADENTRY32 te; te.dwSize = sizeof te;
@@ -485,6 +491,9 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                     ((unsigned long long)k.dwHighDateTime << 32 | k.dwLowDateTime) +
                     ((unsigned long long)u.dwHighDateTime << 32 | u.dwLowDateTime);
                 now[te.th32ThreadID] = t;
+                ULONG64 cy = 0; QueryThreadCycleTime(h, &cy); nowc[te.th32ThreadID] = cy;
+                auto itc = prevc.find(te.th32ThreadID);
+                const double cyc = itc != prevc.end() && cy > itc->second && dtsc ? 100.0 * (double)(cy - itc->second) / (double)dtsc : 0.0;
                 auto it = prev.find(te.th32ThreadID);
                 if (it != prev.end() && t > it->second) {
                     std::string name;
@@ -493,20 +502,20 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                         for (PWSTR q = w; *q && name.size() < 40; q++) name += (char)(*q < 128 ? *q : '?');
                         LocalFree(w);
                     }
-                    rows.push_back({100.0 * (double)(t - it->second) / ((double)secs * 1e7), te.th32ThreadID, name});
+                    rows.push_back({100.0 * (double)(t - it->second) / ((double)secs * 1e7), cyc, te.th32ThreadID, name});
                 }
             }
             CloseHandle(h);
         }
         CloseHandle(snap);
-        prev.swap(now);
+        prev.swap(now); prevc.swap(nowc);
         std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.pct > b.pct; });
-        double total = 0; for (auto& r : rows) total += r.pct;
-        fprintf(stderr, "[thread-cpu] %ds: total %.0f%% of one core\n", secs, total);
+        double total = 0, totalc = 0; for (auto& r : rows) { total += r.pct; totalc += r.cyc; }
+        fprintf(stderr, "[thread-cpu] %ds: total %.0f%% of one core (cycles %.0f%%)\n", secs, total, totalc);
         for (size_t i = 0; i < rows.size() && i < 14; i++)
             if (rows[i].pct >= 1.0)
-                fprintf(stderr, "[thread-cpu]   %5.1f%%  tid %-6lu %s\n", rows[i].pct, (unsigned long)rows[i].tid,
-                        rows[i].name.empty() ? "(unnamed)" : rows[i].name.c_str());
+                fprintf(stderr, "[thread-cpu]   %5.1f%%  tid %-6lu %s  (cycles %.1f%%)\n", rows[i].pct, (unsigned long)rows[i].tid,
+                        rows[i].name.empty() ? "(unnamed)" : rows[i].name.c_str(), rows[i].cyc);
         /* HDFURY_THREAD_RIP=1: also sample the busiest thread that is not a
          * guest PPU/SPU thread (the RSX side), ~2000 times, and print its host
          * RIPs as RVAs (symbolize offline against hdfury.exe). */
@@ -523,13 +532,33 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                 const uintptr_t base = (uintptr_t)self;
                 std::map<unsigned long long, unsigned> hist;
                 std::map<std::string, unsigned> mods;   /* samples outside the exe, by module */
+                std::map<std::string, unsigned> modrva; /* ... and by module offset */
+                std::map<unsigned long long, unsigned> callers;   /* ... and by the first exe frame up the stack */
                 for (int k = 0; k < 2000; k++) {
-                    DWORD64 rip = 0;
+                    DWORD64 rip = 0, caller = 0;
                     if (SuspendThread(th) != (DWORD)-1) {
-                        CONTEXT cx; memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_CONTROL;
-                        if (GetThreadContext(th, &cx)) rip = cx.Rip;
+                        CONTEXT cx; memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_FULL;
+                        if (GetThreadContext(th, &cx)) {
+                            rip = cx.Rip;
+                            /* Unwind (the thread is suspended; its stack is ours to
+                             * read) to the first frame inside the exe. */
+                            CONTEXT u = cx;
+                            for (int f = 0; f < 24; f++) {
+                                const DWORD64 pc = u.Rip;
+                                if (pc >= base && pc < base + 0x10000000ull) { if (f) caller = pc - base; break; }
+                                DWORD64 ib = 0;
+                                PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(pc, &ib, NULL);
+                                if (!fe) { if (!u.Rsp) break; u.Rip = *(DWORD64*)u.Rsp; u.Rsp += 8; }
+                                else {
+                                    PVOID hd = NULL; DWORD64 est = 0;
+                                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, ib, pc, fe, &u, &hd, &est, NULL);
+                                }
+                                if (!u.Rip) break;
+                            }
+                        }
                         ResumeThread(th);
                     }
+                    if (caller) callers[caller]++;
                     if (rip) {
                         HMODULE m = NULL;
                         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -540,6 +569,7 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                             if (m) GetModuleFileNameA(m, path, sizeof path);
                             const char* slash = strrchr(path, '\\');
                             mods[slash ? slash + 1 : path]++;
+                            if (m) modrva[std::string(slash ? slash + 1 : path) + " " + std::to_string((unsigned long long)(rip - (uintptr_t)m))]++;
                         }
                     }
                     Sleep(1);
@@ -547,7 +577,9 @@ static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
                 CloseHandle(th);
                 fprintf(stderr, "[thread-rip] tid %lu (%s):\n", (unsigned long)pick->tid, pick->name.empty() ? "unnamed" : pick->name.c_str());
                 for (auto& kv : mods) fprintf(stderr, "[thread-mod] %-28s %u\n", kv.first.c_str(), kv.second);
+                for (auto& kv : modrva) if (kv.second >= 3) fprintf(stderr, "[thread-modrva] %s %u\n", kv.first.c_str(), kv.second);
                 for (auto& kv : hist) if (kv.second >= 3) fprintf(stderr, "[thread-rip] %llx %u\n", kv.first, kv.second);
+                for (auto& kv : callers) if (kv.second >= 3) fprintf(stderr, "[thread-caller] %llx %u\n", kv.first, kv.second);
             }
         }
         fflush(stderr);
@@ -633,6 +665,21 @@ int main(int argc, char** argv)
      * hole, the PPU waited for a reference value behind it, and the game froze.
      * (The game runs that race flawlessly on RPCS3-based emulators.) */
     if (!getenv("SPURS_IDLE_PROBE")) set_env("SPURS_IDLE_PROBE", "0");
+    /* Sub-millisecond usleeps wait on a high-resolution timer instead of
+     * spinning to their deadline (ps3recomp's PS3_USLEEP_WAIT_US, opt-in
+     * upstream). LoadingScreenThread polls with 30 us sleeps all race long
+     * (~14k a second) and Audio MS Update with ~800 us ones; spinning kept a
+     * core busy for nothing. A-B-B-A x2: race CPU ~45 points lower, the audio
+     * thread 9% -> 3%, race fps and load time unchanged. 0 restores the spin. */
+    if (!getenv("PS3_USLEEP_WAIT_US")) set_env("PS3_USLEEP_WAIT_US", "20");
+    /* Remember each host thread's last MFC engine (ps3recomp's
+     * SPU_MFC_LOOKUP_CACHE, a thread-local cache invalidated by generation,
+     * opt-in upstream). Off, every MFC channel access takes a process-wide SRW
+     * lock to find its engine; with eight SPU threads that lock's line bounced
+     * between cores and showed as a fifth of the SPURS workers' ntdll time.
+     * A-B-B-A x2: race CPU ~35-45 points lower (SPURS workers ~360% -> ~320%
+     * by cycles), fps unchanged. 0 turns it off. */
+    if (!getenv("SPU_MFC_LOOKUP_CACHE")) set_env("SPU_MFC_LOOKUP_CACHE", "1");
     /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
      * every draw, clear and texture upload was its own submission followed by
      * a wait for the GPU: in the race the game waited on the RSX, which waited

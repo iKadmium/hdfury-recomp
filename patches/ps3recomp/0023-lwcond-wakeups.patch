@@ -1,0 +1,82 @@
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 01ff75c8..7dc30877 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -17,6 +17,10 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <unordered_map>
+ /* win32_compat.h is <windows.h> on Windows (CRITICAL_SECTION for the real
+  * lwmutex exclusion) and the POSIX shims elsewhere -- Sleep, DWORD, QPC. */
+ #include "../platform/win32_compat.h"
+@@ -467,13 +471,39 @@ static void sys_lwcond_create(ppu_context* ctx)
+     ctx->gpr[3] = 0;
+ }
+ static void sys_lwcond_destroy(ppu_context* ctx)    { ctx->gpr[3] = 0; }
+-static void sys_lwcond_signal(ppu_context* ctx)     { ctx->gpr[3] = 0; }
+-static void sys_lwcond_signal_all(ppu_context* ctx) { ctx->gpr[3] = 0; }
+-static void sys_lwcond_signal_to(ppu_context* ctx)  { ctx->gpr[3] = 0; }
++/* lwcond wake-ups (hdfury-recomp local patch). A wait used to be a 1 ms poll
++ * with no-op signals, so a thread waiting on another (a main thread waiting on
++ * its job workers, say) lost a millisecond or more per wait even when the
++ * signal came at once -- on Windows Sleep(1) is often longer. Now a wait
++ * blocks on a host condition variable per lwcond, and signal / signal_all /
++ * signal_to wake it; the old poll interval stays as a timeout, so a wake-up
++ * the guest delivers some other way is no later than before. Waits still
++ * return 0 and may return early: guests loop on their predicate (the old
++ * poll returned without any signal at all). PS3RECOMP_LWCOND_POLL=1 restores
++ * the poll. */
++struct LwcWake { std::condition_variable cv; uint64_t gen = 0; };
++static std::mutex s_lwc_mu;
++static std::unordered_map<uint32_t, LwcWake*> s_lwc;
++static LwcWake* lwc_wake(uint32_t lwcond)
++{
++    LwcWake*& w = s_lwc[lwcond];   /* caller holds s_lwc_mu */
++    if (!w) w = new LwcWake;
++    return w;
++}
++static int lwc_poll(void) { static int v = -1; if (v < 0) { const char* e = getenv("PS3RECOMP_LWCOND_POLL"); v = e && *e == '1'; } return v; }
++static void lwc_signal(uint32_t lwcond)
++{
++    if (lwc_poll()) return;
++    LwcWake* w;
++    { std::lock_guard<std::mutex> lk(s_lwc_mu); w = lwc_wake(lwcond); w->gen++; }
++    w->cv.notify_all();
++}
++static void sys_lwcond_signal(ppu_context* ctx)     { lwc_signal((uint32_t)ctx->gpr[3]); ctx->gpr[3] = 0; }
++static void sys_lwcond_signal_all(ppu_context* ctx) { lwc_signal((uint32_t)ctx->gpr[3]); ctx->gpr[3] = 0; }
++static void sys_lwcond_signal_to(ppu_context* ctx)  { lwc_signal((uint32_t)ctx->gpr[3]); ctx->gpr[3] = 0; }
+ /* Now that the lwmutex is REAL, a no-op wait that keeps holding it deadlocks the
+- * signaler. Release the paired lwmutex, wait briefly, reacquire (poll-style: the
+- * guest's while(!predicate) loop re-checks; signalers stay no-ops). Handles the
+- * common single (non-recursive) hold. */
++ * signaler. Release the paired lwmutex, wait for a signal (at most the old poll
++ * interval), reacquire. Handles the common single (non-recursive) hold. */
+ static void sys_lwcond_wait(ppu_context* ctx)
+ {
+     uint32_t lwcond  = (uint32_t)ctx->gpr[3];
+@@ -482,11 +512,19 @@ static void sys_lwcond_wait(ppu_context* ctx)
+     if (sl) {
+         uint32_t own = vm_read32(lwmutex + LWM_OWNER);
+         uint32_t rc  = vm_read32(lwmutex + LWM_RECUR);
++        /* The generation is taken while the lwmutex is still held: a signaller
++         * holds it too, so a signal sent after our release cannot be missed. */
++        LwcWake* w; uint64_t gen;
++        { std::lock_guard<std::mutex> lk(s_lwc_mu); w = lwc_wake(lwcond); gen = w->gen; }
+         vm_write32(lwmutex + LWM_RECUR, 0);
+         vm_write32(lwmutex + LWM_OWNER, 0);
+         ppu_thread_note_block(ctx->thread_id);
+         lwm_release(sl);
+-        Sleep(1);
++        if (lwc_poll()) Sleep(1);
++        else {
++            std::unique_lock<std::mutex> lk(s_lwc_mu);
++            w->cv.wait_for(lk, std::chrono::milliseconds(1), [&] { return w->gen != gen; });
++        }
+         lwm_acquire(sl, 0);
+         vm_write32(lwmutex + LWM_OWNER, own);
+         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
