@@ -306,10 +306,12 @@ static void edge_repeat_put(uint32_t ea, const uint8_t* ls, uint32_t size)
 static void edge_put_observe(spu_context*, uint32_t, const uint8_t*, uint32_t);
 extern "C" void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
 extern "C" void (*volatile g_spu_get_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
+extern "C" void (*volatile g_audio_get_hook)(spu_context*, uint32_t, const uint8_t*, uint32_t);   /* audio_inventory.cpp */
 static void edge_get_observe(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
     uint32_t* r = t_get_ring[t_get_n++ & 63];
     r[0] = ea; r[1] = size; r[2] = (uint32_t)(ls - ctx->ls);
+    if (auto h = g_audio_get_hook) h(ctx, ea, ls, size);
 }
 extern "C" int hdfury_edge_phase_a(spu_context* ctx)
 {

@@ -44,12 +44,23 @@ def main() -> None:
     ap.add_argument("--entry", type=lambda x: int(x, 0), default=None,
                     help="entry point (default: --base)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--scrub-elf-magic", action="store_true",
+                    help="zero any ELF magic inside the payload (after its first 16 bytes): a code "
+                         "window that spans packed SPU ELF files would otherwise be taken for "
+                         "embedded images by the lift's scanner. Those headers are never executed.")
     args = ap.parse_args()
 
     sys.path.insert(0, args.ps3recomp_tools)
     from wrap_spu_elf import wrap  # noqa: E402
 
     blob = read_segment_bytes(open(args.elf, "rb").read(), args.vaddr, args.size)
+    if args.scrub_elf_magic:
+        b = bytearray(blob)
+        at = b.find(b"\x7fELF", 16)
+        while at >= 0:
+            b[at:at + 4] = b"\0\0\0\0"
+            at = b.find(b"\x7fELF", at + 4)
+        blob = bytes(b)
     entry = args.base if args.entry is None else args.entry
     with open(args.out, "wb") as f:
         f.write(wrap(blob, base=args.base, entry=entry))

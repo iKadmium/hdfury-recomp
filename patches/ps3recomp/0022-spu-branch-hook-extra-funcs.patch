@@ -1,0 +1,38 @@
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2692,6 +2692,12 @@
+     return 0;
+ }
+ 
++/* A port's indirect-branch hook (hdfury-recomp local patch): called with
++ * ctx->pc the masked target and r0 the return address. Nonzero means the port
++ * did the callee's work itself; the branch then returns at once, which to a
++ * lifted bisl caller is the callee returning. */
++int (*volatile g_spu_branch_hook)(spu_context*) = 0;
++
+ void spu_indirect_branch(spu_context* ctx)
+ {
+     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
+@@ -2700,6 +2706,7 @@
+      * and falls into branch-to-0. All lifted funcs live below SPU_LS_SIZE, so
+      * masking is a no-op for already-valid targets. */
+     ctx->pc &= SPU_LS_MASK;
++    { int (*h)(spu_context*) = g_spu_branch_hook; if (h && h(ctx)) return; }
+     /* Interrupt-return register restore (see spu_drain.c spu_irq_regs_save):
+      * the WWS handler's save/restore shim lives at unlifted top-of-LS, so we
+      * enforce the preserve-all-registers hardware contract here -- the first
+--- a/cmake/PS3RecompSPU.cmake
++++ b/cmake/PS3RecompSPU.cmake
+@@ -24,6 +24,12 @@
+     foreach(img IN LISTS PS3RECOMP_SPU_RETURN_ENTRIES)
+         list(APPEND command --return-entries "${img}")
+     endforeach()
++    # PS3RECOMP_SPU_EXTRA_FUNCS (hdfury-recomp local patch): IMAGE=ADDR[,ADDR...]
++    # entries, passed to build_spu_workloads --extra-funcs: code entered through
++    # a table or from another image, which function discovery cannot reach.
++    foreach(spec IN LISTS PS3RECOMP_SPU_EXTRA_FUNCS)
++        list(APPEND command --extra-funcs "${spec}")
++    endforeach()
+     foreach(input IN LISTS ARGN)
+         get_filename_component(input "${input}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+         list(APPEND command --input "${input}")
