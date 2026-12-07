@@ -1,0 +1,207 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2137,6 +2137,119 @@
+     for (u32 sn = 0; sn < si->nspus && sn < 6u; sn++) WakeAllConditionVariable(&si->slots[sn].wake);
+ }
+ 
++
++/* One admission decision for one idle slot, as the coordinator makes it
++ * (caller holds si->lock and s_workload_registry_lock). Returns 1 when a
++ * workload was admitted to the slot (slot->busy set; waking is the caller's).
++ * The cursor rotation is shared, so the coordinator and self-admitting
++ * workers stay round-robin across workloads. */
++static int spurs_try_admit_slot(struct SpursInst* si, struct SpursPmSlot* slot, u32 sn, u32 ea, u32 enabled, int kick_pass)
++{
++    const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
++    for (u32 checked = 0; checked < nwid; checked++) {
++        u32 wid = si->cursor % nwid;
++        si->cursor = (wid + 1) % nwid;
++        if (!(enabled & (0x80000000u >> wid)) ||
++            vm_read8(ea + wkl_state_off(wid)) != 2 ||
++            !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
++            continue;
++        if (!vm_read8(ea + wkl_info_off(wid) + 0x18 + sn))
++            continue; /* priority zero makes this physical lane ineligible */
++        u32 maxcont = wkl_count_get(ea, SPURS_WKL_MAXCONT, wid, si->is2);
++        if (!maxcont || si->active[wid] >= maxcont) continue;
++        WklPm* pm = spurs_resolve_pm(wid);
++        if (!pm) continue;
++        u32 signal = vm_read16(ea + wkl_signal_off(wid));
++        u32 ready = vm_read8(ea + wkl_ready_off(wid));
++        /* The workload flag: the PPU stores 0 into it to make the
++         * receiver workload ready (cellSpursGetWorkloadFlag). */
++        int flagged = vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid &&
++                      vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0;
++        const int real = spurs_real_admission();
++        int kicked = (real ? ready > si->active[wid] : ready != 0) ||
++                     (signal & wkl_signal_bit(wid)) || flagged;
++        if (kicked) si->idle[wid] = 0;
++        if (!kicked && (kick_pass || real || (si->pass_no & ((1u << si->idle[wid]) - 1))))
++            continue;
++        spu_lockline_lock();
++        ready = vm_read8(ea + wkl_ready_off(wid));
++        signal = vm_read16(ea + wkl_signal_off(wid));
++        if (ready && !real) vm_base[ea + wkl_ready_off(wid)] = (u8)(ready - 1);
++        if (signal & wkl_signal_bit(wid))
++            ef_w16(ea + wkl_signal_off(wid), (u16)(signal & ~wkl_signal_bit(wid)));
++        if (vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid)
++            ef_w32(ea + SPURS_WKL_FLAG_WORD, 0xFFFFFFFFu);
++        ef_line_end(ea);
++        slot->fn = pm->fn; slot->image_id = pm->image_id;
++        slot->pm = vm_base + (u32)(uintptr_t)s_workloads[wid].pm;
++        slot->pm_size = s_workloads[wid].sizePm;
++        slot->data = vm_read64(ea + wkl_info_off(wid) + 8);
++        slot->wid = wid; slot->ea = ea;
++        si->active[wid]++;
++        si->admits[wid]++;
++        spu_lockline_lock();
++        wkl_count_set(ea, SPURS_WKL_CURCONT, wid, si->is2, si->active[wid]);
++        ef_line_end(ea);
++        slot->busy = 1;
++        return 1;
++    }
++    return 0;
++}
++
++/* PS3RECOMP_SPURS_SELF_ADMIT (hdfury-recomp local patch; default on, 0 = off):
++ * when a policy module exits to the kernel, the worker that ran it makes the
++ * next admission decision for its own slot at once -- what the SPURS kernel
++ * does on the SPU itself -- instead of sleeping until the coordinator's next
++ * pass wakes a worker. Wws job managers exit to the kernel after every job,
++ * so each job used to pay a full sleep/wake hand-off (~9 us of host time in
++ * a race, ~37k Edge jobs a second). Admission rules are unchanged. */
++static int s_spurs_self_admit = -1;
++static int spurs_self_admit(void)
++{
++    if (s_spurs_self_admit < 0) { const char* e = getenv("PS3RECOMP_SPURS_SELF_ADMIT"); s_spurs_self_admit = !(e && *e == '0'); }
++    return s_spurs_self_admit;
++}
++
++/* SPURS_ADMIT_STATS=<seconds> (hdfury-recomp, diagnostic): per workload, how
++ * often a worker ran its policy module, the host time it took, a histogram of
++ * run lengths, and how many runs never asked for another workload; plus the
++ * worker wakes that found nothing to run. Unlocked counters. */
++static int s_admit_secs = -1;
++static unsigned long long s_admit_n[SPURS_MAX_WID], s_admit_ns[SPURS_MAX_WID], s_admit_nopoll[SPURS_MAX_WID];
++static unsigned long long s_admit_hist[SPURS_MAX_WID][5];   /* <10us <100us <1ms <10ms >=10ms */
++static unsigned long long s_admit_last_ms, s_admit_idle_last;
++static unsigned long long admit_now_ns(void)
++{
++    static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f);
++    LARGE_INTEGER t; QueryPerformanceCounter(&t);
++    return (unsigned long long)((double)t.QuadPart * 1e9 / (double)f.QuadPart);
++}
++static void admit_note(u32 wid, unsigned long long ns, unsigned polls)
++{
++    if (s_admit_secs < 0) { const char* e = getenv("SPURS_ADMIT_STATS"); s_admit_secs = e ? atoi(e) : 0; }
++    if (s_admit_secs <= 0 || wid >= SPURS_MAX_WID) return;
++    s_admit_n[wid]++; s_admit_ns[wid] += ns; if (!polls) s_admit_nopoll[wid]++;
++    s_admit_hist[wid][ns < 10000 ? 0 : ns < 100000 ? 1 : ns < 1000000 ? 2 : ns < 10000000 ? 3 : 4]++;
++    const unsigned long long ms = admit_now_ns() / 1000000ull;
++    if (!s_admit_last_ms) { s_admit_last_ms = ms; return; }
++    if (ms - s_admit_last_ms < (unsigned long long)s_admit_secs * 1000ull) return;
++    const double secs = (double)(ms - s_admit_last_ms) / 1000.0;
++    s_admit_last_ms = ms;
++    const unsigned long long idle = __atomic_load_n(&s_spurs_idle_worker_wakes, __ATOMIC_RELAXED);
++    fprintf(stderr, "[spurs-admit] %.1fs: idle worker wakes %.0f/s" "\n", secs, (double)(idle - s_admit_idle_last) / secs);
++    s_admit_idle_last = idle;
++    for (u32 w = 0; w < SPURS_MAX_WID; w++) {
++        if (!s_admit_n[w]) continue;
++        fprintf(stderr, "[spurs-admit]   wid %2u: %8.0f runs/s, %5.1f%% of a core, mean %6.1f us, no-poll %4.1f%% | <10us %llu <100us %llu <1ms %llu <10ms %llu more %llu" "\n",
++                w, (double)s_admit_n[w] / secs, 100.0 * (double)s_admit_ns[w] / (secs * 1e9), (double)s_admit_ns[w] / (double)s_admit_n[w] / 1000.0,
++                100.0 * (double)s_admit_nopoll[w] / (double)s_admit_n[w],
++                s_admit_hist[w][0], s_admit_hist[w][1], s_admit_hist[w][2], s_admit_hist[w][3], s_admit_hist[w][4]);
++        s_admit_n[w] = s_admit_ns[w] = s_admit_nopoll[w] = 0;
++        for (int k = 0; k < 5; k++) s_admit_hist[w][k] = 0;
++    }
++    fflush(stderr);
++}
++
+ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+ {
+     struct SpursPmSlot* slot = (struct SpursPmSlot*)p;
+@@ -2156,10 +2269,12 @@
+         if (si->stopping && !slot->busy) break;
+         t_spurs_scheduler_write = 0;   /* the module's own writes are requests */
+         ReleaseSRWLockExclusive(&si->lock);
++        const unsigned long long admit_t0 = s_admit_secs != 0 ? admit_now_ns() : 0;
+         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
+                               slot->data, slot->wid, slot->ea, slot->spu_num);
+         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
+         unsigned polls = g_spurs_pm_polls;
++        if (s_admit_secs != 0) admit_note(slot->wid, admit_now_ns() - admit_t0, polls);
+         AcquireSRWLockExclusive(&si->lock);
+         t_spurs_scheduler_write = 1;   /* the bookkeeping below */
+         u32 wid = slot->wid;
+@@ -2170,6 +2285,13 @@
+         if (polls) si->idle[wid] = 0;
+         else if (si->idle[wid] < spurs_idle_max()) si->idle[wid]++;
+         slot->busy = 0;
++        if (spurs_self_admit() && !si->stopping) {
++            AcquireSRWLockExclusive(&s_workload_registry_lock);
++            const u32 enabled = vm_read32(si->ea + SPURS_WKL_ENABLED);
++            const int again = spurs_try_admit_slot(si, slot, slot->spu_num, si->ea, enabled, 1);
++            ReleaseSRWLockExclusive(&s_workload_registry_lock);
++            if (again) continue;   /* run it now: no hand-off through the coordinator */
++        }
+         WakeAllConditionVariable(&si->wake);   /* the coordinator: contention changed */
+     }
+     ReleaseSRWLockExclusive(&si->lock);
+@@ -2238,55 +2360,9 @@
+         for (u32 sn = 0; sn < si->nspus; sn++) {
+             struct SpursPmSlot* slot = &si->slots[sn];
+             if (slot->busy) continue;
+-            const u32 nwid = si->is2 ? SPURS_MAX_WID : 16u;
+-            for (u32 checked = 0; checked < nwid; checked++) {
+-                u32 wid = si->cursor % nwid;
+-                si->cursor = (wid + 1) % nwid;
+-                if (!(enabled & (0x80000000u >> wid)) ||
+-                    vm_read8(ea + wkl_state_off(wid)) != 2 ||
+-                    !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
+-                    continue;
+-                if (!vm_read8(ea + wkl_info_off(wid) + 0x18 + sn))
+-                    continue; /* priority zero makes this physical lane ineligible */
+-                u32 maxcont = wkl_count_get(ea, SPURS_WKL_MAXCONT, wid, si->is2);
+-                if (!maxcont || si->active[wid] >= maxcont) continue;
+-                WklPm* pm = spurs_resolve_pm(wid);
+-                if (!pm) continue;
+-                u32 signal = vm_read16(ea + wkl_signal_off(wid));
+-                u32 ready = vm_read8(ea + wkl_ready_off(wid));
+-                /* The workload flag: the PPU stores 0 into it to make the
+-                 * receiver workload ready (cellSpursGetWorkloadFlag). */
+-                int flagged = vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid &&
+-                              vm_read32(ea + SPURS_WKL_FLAG_WORD) == 0;
+-                const int real = spurs_real_admission();
+-                int kicked = (real ? ready > si->active[wid] : ready != 0) ||
+-                             (signal & wkl_signal_bit(wid)) || flagged;
+-                if (kicked) si->idle[wid] = 0;
+-                if (!kicked && (kick_pass || real || (si->pass_no & ((1u << si->idle[wid]) - 1))))
+-                    continue;
+-                spu_lockline_lock();
+-                ready = vm_read8(ea + wkl_ready_off(wid));
+-                signal = vm_read16(ea + wkl_signal_off(wid));
+-                if (ready && !real) vm_base[ea + wkl_ready_off(wid)] = (u8)(ready - 1);
+-                if (signal & wkl_signal_bit(wid))
+-                    ef_w16(ea + wkl_signal_off(wid), (u16)(signal & ~wkl_signal_bit(wid)));
+-                if (vm_read8(ea + SPURS_WKL_FLAG_RECV) == wid)
+-                    ef_w32(ea + SPURS_WKL_FLAG_WORD, 0xFFFFFFFFu);
+-                ef_line_end(ea);
+-                slot->fn = pm->fn; slot->image_id = pm->image_id;
+-                slot->pm = vm_base + (u32)(uintptr_t)s_workloads[wid].pm;
+-                slot->pm_size = s_workloads[wid].sizePm;
+-                slot->data = vm_read64(ea + wkl_info_off(wid) + 8);
+-                slot->wid = wid; slot->ea = ea;
+-                si->active[wid]++;
+-                si->admits[wid]++;
+-                spu_lockline_lock();
+-                wkl_count_set(ea, SPURS_WKL_CURCONT, wid, si->is2, si->active[wid]);
+-                ef_line_end(ea);
+-                slot->busy = 1;
++            if (spurs_try_admit_slot(si, slot, sn, ea, enabled, kick_pass)) {
+                 if (s_spurs_worker_wake > 0) WakeConditionVariable(&slot->wake);
+                 else                         WakeAllConditionVariable(&si->wake);
+-                break;
+             }
+         }
+         ReleaseSRWLockExclusive(&s_workload_registry_lock);

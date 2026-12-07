@@ -736,6 +736,34 @@ to **02.51**) into native executables, built on
        - The SPURS workers (~320% by cycles in a race) are now mostly real
          job work: Edge geometry, a bitmap job (jobmod_6a9bbdb29c7f, LS
          0x5820: XOR bits from a value list into a bitmap) and DMA.
+       - SPURS admission accounting (SPURS_ADMIT_STATS=<s>, patch 0024): in
+         a race the Wws job manager (one policy module for every workload)
+         runs ~2.2 cores. EdgeGeom (wid 2+3) 34k runs/s at ~22 us each, ~1.1
+         native Edge jobs per run: ~0.77 core of pure dispatch (the native
+         job itself is tiny). Then RayMesh 42%, LiveRcsBlackBox 30% (3.9 ms
+         runs), LightProbes 27%, MaintParticles 14%, LibMP3 12.5%, Trails and
+         SweepVolume ~9%. Plus ~42k worker wakes/s that find nothing.
+       - Edge job phases (HDFURY_JM_TRACE, median per job): code 1.3 us,
+         inputs 2.0, to entry 2.7, job 4.0, then ~9 us from the job manager's
+         exit-to-kernel (LS 0x9C0, after every job) to its next list GET: the
+         runtime ended the policy-module run there and the worker slept until
+         the coordinator re-admitted. Patch 0024 (with the stats; PS3RECOMP_SPURS_SELF_ADMIT,
+         default on): the exiting worker makes the coordinator's admission
+         decision for its own slot at once (same rules, shared cursor), as the
+         kernel does on the SPU. A-B-B-A: idle worker wakes ~39k/20k/s ->
+         ~9k/8k/s, SPURS workers 273/319% -> 252/242%, presents 64.5/48.8 ->
+         80.8/78.7 fps. The job manager's context switch (generated stqa/lqa
+         routines at LS 0x3FEC0) is native too (jm_native.cpp).
+       - Uncapped, the race then reached 80-110 presents/s on a 120 Hz screen
+         (flips completed per display refresh, game logic per frame), and one
+         sampled frame in 16 was corrupted. main.cpp now sets
+         PS3RECOMP_GCM_FLIP_PACING=adaptive (flips no more often than 60 Hz):
+         40 of 40 sampled frames clean. Note the [fps] meter counts presents,
+         ~10-15% above game flips (GCM_FLIPCOUNT=1 gives the real rate).
+       - The job list: 16 commands (0x00C00001 + 192-byte descriptor EA) per
+         128-byte line, claimed under GETLLAR/PUTLLC (LS 0x2418-0x2660);
+         descriptor at LS 0xC00, inputs' DMA list at 0x207C0
+         (HDFURY_JM_LSDUMP).
        - Tools: HDFURY_THREAD_CPU also reports cycles (QueryThreadCycleTime;
          GetThreadTimes is tick-charged); HDFURY_THREAD_RIP unwinds samples
          into system DLLs to their caller in the exe ([thread-caller]) and

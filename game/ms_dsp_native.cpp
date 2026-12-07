@@ -899,8 +899,13 @@ void prof_hook(const spu_context* c)
     }
 }
 
+}  // namespace
+extern "C" int hdfury_jm_hook(spu_context* ctx);   /* jm_native.cpp */
+namespace {
+
 int native_hook(spu_context* ctx)
 {
+    if ((int)ctx->image_id == 360460871) return hdfury_jm_hook(ctx);   /* the Wws job manager */
     if (g_prefix[0]) trace_hook(ctx);
     const uint32_t pc = ctx->pc;
     if ((int)ctx->image_id != kMixerImage) return 0;
@@ -979,7 +984,7 @@ struct Init {
             fprintf(stderr, "[msdsp] tracing plugin calls -> %s_*\n", g_prefix);
         }
         g_last = g_stat_last = std::chrono::steady_clock::now();
-        if (g_mode || g_prefix[0] || getenv("HDFURY_MSDSP_CAPTURE")) g_spu_branch_hook = native_hook;
+        g_spu_branch_hook = native_hook;   /* also the job manager shortcuts (jm_native.cpp) */
         if (g_mode) fprintf(stderr, "[msdsp] native effects: %s\n", g_mode == 1 ? "shadow (compare only)" : "on");
     }
 } g_init;

@@ -279,6 +279,8 @@ add_executable(hdfury
     audio_inventory.cpp
     ms_dsp_overlays.cpp
     ms_dsp_native.cpp
+    jm_trace.cpp
+    jm_native.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
