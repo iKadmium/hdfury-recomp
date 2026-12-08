@@ -112,11 +112,44 @@ A native builder writes them inline, at submission, instead of reserving a
 hole and queueing a job: no descriptor, no queue, no SPU, and the RSX never
 parks on a hole.
 
-Plan:
-1. Verify, at submission, that the hole contents can be derived from the
-   PPU-side data alone (index list and count, term inputs: lights, matrix,
-   vertex data), against what the job writes later.
-2. Write the hole natively right after the lifted builder returns and stop
-   the job from being queued (the builder's queue stores are inline).
-3. Replace the rest of the builder (constants, shader, state, vertex array)
-   with native code, then move the light term to a vertex shader.
+The builder itself (reconstructed from its code) does not write the shader,
+constants or state -- its caller does. It binds the segment's attributes to
+vertex inputs (vertex formats), then per job writes the vertex offsets and
+either reserves the hole and queues the job (Edge on: renderer context +4
+bit 12) or draws the job's index list directly (Edge off). The light-term
+matrix is the instance's 4x4 (`*(R[0xD8] + 32 R[0xB8] + 0x18)`), stored with
+the translation in the last row.
+
+### Native (done): game/edge_submit.cpp, on by default
+
+`HDFURY_EDGE_SUBMIT` (default 1): the port's builder writes the formats and
+offsets and, in place of each hole, the light term (computed here: the shared
+core in game/edge_inventory.cpp, `hdfury_edge_light`) and the indexed draw of
+the game's index list. No descriptor, no queue, no SPU, no hole for the RSX to
+wait on. `=0` runs the game's builder; `=verify` runs the game's builder and
+checks the native one against it: the stream outside the holes word for word,
+and each hole's native contents against what the job later writes there.
+
+Race results (2026-12-08):
+- verify: 99.8% of calls write the same stream (the rest are calls where
+  the game's stream jumps to a new segment, which the checker does not
+  follow); 99.7% of holes the same to the bit (words and term bytes);
+  the rest differ in the light term only.
+- frames look right (track, ships, lighting).
+- workload (SPURS_ADMIT_STATS, A-B-B-A, last-second samples): EdgeGeom
+  ~129% -> ~88% of a core; all SPU jobs ~356% -> ~296%.
+
+### Still on the SPU
+
+- A second Edge draw path, guest 0x003A74C8 (~6.6k calls/s in a race, ~11k
+  Edge jobs/s), reached through a pointer; it sets up a shader (0x5914E8)
+  and queues Edge jobs from the same descriptor ring. Owned (counted only)
+  for now; next to reverse-engineer.
+- Not job builders, for the record: 0x003A6280 sets up the per-view Edge
+  block (viewport, scissor, matrix; R+0x140, the shared 0x80 block in every
+  job's DMA list); 0x003AD144 / 0x003AD30C switch the gcm context between
+  16 KB stream segments.
+
+Port-owned functions: `HDFURY_PPU_OWNED` in game/CMakeLists.txt,
+tools/ppu_owned.py. Only the lifted definition is renamed (func_X_lifted);
+every call, in any chunk, reaches the port's func_X.

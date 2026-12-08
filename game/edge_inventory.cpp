@@ -30,6 +30,7 @@
 #include <mutex>
 
 #include "spu_context.h"
+#include "edge_light.h"
 
 namespace {
 std::mutex g_mu;
@@ -453,28 +454,27 @@ uint32_t term_alloc(uint32_t n, uint32_t* io)
 
 struct Light { float x, y, z, p, r, g, b, inv_r; };
 
+}  // namespace
+
 /* Computes the term into out (nv * 4 bytes). Returns false if no vertex is lit. */
-bool edge_light(const spu_context* ctx, uint32_t cx, uint32_t blk, uint32_t nv, uint8_t* out)
+bool hdfury_edge_light(const EdgeLightIn& in, uint8_t* out)
 {
-    const uint32_t lea = ls_be(ctx, blk + 0x38), ln = ls_be(ctx, blk + 0x3C);
+    const uint32_t lea = in.light_ea, ln = in.light_n, nv = in.nv, stride = in.stride;
     if (!lea || !ln || ln > 64 || lea >= 0x40000000u) return false;
-    const uint32_t src = ctx->gpr[82]._u32[0] & (SPU_LS_SIZE - 1);
-    const uint32_t stride = ls_be(ctx, blk + 0x34);
-    const bool world = (ls_be(ctx, blk + 0x30) & 2) != 0;
-    float sc[3], of[3], M[3][4];
-    for (int a = 0; a < 3; a++) { sc[a] = ls_f(ctx, blk + 0x10 + 4 * a); of[a] = ls_f(ctx, blk + 0x20 + 4 * a); }
-    for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) M[r][c] = ls_f(ctx, cx + 0xA0 + 16 * r + 4 * c);
+    const bool world = in.world;
+    const float* sc = in.scale; const float* of = in.offset;
+    const float (*M)[4] = in.M;
     static thread_local std::vector<float> pn;
     pn.resize((size_t)nv * 6);
     float lo[3] = {  3e38f,  3e38f,  3e38f }, hi[3] = { -3e38f, -3e38f, -3e38f };
     for (uint32_t i = 0; i < nv; i++) {
-        const uint32_t v = (src + stride * i) & (SPU_LS_SIZE - 1);
+        const uint8_t* v = in.verts + (size_t)stride * i;
         float P[3], N[3];
         for (int a = 0; a < 3; a++) {
-            const int16_t q = (int16_t)(ctx->ls[(v + 2 * a) & (SPU_LS_SIZE - 1)] << 8 | ctx->ls[(v + 2 * a + 1) & (SPU_LS_SIZE - 1)]);
+            const int16_t q = (int16_t)(v[2 * a] << 8 | v[2 * a + 1]);
             P[a] = (float)q * sc[a] + of[a];
         }
-        const uint32_t w = ls_be(ctx, v + 6);
+        const uint32_t w = (uint32_t)v[6] << 24 | (uint32_t)v[7] << 16 | (uint32_t)v[8] << 8 | v[9];
         N[0] = snorm_ps3(w & 0x7FF, 11); N[1] = snorm_ps3((w >> 11) & 0x7FF, 11); N[2] = snorm_ps3(w >> 22, 10);
         float* o = &pn[(size_t)i * 6];
         if (world) {
@@ -547,6 +547,27 @@ bool edge_light(const spu_context* ctx, uint32_t cx, uint32_t blk, uint32_t nv, 
         t[3] = (uint8_t)(e + 2 > 255 ? 255 : e + 2);
     }
     return any;
+}
+
+uint32_t hdfury_edge_term_alloc(uint32_t n, uint32_t* io) { return term_alloc(n, io); }
+
+namespace {
+/* The in-job inputs: Edge's context (cx) and parameter block (blk) in local
+ * store, the decoded records at r82. */
+bool edge_light(const spu_context* ctx, uint32_t cx, uint32_t blk, uint32_t nv, uint8_t* out)
+{
+    EdgeLightIn in{};
+    in.light_ea = ls_be(ctx, blk + 0x38); in.light_n = ls_be(ctx, blk + 0x3C);
+    in.stride = ls_be(ctx, blk + 0x34); in.nv = nv;
+    in.world = (ls_be(ctx, blk + 0x30) & 2) != 0;
+    for (int a = 0; a < 3; a++) { in.scale[a] = ls_f(ctx, blk + 0x10 + 4 * a); in.offset[a] = ls_f(ctx, blk + 0x20 + 4 * a); }
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) in.M[r][c] = ls_f(ctx, cx + 0xA0 + 16 * r + 4 * c);
+    const uint32_t src = ctx->gpr[82]._u32[0] & (SPU_LS_SIZE - 1);
+    static thread_local std::vector<uint8_t> vb;
+    vb.resize((size_t)in.stride * nv + 16);
+    for (size_t i = 0; i < (size_t)in.stride * nv; i++) vb[i] = ctx->ls[(src + i) & (SPU_LS_SIZE - 1)];
+    in.verts = vb.data();
+    return hdfury_edge_light(in, out);
 }
 }  // namespace
 
@@ -715,6 +736,7 @@ static int edge_native(spu_context* ctx)
     if (iea < 0x40000000u || iea >= 0x50000000u || hole < 0x40000000u || hole >= 0x50000000u) return nat_fall(1);
     /* the commands */
     uint32_t w[80]; unsigned n = 0;
+    const uint8_t* term_ptr = nullptr; uint32_t term_bytes = 0;
     if (term) {
         const uint32_t nv = ((uint32_t)ctx->ls[cx + 8] << 8) | ctx->ls[cx + 9];
         static thread_local std::vector<uint8_t> tb;
@@ -730,6 +752,7 @@ static int edge_native(spu_context* ctx)
         if (lit && (tea = term_alloc(nv * 4, &tio)) != 0) {
             memcpy(vm_base + tea, tb.data(), (size_t)nv * 4);
             t_ver_tea = tea;
+            term_ptr = vm_base + tea; term_bytes = nv * 4;
             w[n++] = (1u << 18) | (0x1740u + 4u * (uint32_t)slot); w[n++] = 0x444;   /* ubyte x4, stride 4 */
             w[n++] = (1u << 18) | (0x1680u + 4u * (uint32_t)slot); w[n++] = 0x80000000u | tio;
             g_term_lit++;
@@ -751,6 +774,7 @@ static int edge_native(spu_context* ctx)
         w[n++] = ((cnt - 1) << 24) | first;
     }
     w[n++] = (1u << 18) | 0x1808u; w[n++] = 0;
+    hdfury_edge_submit_check(hole, w, n, term_ptr, term_bytes);
     if (g_verify) {
         t_ver_hole = hole; t_ver_n = n; memcpy(t_ver_w, w, 4 * n);
         t_ver_ln = ls_be(ctx, blk + 0x3C); t_ver_fl = ls_be(ctx, blk + 0x30);
