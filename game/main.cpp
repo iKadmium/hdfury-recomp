@@ -466,6 +466,46 @@ extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/syst
  * GetThreadTimes (charged per clock tick: a thread that runs in short bursts
  * many times a second can be over- or under-charged a lot) and, in brackets,
  * QueryThreadCycleTime against the TSC (cycles actually run). */
+/* Audio threads at high host priority (HDFURY_AUDIO_PRIO=0 turns it off). The
+ * game's MultiStream mixer keeps only 2-4 blocks (~10-20 ms) ahead of the
+ * output in its 8-block port ring; on a busy desktop a stall that long left
+ * the ring empty when playback reached it -- a click or gap, ~60 late blocks
+ * a second in a race. On the PS3 that chain is real-time; here the threads
+ * that make up the chain (the SPU mixer and the PPU "Audio MS Update Thread")
+ * get the scheduler's priority instead. Threads are found by name, so this
+ * re-scans every 2 s to catch them as they start. */
+static DWORD WINAPI hdfury_audio_prio(LPVOID)
+{
+    const DWORD pid = GetCurrentProcessId();
+    std::map<DWORD, bool> done;
+    for (;;) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te; te.dwSize = sizeof te;
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+                if (te.th32OwnerProcessID != pid || done.count(te.th32ThreadID)) continue;
+                HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+                if (!h) continue;
+                PWSTR w = NULL; std::string name;
+                if (SUCCEEDED(GetThreadDescription(h, &w)) && w) {
+                    for (PWSTR q = w; *q && name.size() < 64; q++) name += (char)(*q < 128 ? *q : '?');
+                    LocalFree(w);
+                }
+                if (name == "spu job" || name == "ppu Audio MS Update Thread") {
+                    if (SetThreadPriority(h, THREAD_PRIORITY_HIGHEST)) {
+                        done[te.th32ThreadID] = true;
+                        fprintf(stderr, "[audio-prio] %s (tid %lu) -> highest\n", name.c_str(), (unsigned long)te.th32ThreadID);
+                    }
+                }
+                CloseHandle(h);
+            }
+            CloseHandle(snap);
+        }
+        Sleep(2000);
+    }
+    return 0;
+}
+
 static DWORD WINAPI hdfury_thread_cpu(LPVOID arg)
 {
     const int secs = atoi((const char*)arg) > 0 ? atoi((const char*)arg) : 10;
@@ -779,6 +819,8 @@ int main(int argc, char** argv)
 #ifdef _WIN32
     if (const char* tc = getenv("HDFURY_THREAD_CPU"))
         CreateThread(NULL, 0, hdfury_thread_cpu, (LPVOID)tc, 0, NULL);
+    { const char* ap = getenv("HDFURY_AUDIO_PRIO");
+      if (!(ap && *ap == '0')) CreateThread(NULL, 0, hdfury_audio_prio, NULL, 0, NULL); }
 #endif
     if (const char* wd = getenv("HDFURY_WATCHDOG"))
         CreateThread(NULL, 0, hdfury_watchdog, (LPVOID)wd, 0, NULL);

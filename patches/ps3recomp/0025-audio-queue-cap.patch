@@ -1,0 +1,46 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -240,6 +240,7 @@
+ static IAudioRenderClient*  s_wasapi_render = NULL;
+ static HANDLE               s_wasapi_event  = NULL;
+ static UINT32               s_wasapi_buf_frames = 0;
++static UINT32               s_wasapi_padding = 0;   /* frames queued at the last room check */
+ 
+ static int audio_backend_init(void)
+ {
+@@ -407,7 +408,23 @@
+             fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+         return -1;
+     }
+-    return (int)(s_wasapi_buf_frames - padding);
++    /* Keep only a few blocks queued (hdfury-recomp local patch; AUDIO_QUEUE_BLOCKS,
++     * default 4 = ~21 ms). Filling the whole device buffer (~60 ms) read the
++     * guest's port ring that far ahead of playback -- past the end of what its
++     * mixer had written (MultiStream keeps 2-4 blocks ahead in an 8-block ring),
++     * so blocks were consumed before they existed: holes, i.e. clicks and gaps.
++     * The PS3 takes one block every 5.33 ms, in step with playback; the SDL
++     * backend already holds about four. */
++    static int s_target = -1;
++    if (s_target < 0) {
++        const char* e = getenv("AUDIO_QUEUE_BLOCKS");
++        int b = e ? atoi(e) : 4; if (b < 2) b = 2;
++        s_target = b * CELL_AUDIO_BLOCK_SAMPLES;
++    }
++    s_wasapi_padding = padding;
++    const int target = s_target < (int)s_wasapi_buf_frames ? s_target : (int)s_wasapi_buf_frames;
++    const int room = target - (int)padding;
++    return room > 0 ? room : 0;
+ }
+ 
+ /* Block until the device has consumed some of its buffer. */
+@@ -629,8 +646,7 @@
+ #if AUDIO_BACKEND_WASAPI
+         /* Device queue under half a block: it is about to play silence (an
+          * audible click/stutter). AUDIO_RATE reports how often. */
+-        if (room >= 0 && blocks > 64 &&
+-            (UINT32)room + CELL_AUDIO_BLOCK_SAMPLES / 2 >= s_wasapi_buf_frames) g_audio_underruns++;
++        if (room >= 0 && blocks > 64 && s_wasapi_padding < CELL_AUDIO_BLOCK_SAMPLES / 2) g_audio_underruns++;
+ #endif
+         if (room < 0) {
+             LARGE_INTEGER now; QueryPerformanceCounter(&now);
