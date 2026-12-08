@@ -188,8 +188,45 @@ What it is (2026-12-08):
   per-view setup (0x3A64A4), the state helpers the PPU path calls before
   each draw (0x3A5F58, 0x3A5EE8) and the gcm helpers.
 
-Plan: interpret the stream natively at submission (own 0x003A8190): each
-opcode mapped to what the renderer's PPU code does for it (lifted PPU
-functions, and the native Edge builder for 0x30), writing into the same
-temporary gcm context the job would have. Verify per segment against what
-the job writes (as for the Edge builder), opcode by opcode.
+Opcode semantics (from the module's handlers; R is the job's copy of the
+renderer context, `dirty` is R+4):
+
+| op | operands | effect |
+|---|---|---|
+| 13 | a b | R+0xC4 = a (material table), R+0xC8 = b, R+0xEC = 0; dirty 0x1F0000 |
+| 11 / 12 | h | R+0xD0 / R+0xD4 = h; dirty 0x10000 if it changed |
+| 16 / 17 | a p n | palette (R+0xD8, 32-byte entries) [a]+24 = p, +28 = n; dirty 0xC0000 / 0x40000 |
+| 15 | a n | palette [a]+28 = n; dirty 0x100000 |
+| 1B | n | if R+0xCC != n: dirty 0x1F0000; R+0xCC = n (material index) |
+| 2D | a b | R+0x14C = a, R+0x150 = b (the lights Edge's term reads) |
+| 2B | v | dirty bit 0x2000 = (v != 0) |
+| 1C | | emit material state if dirty & 0x1D0000: the PPU's 0x3A5F58(R) |
+| 1D | | emit if dirty & 0x20000: the PPU's 0x3A5EE8(R) |
+| 30 | x | draw Edge segment x (segment \| flags): the Edge builder (R, x) |
+| 01 | | end; the main stream CALLs the segment (0x45F5C0 writes the CALL), so it ends with RET |
+
+### Native interpreter (opt-in): HDFURY_RCS_NATIVE=1
+
+game/live_rcs.cpp interprets the stream at submission on a private copy of
+R and its palette (scratch guest memory per thread), calling the game's own
+PPU functions for 1C/1D and the native Edge builder for 30, writing into the
+segment's gcm context and ending with RET. Any other opcode sends the whole
+stream to the SPU as before.
+
+Race (2026-12-09): every stream handled natively (no fallbacks, no
+failures); frames look right; all SPU job time ~135% -> ~72% of a core
+(A-B-B-A), LiveRcsBlackBox gone, EdgeGeom idle.
+
+Not yet verified to the bit. `HDFURY_RCS_CAP` + `HDFURY_RCS_SHADOW=1` record,
+per stream, what the job writes (following its jumps) and what the
+interpreter writes; the comparator (out of tree) folds Edge draws/holes.
+Streams agree for their first 20-50 commands, then differ in:
+- vertex-program constant values (0x1EFC): the job reads its matrices when
+  it runs, later than submission (values differ per job, the native ones are
+  the same for all streams of a frame) -- expected;
+- fragment program addresses (0x08E4): copies go to a ring, so addresses
+  depend on allocation order -- probably benign, contents not compared yet;
+- some texture setups (0x1A00 + 0x20 n): some only the address, a few the
+  format or unit -- not explained yet.
+Next: compare fragment program contents and texture choices (R+0xD0/0xD4,
+the material table) before making it the default.
