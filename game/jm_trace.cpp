@@ -1,11 +1,12 @@
 /*
  * jm_trace.cpp -- what the Wws job manager does, event by event (diagnostic).
  *
- * HDFURY_JM_TRACE=<file>,<delay s>,<events>: <delay> seconds in, the first SPU
- * thread that runs the job manager's image (360460871) is followed for
- * <events> events -- every DMA GET and PUT (ea, size, lsa) and every indirect
- * branch the lifted code takes (target, link register) -- each with a host
- * timestamp, then the list is written to <file>. The hooks are installed at
+ * HDFURY_JM_TRACE=<file>,<delay s>,<seconds>: from <delay> seconds in, for
+ * <seconds> seconds, every SPU thread that runs the job manager's image
+ * (360460871) is followed: every DMA GET and PUT (ea, size, lsa) and every
+ * indirect branch the lifted code takes (target, link register), each with a
+ * host timestamp and the thread's index. Then all of it is written to <file>,
+ * one event per line: "<ns> <thread> <kind> ...". The hooks are installed at
  * the delay and chain to whatever was installed before (native audio and
  * native Edge use the same ones). Nothing here changes what the game does.
  */
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,16 +27,19 @@ extern "C" void (*volatile g_audio_get_hook)(spu_context*, uint32_t, const uint8
 extern "C" void (*volatile g_spu_get_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
 extern "C" void (*volatile g_spu_put_observer)(spu_context*, uint32_t, const uint8_t*, uint32_t);
 extern "C" int (*volatile g_spu_branch_hook)(spu_context*);
-extern "C" uint8_t* vm_base;
 
 namespace {
 constexpr int kJmImage = 360460871;
 struct Ev { char kind; int image; uint32_t a, b, c; long long ns; };
-std::vector<Ev> g_ev;
-std::atomic<std::thread::id> g_owner{};
+struct Buf { int index; std::vector<Ev> ev; };
+
+std::mutex g_mu;
+std::vector<Buf*> g_bufs;
 std::atomic<int> g_state{0};   /* 0 waiting, 1 recording, 2 done */
-size_t g_max = 0;
+long long g_end_ns = 0;
 std::string g_path;
+thread_local Buf* t_buf = nullptr;
+thread_local bool t_following = false;
 void (*g_prev_get)(spu_context*, uint32_t, const uint8_t*, uint32_t) = nullptr;
 void (*g_prev_put)(spu_context*, uint32_t, const uint8_t*, uint32_t) = nullptr;
 int (*g_prev_branch)(spu_context*) = nullptr;
@@ -44,35 +49,47 @@ long long now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>
 
 void flush()
 {
+    std::lock_guard<std::mutex> lock(g_mu);
     FILE* f = fopen(g_path.c_str(), "w");
     if (!f) return;
-    for (const Ev& e : g_ev) {
-        if (e.kind == 'B') fprintf(f, "%lld B img=%d to 0x%05X lr 0x%05X\n", e.ns, e.image, e.a, e.b);
-        else fprintf(f, "%lld %c img=%d ea 0x%08X size %u lsa 0x%05X\n", e.ns, e.kind, e.image, e.a, e.b, e.c);
+    size_t total = 0;
+    for (Buf* b : g_bufs) {
+        total += b->ev.size();
+        for (const Ev& e : b->ev) {
+            if (e.kind == 'B') fprintf(f, "%lld %d B img=%d to 0x%05X lr 0x%05X\n", e.ns, b->index, e.image, e.a, e.b);
+            else fprintf(f, "%lld %d %c img=%d ea 0x%08X size %u lsa 0x%05X\n", e.ns, b->index, e.kind, e.image, e.a, e.b, e.c);
+        }
     }
     fclose(f);
-    fprintf(stderr, "[jm-trace] %zu events -> %s\n", g_ev.size(), g_path.c_str());
+    fprintf(stderr, "[jm-trace] %zu events from %zu threads -> %s\n", total, g_bufs.size(), g_path.c_str());
 }
 
+/* Follow this thread? Once a thread has run the job manager it is followed
+ * (jobs run under the job manager's context, and their events belong to it). */
 bool mine(const spu_context* ctx)
 {
-    const int st = g_state.load(std::memory_order_relaxed);
-    if (st == 2) return false;
-    const auto me = std::this_thread::get_id();
-    if (st == 0) {
+    if (g_state.load(std::memory_order_relaxed) != 1) return false;
+    if (!t_following) {
         if (ctx->image_id != kJmImage) return false;
-        std::thread::id none{};
-        if (!g_owner.compare_exchange_strong(none, me)) return g_owner.load() == me;
-        g_state.store(1);
-        return true;
+        t_following = true;
+        t_buf = new Buf;
+        t_buf->ev.reserve(1 << 20);
+        std::lock_guard<std::mutex> lock(g_mu);
+        t_buf->index = (int)g_bufs.size();
+        g_bufs.push_back(t_buf);
     }
-    return g_owner.load(std::memory_order_relaxed) == me;
+    const long long t = now_ns();
+    if (t > g_end_ns) {
+        int one = 1;
+        if (g_state.compare_exchange_strong(one, 2)) flush();
+        return false;
+    }
+    return true;
 }
 
 void record(char kind, const spu_context* ctx, uint32_t a, uint32_t b, uint32_t c)
 {
-    g_ev.push_back({ kind, ctx->image_id, a, b, c, now_ns() });
-    if (g_ev.size() >= g_max) { g_state.store(2); flush(); }
+    t_buf->ev.push_back({ kind, ctx->image_id, a, b, c, now_ns() });
 }
 
 void on_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
@@ -100,11 +117,9 @@ struct Init {
         const size_t c1 = s.find(','), c2 = c1 == std::string::npos ? c1 : s.find(',', c1 + 1);
         if (c2 == std::string::npos) return;
         g_path = s.substr(0, c1);
-        const double delay = atof(s.c_str() + c1 + 1);
-        g_max = (size_t)atoi(s.c_str() + c2 + 1);
-        if (!g_max) return;
-        g_ev.reserve(g_max);
-        std::thread([delay] {
+        const double delay = atof(s.c_str() + c1 + 1), secs = atof(s.c_str() + c2 + 1);
+        if (secs <= 0) return;
+        std::thread([delay, secs] {
             std::this_thread::sleep_for(std::chrono::duration<double>(delay));
             /* The GET path: native Edge owns g_spu_get_observer and forwards
              * to g_audio_get_hook, so chain there when it is in use. */
@@ -112,7 +127,13 @@ struct Init {
             else g_spu_get_observer = on_get;
             g_prev_put = g_spu_put_observer; g_spu_put_observer = on_put;
             g_prev_branch = g_spu_branch_hook; g_spu_branch_hook = on_branch;
-            fprintf(stderr, "[jm-trace] following the job manager (%zu events) -> %s\n", g_max, g_path.c_str());
+            g_end_ns = now_ns() + (long long)(secs * 1e9);
+            g_state.store(1);
+            fprintf(stderr, "[jm-trace] following every job-manager thread for %.1f s -> %s\n", secs, g_path.c_str());
+            /* If no event arrives after the window closes, flush anyway. */
+            std::this_thread::sleep_for(std::chrono::duration<double>(secs + 2.0));
+            int one = 1;
+            if (g_state.compare_exchange_strong(one, 2)) flush();
         }).detach();
     }
 } g_init;
