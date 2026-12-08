@@ -158,3 +158,38 @@ Race results (2026-12-08):
 Port-owned functions: `HDFURY_PPU_OWNED` in game/CMakeLists.txt,
 tools/ppu_owned.py. Only the lifted definition is renamed (func_X_lifted);
 every call, in any chunk, reaches the port's func_X.
+
+## LiveRcsBlackBox: an SPU render-command-stream interpreter
+
+What it is (2026-12-08):
+- The renderer (guest 0x003A8190, exported through stub 0x005F873C; called
+  from the engine's pass code at 0x53281C, 0x534AD8, 0x5368F8, 0x538720,
+  0x53A638, 0x53C580, on render threads 5 and 6) hands a **render command
+  stream** (RCS) to the SPU. It snapshots the renderer context R (352 bytes;
+  word 0 replaced by the stream's EA), the gcm context (16 bytes) and the
+  matrix palette (R+0xD8, R+0xDC * 32 bytes), and queues a LiveRcsBlackBox
+  job. Before the call the engine swaps a temporary gcm context into R+0x154
+  whose buffer is a 32 KB command segment (begin = current, end = begin +
+  0x7FFC, callback 0x718DD0); it has already written jumps into the main
+  stream to those segments (0x5F8720). The job fills the segment.
+- The job (module c94c11297c60, ~1 ms each, ~35/s in a race) interprets the
+  stream: a reader (LS 0xC9F0, 128-byte chunks into LS 0x11C80) returns the
+  next word; opcode 1 ends the stream; otherwise it calls
+  `table[LS 0x11680 + 4 * op]` (47 opcodes, 0x00-0x30, 0x3D, 0x3E). For type
+  5 draws it queues Edge jobs itself (the remaining ~11k Edge jobs/s).
+- Opcode operand counts, from real streams (`HDFURY_RCS_DUMP`):
+  13:2, 16:3, 12:1, 2B:1, 17:3, 15:2, 1B:1, 2D:2, 11:1, 1C:0, 1D:0, 30:1.
+  A typical object: `17 5 <ptr> 1`, `17 6 <ptr+0x10> 1` (constant blocks),
+  `1B <n>` (matrix index: R+0xB8), `16 48 <ptr> 1`, `2D <a> <b>`,
+  `[11 <hash>]`, `1C`, `[1D]`, `30 <segment|flags>` (draw an Edge segment:
+  the r4 the PPU builder takes), `2B 1`.
+- So the stream is a script of renderer calls. The renderer's exports
+  (stubs 0x5F860C-0x5F877C) include the PPU draw dispatch (0x3A620C), the
+  per-view setup (0x3A64A4), the state helpers the PPU path calls before
+  each draw (0x3A5F58, 0x3A5EE8) and the gcm helpers.
+
+Plan: interpret the stream natively at submission (own 0x003A8190): each
+opcode mapped to what the renderer's PPU code does for it (lifted PPU
+functions, and the native Edge builder for 0x30), writing into the same
+temporary gcm context the job would have. Verify per segment against what
+the job writes (as for the Edge builder), opcode by opcode.
