@@ -67,12 +67,56 @@ all of it is dispatch rather than work.
   (the function table and callers live in other chunks), and define func_X
   in port code, calling func_X_lifted where it declines.
 
-## Next
+## Edge: the submission builder (option 1: replace it natively)
 
-1. PPU side, per queue: where jobs are built and pushed (Edge: guest
-   function 0x003A6880 on PPU threads 5 and 6, a generic push taking the
-   module EA in r8; reached through a function pointer from 0x003A4A10), what
-   each descriptor holds, and what consumes the results (Edge: the RSX, via
-   the command-buffer hole; gameplay jobs: presumably PPU code waiting on a
-   counter or flag).
-2. Then native implementations, Edge first (submission-side, no SPURS).
+The port now owns guest function 0x003A6880 (game/edge_submit.cpp, via
+`HDFURY_PPU_OWNED` in game/CMakeLists.txt and tools/ppu_owned.py); it wraps
+the lifted builder for now. `HDFURY_EDGE_SUBMIT_CAP=<file>,<delay>,<calls>`
+records the builder's inputs and outputs per call (~8k calls/s in a race,
+1-15 jobs per call, mostly 1).
+
+How it is reached: the renderer's per-draw-item dispatch 0x003A620C switches
+on the item's type byte (+6): 1 -> 0x003A6854, 5 (Edge) -> prelude 0x003A73D4,
+which takes segment <index> from the item's array (+0x18), tags it with the
+item's byte +7, and tail-calls the builder with r3 = renderer context
+(0x76C710 / 0x76D2F0, one per view), r4 = segment | flags.
+
+Segment record (the game's geometry data, 0x43xxxxxx):
++0x10 position offset (3 floats), +0x20 position scale (1/128 x3),
++0x30 job count, +0x34 table of 16-byte per-job headers (stride 0x80),
++0x38 attribute-stream list (count byte; 8-byte entries: B9D31B0A position,
+DE7A971B, 7493D450, 427214FC, 868F8229 the light term), +0x48/+0x4C index
+data EA / size<<16, +0x50 vertex data, +0x60 its size.
+
+Per job the builder writes a 192-byte descriptor and, 64 bytes before it, the
+input DMA list (8 x (size, EA)): index data, vertex data, a shared per-view
+0x80 block (0xDDDE80), the job's 16-byte header, a per-call 0x40 block. The
+descriptor's +0x40.. is the parameter block native Edge reads (+4 hole EA,
++0x10 scale, +0x20 offset, +0x30 flags, +0x34 stride, +0x38/+0x3C lights,
++0x40 attribute IDs).
+
+The command stream the builder writes itself (PPU side, per draw), then the
+hole:
+
+    1EFC  vertex-program constants (0x100.. matrices; 0x1D2 scale, 0x1D3 offset)
+    08E4  shader program
+    1D60 0B40 183C 0A74 1D7C 0310 0304 0314 0308 0A70 0324 0370   state
+    1740/1680  vertex array 0: the segment's vertex data in place (s16 x3, stride 18)
+    hole: a jump-to-self, 128-byte granular, that the job overwrites with
+          [term attribute array or constant] IDX_ARRAY (the game's index list
+          in place) BEGIN(triangles) DRAW_INDEX... END
+
+So the RSX already reads vertices in place and the vertex shader decodes
+them; Edge's job only computes the light term and writes those few commands.
+A native builder writes them inline, at submission, instead of reserving a
+hole and queueing a job: no descriptor, no queue, no SPU, and the RSX never
+parks on a hole.
+
+Plan:
+1. Verify, at submission, that the hole contents can be derived from the
+   PPU-side data alone (index list and count, term inputs: lights, matrix,
+   vertex data), against what the job writes later.
+2. Write the hole natively right after the lifted builder returns and stop
+   the job from being queued (the builder's queue stores are inline).
+3. Replace the rest of the builder (constants, shader, state, vertex array)
+   with native code, then move the light term to a vertex shader.

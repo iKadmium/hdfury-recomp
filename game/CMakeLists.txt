@@ -281,6 +281,7 @@ add_executable(hdfury
     ms_dsp_native.cpp
     jm_trace.cpp
     jm_native.cpp
+    edge_submit.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -305,6 +306,37 @@ set_property(GLOBAL APPEND PROPERTY JOB_POOLS hdfury_lift=${HDFURY_LIFT_JOBS})
 add_library(hdfury_lifted OBJECT ${PPU_RECOMP_SOURCES})
 set_target_properties(hdfury_lifted PROPERTIES JOB_POOL_COMPILE hdfury_lift)
 target_link_libraries(hdfury PRIVATE hdfury_lifted)
+
+# Lifted PPU functions the port owns (tools/ppu_owned.py): the chunk that
+# defines func_X gets a forced header renaming its definition to
+# func_X_lifted; game code defines func_X and calls func_X_lifted for what it
+# does not handle. Only the defining chunks recompile when this list changes.
+set(HDFURY_PPU_OWNED
+    003A6880    # Edge submission builder (edge_submit.cpp)
+)
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"
+            "${PPU_RECOMP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ppu_owned" ${HDFURY_PPU_OWNED}
+    OUTPUT_VARIABLE _owned OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _owned_rc)
+if(NOT _owned_rc EQUAL 0)
+    message(FATAL_ERROR "tools/ppu_owned.py failed")
+endif()
+string(REPLACE "\n" ";" _owned "${_owned}")
+foreach(_pair IN LISTS _owned)
+    string(REPLACE "|" ";" _pair "${_pair}")
+    list(GET _pair 0 _chunk)
+    list(GET _pair 1 _hdr)
+    if(MSVC)
+        set_source_files_properties("${_chunk}" TARGET_DIRECTORY hdfury_lifted
+            PROPERTIES COMPILE_OPTIONS "/FI${_hdr}" OBJECT_DEPENDS "${_hdr}")
+    else()
+        set_source_files_properties("${_chunk}" TARGET_DIRECTORY hdfury_lifted
+            PROPERTIES COMPILE_OPTIONS "-include;${_hdr}" OBJECT_DEPENDS "${_hdr}")
+    endif()
+    get_filename_component(_n "${_chunk}" NAME)
+    message(STATUS "Game:            ${_n} has port-owned functions")
+endforeach()
 
 set(_game_includes
     "${PPU_RECOMP_DIR}"
