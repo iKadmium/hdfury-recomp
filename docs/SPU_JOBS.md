@@ -42,6 +42,31 @@ Total ~230% of a core of job time, against the ~2.2 cores the job manager
 runs in a race (SPURS_ADMIT_STATS). Edge is the largest by far, and almost
 all of it is dispatch rather than work.
 
+## Edge: the PPU side so far
+
+- The job commands (`0x00C00001` + descriptor EA, 16 per 128-byte line, from
+  data+0x80 of the queue, e.g. 0xDBDD80) are stored by guest function
+  0x003A6880 on PPU threads 5 and 6 (named "10025310"/"100253a0", entry
+  0x71C078). It is not a small push but the whole Edge submission builder
+  (~1,650 lifted lines): it reads the geometry segment state, builds the
+  192-byte descriptors and input lists, and writes the commands; r8 carries
+  the Edge module's EA (0x694100). Its only direct caller is 0x003A4A10,
+  itself reached through a function pointer (a task run by those threads).
+- The queue's control line (data+0x00..0x7F, e.g. 0xDBDD00) is written by a
+  small Wws job-queue library around 0x479304-0x47A400 (0x479304, 0x479788,
+  0x47983C, called from 0x47A278 and others; main thread, threads 8 and 17):
+  header (the job manager's EA 0x6F7380, 0x2D80, ...) and 0xFFFF fills --
+  initialisation and reset. No high-rate plain stores to it in a race, so
+  the run-time publish is atomic (lwarx/stwcx, not seen by PPU_WWATCH) or
+  goes through that library.
+- Consumer: the RSX, which parks on the command-buffer hole each job fills.
+  Nothing on the PPU seen waiting for Edge results yet.
+- Owning a PPU function natively: the lift has no per-function override, and
+  `--weak` would make all ~30k functions weak (no inlining). A targeted way:
+  compile only the chunk that defines func_X with `-Dfunc_X=func_X_lifted`
+  (the function table and callers live in other chunks), and define func_X
+  in port code, calling func_X_lifted where it declines.
+
 ## Next
 
 1. PPU side, per queue: where jobs are built and pushed (Edge: guest
