@@ -459,19 +459,3 @@ void (func_003A6880)(ppu_context* ctx)
     if (now - l >= 5 && last.compare_exchange_strong(l, now))
         fprintf(stderr, "[edge-submit] native: %llu calls, %llu draws, %llu failed\n", g_native_calls.load(), g_native_jobs.load(), g_native_fail.load());
 }
-
-/* ---- Another Edge draw path (0x003A74C8): counted until it is understood ---- */
-void func_003A74C8_lifted(ppu_context* ctx);
-namespace {
-std::atomic<unsigned long long> g_other{0};
-std::atomic<long long> g_other_last{0};
-}  // namespace
-void (func_003A74C8)(ppu_context* ctx)
-{
-    g_other++;
-    const long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    long long l = g_other_last.load();
-    if (now - l >= 5 && g_other_last.compare_exchange_strong(l, now))
-        fprintf(stderr, "[edge-submit] 0x3A74C8: %llu calls\n", g_other.load());
-    func_003A74C8_lifted(ctx);
-}

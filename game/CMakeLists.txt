@@ -313,7 +313,6 @@ target_link_libraries(hdfury PRIVATE hdfury_lifted)
 # does not handle. Only the defining chunks recompile when this list changes.
 set(HDFURY_PPU_OWNED
     003A6880    # Edge submission builder (edge_submit.cpp)
-    003A74C8    # another Edge draw path (edge_submit.cpp, counted for now)
 )
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"

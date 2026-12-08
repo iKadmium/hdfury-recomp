@@ -141,11 +141,16 @@ Race results (2026-12-08):
 
 ### Still on the SPU
 
-- A second Edge draw path, guest 0x003A74C8 (~6.6k calls/s in a race, ~11k
-  Edge jobs/s), reached through a pointer; it sets up a shader (0x5914E8)
-  and queues Edge jobs from the same descriptor ring. Owned (counted only)
-  for now; next to reverse-engineer.
-- Not job builders, for the record: 0x003A6280 sets up the per-view Edge
+- The rest of Edge (~11k jobs/s in a race) is queued by the SPU: the
+  LiveRcsBlackBox job module (c94c11297c60) PUTs Edge job commands (8 bytes,
+  from its LS 0x119D0/0x119D8) into both EdgeGeom rings and 256-byte
+  descriptors (from LS 0x11AE0) into the descriptor rings. Together with its
+  writes into RSX local memory (0xC07Cxxxx), it looks like an SPU-side
+  render-command builder: the next thing to reconstruct, and with it the rest
+  of Edge.
+- Not Edge submitters, for the record: 0x003A74C8 is per-material setup
+  (binding table R+0xF0, shader, constants via 0x591738/0x591A70, direct
+  draws via 0x460D38); 0x003A6280 sets up the per-view Edge
   block (viewport, scissor, matrix; R+0x140, the shared 0x80 block in every
   job's DMA list); 0x003AD144 / 0x003AD30C switch the gcm context between
   16 KB stream segments.
