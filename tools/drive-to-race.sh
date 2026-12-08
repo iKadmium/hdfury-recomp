@@ -32,6 +32,12 @@ while kill -0 "$PID" 2>/dev/null && [ $SECONDS -lt $deadline ]; do
     [ "$screen" != "$last" ] && { echo "[drive] screen: $screen"; last="$screen"; }
     case "$screen" in
         InGame|HUD) break ;;
+        # No input from the studio logo to the main menu: those screens move on
+        # by themselves (the autosave warning after 5 s), and CROSS held on
+        # the frame the autosave warning redirects to the main menu sends the
+        # game back to the warning for good (docs/PLAN.md). The log trails
+        # the game, so stop well before the warning shows.
+        "Studio Logo"|EpilepsyWarning|"Save Warning"|EULA|"Update Announcement") ;;
         *) [ -s "$PAD" ] || echo 0x4000 > "$PAD" ;;   # CROSS through every menu
     esac
 done

@@ -643,9 +643,24 @@ to **02.51**) into native executables, built on
        native; if not, make the output tolerate a late block (wait briefly or
        time-stretch instead of playing silence). The AUDIO_RATE hole counter
        can't tell a late block from real silence.
-     - The autosave-screen stall: in one occurrence the main-menu music was
-       playing while the screen stayed on the autosave notice, so the game
-       moved on and only presentation stuck.
+     - The autosave-screen stall (found 2026-12-08): game logic, not
+       presentation or threading. After the profile autoload the save
+       manager (update 0x00172D6C, state +0xF0, timer +0xFC) shows the Save
+       Warning and redirects to the main menu after 5.0 s or on CROSS. With
+       CROSS already held on the frame the redirect becomes possible (pressed
+       just before "auto load profile success"), the flow goes EULA -> Update
+       Announcement -> back to Save Warning and stays there (state 2 -> 1 via
+       the entry selector around 0x00172730, which matches on the redirect
+       flag +0xF4); every later press is ignored. The save manager and the
+       screen switches run on the same game thread. Repro:
+       HDFURY_PRESS_AFTER_PROFILE=0 (game/autosave_probe.cpp presses CROSS 0
+       ms after the message; out-of-tree out/autosave_probe.sh) stalls 2/2;
+       +100 ms and later never did. The race driver (tools/drive-to-race.sh)
+       pressed every 2 s and sometimes hit it; it no longer presses from the
+       studio logo to the main menu (those screens advance by themselves).
+       Open: whether a person can hit it on hardware (same window: CROSS
+       down as the load finishes); a guard in the port would need the
+       selector understood first.
      - Zero-copy vertices are OFF by default (main.cpp sets
        PS3RECOMP_VK_ZERO_COPY=0; =1 re-enables): read in place, a vertex
        buffer can be rewritten by the game after the RSX thread has written
@@ -741,7 +756,8 @@ to **02.51**) into native executables, built on
          and fps is unchanged while throttled.
        - Seen twice in ~25 runs (with and without native audio): boot stuck
          on the Autosave Information screen with its spinner; a rerun is
-         fine. Not yet investigated.
+         fine. Explained since: CROSS held as the autoload finishes (see "The
+         autosave-screen stall" above).
      - Waits and idling (branch perf/main-thread):
        - sys_lwcond_wait was a 1 ms poll with no-op signals; it now blocks on
          a host condition variable that signal/signal_all/signal_to wake

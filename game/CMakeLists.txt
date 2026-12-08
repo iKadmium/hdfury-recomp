@@ -282,6 +282,7 @@ add_executable(hdfury
     jm_trace.cpp
     jm_native.cpp
     edge_submit.cpp
+    autosave_probe.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -313,6 +314,11 @@ target_link_libraries(hdfury PRIVATE hdfury_lifted)
 # does not handle. Only the defining chunks recompile when this list changes.
 set(HDFURY_PPU_OWNED
     003A6880    # Edge submission builder (edge_submit.cpp)
+    0051C9E4    # the game's printf (autosave_probe.cpp, diagnostics)
+    0051C974    # the game's other printf (autosave_probe.cpp, diagnostics)
+    00172D6C    # save manager update (autosave_probe.cpp, diagnostics)
+    00172D4C    # save manager dialog callbacks (autosave_probe.cpp, diagnostics)
+    00172D40
 )
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"
