@@ -631,6 +631,21 @@ to **02.51**) into native executables, built on
        race window started early and is left out).
      - Next on the RSX thread: vk_raw_copy (now ~22%), FIFO parsing (~16%),
        texture hashing (~13%), fragment-program reads and hashes (~14%).
+     - Audio glitches at slowdowns (branch audio/glitches): the game's main
+       port ring is 8 blocks (2048 samples, 42.7 ms at 48 kHz) and MultiStream
+       writes only 2-4 blocks ahead. The WASAPI path kept its whole ~60 ms
+       device buffer full, so it read the ring ahead of what had been
+       written. Patch 0025 keeps AUDIO_QUEUE_BLOCKS (default 4, 21.3 ms)
+       queued; the mixer's lead went to 3-5 blocks (16-27 ms). main.cpp also
+       raises the SPU mixer and Audio MS Update threads to highest priority
+       (HDFURY_AUDIO_PRIO=0 off). By ear: less glitching, still occasional
+       stalls longer than the lead. Expected to improve as SPU work moves
+       native; if not, make the output tolerate a late block (wait briefly or
+       time-stretch instead of playing silence). The AUDIO_RATE hole counter
+       can't tell a late block from real silence.
+     - The autosave-screen stall: in one occurrence the main-menu music was
+       playing while the screen stayed on the autosave notice, so the game
+       moved on and only presentation stuck.
      - Zero-copy vertices are OFF by default (main.cpp sets
        PS3RECOMP_VK_ZERO_COPY=0; =1 re-enables): read in place, a vertex
        buffer can be rewritten by the game after the RSX thread has written
