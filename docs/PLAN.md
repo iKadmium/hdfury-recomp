@@ -631,6 +631,25 @@ to **02.51**) into native executables, built on
        race window started early and is left out).
      - Next on the RSX thread: vk_raw_copy (now ~22%), FIFO parsing (~16%),
        texture hashing (~13%), fragment-program reads and hashes (~14%).
+     - Other craft and trails slow the race (2026-12-09, branch perf/trails):
+       per frame, slow frames (over 20 ms) carry ~1,150 draws against ~700,
+       and the walker spends ~17.9 ms on them against ~9.8 ms: ~18 us per
+       extra draw. The extra draws are nearly all opaque Edge geometry
+       (triangles, s32k positions, blend off): ship and scenery meshes in
+       256-index pieces. The blended trail draws themselves add only a few.
+       The game flips with two display buffers, so with the vsync stall a
+       frame over 16.7 ms shows for two vblanks. A one-deep flip queue
+       instead (hold before a flip only while the previous one is in this
+       vblank) gained no fps, back to back with the strict stall, and its
+       frame timing matched far worse (698 vs 1,120 of ~1,340 frames): not
+       adopted. Per-draw cost is the lever.
+       - RSX thread sampled (patch 0031 names modules outside the exe and
+         their exe caller; tools/sample-sym.py): ~36% idle in frame_clock,
+         ~8% in getenv from vk_zp_setup, which ran it before every draw
+         (patch 0030 fixes that), vk_raw_copy ~5%, the FIFO walk ~4-6%,
+         fragment-program reads and hashes ~6% (every draw has its own FP
+         copy: constants are patched into the microcode), texture hashing
+         ~3%, the AMD driver from vk_eng_draw_impl ~3%.
      - Audio glitches at slowdowns (branch audio/glitches): the game's main
        port ring is 8 blocks (2048 samples, 42.7 ms at 48 kHz) and MultiStream
        writes only 2-4 blocks ahead. The WASAPI path kept its whole ~60 ms

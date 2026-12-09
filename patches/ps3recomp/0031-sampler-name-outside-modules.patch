@@ -1,0 +1,67 @@
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -670,11 +670,49 @@
+     }
+     s_samp_rvas[s_samp_rva_n++] = (rip >= base && rip < end) ? (uint32_t)(rip - base) : 0u;
+ }
++/* Single-thread sampling (PS3_SAMPLE_MAIN / PS3_SAMPLE_DRAIN) also names a
++ * sample outside the executable: the module it is in, and the first frame
++ * back up its stack that is in the executable -- so 40% "outside the exe"
++ * splits into "ntdll, waiting in frame_clock" and "ucrtbase, called from
++ * vk_zp_setup". Each line is "<rva> <exe caller rva> <module index>", and
++ * "# mod <index> <name>" lines name the modules. */
++static char s_mod_names[64][64]; static uintptr_t s_mod_base[64]; static int s_mod_n;
++static uint32_t* s_samp_caller; static uint32_t s_samp_caller_cap; static uint8_t* s_samp_mod;
++static void samp_rva_record_ctx(const CONTEXT* in)
++{
++    samp_rva_record((uintptr_t)in->Rip);
++    if (!s_samp_rva_file || !s_samp_rva_n) return;
++    if (s_samp_caller_cap != s_samp_rva_cap) {
++        s_samp_caller = (uint32_t*)realloc(s_samp_caller, s_samp_rva_cap * sizeof(uint32_t)); s_samp_mod = (uint8_t*)realloc(s_samp_mod, s_samp_rva_cap);
++        s_samp_caller_cap = s_samp_rva_cap;
++    }
++    if (!s_samp_caller || !s_samp_mod) return;
++    uint32_t* slot = &s_samp_caller[s_samp_rva_n - 1]; *slot = 0;
++    if (s_samp_rvas[s_samp_rva_n - 1]) return;
++    PVOID mb = NULL; RtlPcToFileHeader((PVOID)in->Rip, &mb);
++    int mi = -1;
++    for (int i = 0; i < s_mod_n; i++) if (s_mod_base[i] == (uintptr_t)mb) mi = i;
++    if (mi < 0 && s_mod_n < 63) {
++        mi = s_mod_n++; s_mod_base[mi] = (uintptr_t)mb;
++        char b[MAX_PATH] = "?"; if (mb) GetModuleFileNameA((HMODULE)mb, b, MAX_PATH);
++        const char* q = strrchr(b, '\\'); snprintf(s_mod_names[mi], 64, "%s", q ? q + 1 : b);
++    }
++    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
++    CONTEXT u = *in; uint32_t caller = 0;
++    for (int k = 0; k < 40 && u.Rip; k++) {
++        if (u.Rip >= base && u.Rip < base + 0x20000000ull) { caller = (uint32_t)(u.Rip - base); break; }
++        DWORD64 ib = 0; PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(u.Rip, &ib, NULL);
++        if (!fe) { u.Rip = *(DWORD64*)u.Rsp; u.Rsp += 8; continue; }
++        PVOID hd; DWORD64 ef; RtlVirtualUnwind(UNW_FLAG_NHANDLER, ib, u.Rip, fe, &u, &hd, &ef, NULL);
++    }
++    *slot = caller; s_samp_mod[s_samp_rva_n - 1] = (uint8_t)(mi < 0 ? 63 : mi);
++}
+ static void samp_rva_flush(void)
+ {
+     if (!s_samp_rva_file) return;
++    for (int i = 0; i < s_mod_n; i++) fprintf(s_samp_rva_file, "# mod %d %s\n", i, s_mod_names[i]);
+     fprintf(s_samp_rva_file, "# %llu ms\n", (unsigned long long)GetTickCount64());  /* block end */
+-    for (uint32_t i = 0; i < s_samp_rva_n; i++) fprintf(s_samp_rva_file, "%x\n", s_samp_rvas[i]);
++    for (uint32_t i = 0; i < s_samp_rva_n; i++) fprintf(s_samp_rva_file, "%x %x %d\n", s_samp_rvas[i], s_samp_caller && i < s_samp_caller_cap ? s_samp_caller[i] : 0, s_samp_mod && i < s_samp_caller_cap ? s_samp_mod[i] : 63);
+     fflush(s_samp_rva_file);
+     s_samp_rva_n = 0;
+ }
+@@ -708,10 +746,10 @@
+         }
+         if (main_h) {
+             if (SuspendThread(main_h) != (DWORD)-1) {
+-                CONTEXT c; c.ContextFlags = CONTEXT_CONTROL;
++                CONTEXT c; c.ContextFlags = CONTEXT_FULL;
+                 if (GetThreadContext(main_h, &c)) {
+                     s_samp_total++;
+-                    samp_rva_record((uintptr_t)c.Rip);
++                    samp_rva_record_ctx(&c);
+                     uint32_t g = samp_lookup((uintptr_t)c.Rip);
+                     if (!g && s_samp_main > 0) g = samp_stack_guest(main_h, &c);
+                     if (g) { s_samp_guest++; samp_hit(g); samp_tid_hit(one_tid);
