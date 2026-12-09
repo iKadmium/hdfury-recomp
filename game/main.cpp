@@ -275,6 +275,7 @@ static DWORD WINAPI hitch_sampler(LPVOID)
  * a short spin) and runs the handler itself at once, as the PS3's interrupt
  * thread does. */
 extern "C" void ppu_gcm_pump(void);
+extern "C" void* cellGcm_fifo_kick_event(void);
 static volatile LONG g_vblank_thread = 0;
 static void vblank_clock(void*)
 {
@@ -295,6 +296,7 @@ static void vblank_clock(void*)
         cellGcmTickVBlank();
         cellGcmTickFlip();
         ppu_gcm_pump();
+        SetEvent((HANDLE)cellGcm_fifo_kick_event());   /* a walker held at a flip goes on now */
         next += period;
         if ((double)n.QuadPart - next > 4 * period) next = (double)n.QuadPart + period;   /* stalled: resync */
     }
@@ -866,6 +868,7 @@ int main(int argc, char** argv)
      * further) for its automatic exposure; reading stale memory there, it
      * overexposed everything (RPCS3 as reference). 0 turns it off. */
     if (!getenv("RSX_ENGINE_WRITEBACK")) set_env("RSX_ENGINE_WRITEBACK", "20000");
+    if (!getenv("GCM_FLIP_VSYNC_STALL")) set_env("GCM_FLIP_VSYNC_STALL", "1");
     /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
      * every draw, clear and texture upload was its own submission followed by
      * a wait for the GPU: in the race the game waited on the RSX, which waited
