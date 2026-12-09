@@ -17,7 +17,7 @@ diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
      wprof_note_walker();
      g_gcm_drain_tid = GetCurrentThreadId();
      const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
-@@ -2380,8 +2382,22 @@
+@@ -2380,8 +2382,20 @@
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. `end_off`: the IO
   * offset just past the command the word belongs to. */
@@ -28,19 +28,17 @@ diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 + * writes the ones that have arrived. All on the drain's thread. */
 +void (*g_rsx_zpass_enable)(int on) = NULL;
 +void (*g_rsx_zpass_clear)(void) = NULL;
-+int  (*g_rsx_zpass_report)(u32 ea, u32 samples) = NULL;
++int  (*g_rsx_zpass_report)(u32 ea) = NULL;
 +void (*g_rsx_zpass_poll)(void) = NULL;
 +
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
  {
-+    static u32 s_zp_samples = 1;   /* per pixel: the guest's surface antialiasing (ours has one) */
-+    if (m == 0x208u) { const u32 aa = (v >> 12) & 0xFu; s_zp_samples = aa == 3u ? 2u : aa >= 4u ? 4u : 1u; }
 +    if (m == 0x17CCu && g_rsx_zpass_enable) g_rsx_zpass_enable(v != 0);
 +    if (m == 0x17C8u && v == 1u && g_rsx_zpass_clear) g_rsx_zpass_clear();
      extern u32 g_rsx_last_reference;
      /* NV4097 back-end write / texture-read semaphore release: the label lands
       * inside rsx_process_method, so publish `get` past the command first, as
-@@ -2401,9 +2417,11 @@
+@@ -2401,9 +2415,11 @@
       * later fence in the same batch overwrite it. */
      if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
      /* NV4097_GET_REPORT: (type << 24) | offset into the report
@@ -55,12 +53,12 @@ diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
      if (m == 0x1A8) s_report_dma = v;
      if (m == 0x1800) {
          const u32 off = v & 0xFFFFFFu, idx = off / 16u;
-@@ -2417,7 +2435,8 @@
+@@ -2417,7 +2433,8 @@
              if (rea) {
                  vm_write32(rea, (u32)(ts >> 32));
                  vm_write32(rea + 4u, (u32)ts);
 -                vm_write32(rea + 8u, val);
-+                if (!((v >> 24) == 1u && g_rsx_zpass_report && g_rsx_zpass_report(rea + 8u, s_zp_samples)))
++                if (!((v >> 24) == 1u && g_rsx_zpass_report && g_rsx_zpass_report(rea + 8u)))
 +                    vm_write32(rea + 8u, val);
                  vm_write32(rea + 12u, 0u);
              } else { static int un = 0; if (PS3_LOG_FIRST(un, 4)) printf("[GET_REPORT] main-memory offset 0x%X is not IO-mapped%c", off, 10); }
@@ -86,7 +84,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  static void vk_eng_flush(void);
  static int vk_eb_active(void);       /* batching decided on and on */
  static u32 vk_eb_max(void);
-@@ -5203,9 +5205,111 @@
+@@ -5203,9 +5205,112 @@
   * raw streams. Returns 1 only when a raw draw cannot be drawn that way (the
   * engine then expands the vertices and calls again); every other early
   * return is a draw dropped, as before. */
@@ -99,7 +97,9 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
 + * the range and the batch it ends in, and is written to guest memory once that
 + * batch's fence has signalled. Results are never read before then: a query's
 + * reset is recorded with its draw, so an unsubmitted one still holds its
-+ * previous use. Nothing waits for the GPU.
++ * previous use. Nothing waits for the GPU. Counts are host pixels: the engine
++ * renders an antialiased guest surface at its sample resolution (2560x720 for
++ * 2x 720p), so they are the guest's samples already.
 + * -------------------------------------------------------------------------*/
 +#define VK_ZP_QUERIES 2048u
 +#define VK_ZP_REPORTS 256u
@@ -108,12 +108,12 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
 +    VkQueryPool pool;
 +    int enabled;
 +    u32 next, start;                 /* next query number; the first since the clear */
-+    struct { u32 ea, samples, from, to; unsigned long long gen; } rep[VK_ZP_REPORTS];
++    struct { u32 ea, from, to; unsigned long long gen; } rep[VK_ZP_REPORTS];
 +    u32 rhead, rtail;
 +} s_zp;
 +extern void (*g_rsx_zpass_enable)(int on);
 +extern void (*g_rsx_zpass_clear)(void);
-+extern int  (*g_rsx_zpass_report)(u32 ea, u32 samples);
++extern int  (*g_rsx_zpass_report)(u32 ea);
 +extern void (*g_rsx_zpass_poll)(void);
 +
 +static int vk_zp_done(unsigned long long gen)
@@ -147,19 +147,18 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
 +            if (pvkGetQueryPoolResults(s_vk.device, s_zp.pool, q % VK_ZP_QUERIES, 1, sizeof c, &c, sizeof c, 0) != VK_SUCCESS) { sum = 0xFFFFu; break; }
 +            sum += c;
 +        }
-+        sum *= s_zp.rep[r].samples;
 +        vk_zp_write(s_zp.rep[r].ea, sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)sum);
 +        s_zp.rtail++;
 +    }
 +}
 +static void vk_zp_enable(int on) { s_zp.enabled = on; }
 +static void vk_zp_clear(void) { s_zp.start = s_zp.next; }
-+static int vk_zp_report(u32 ea, u32 samples)
++static int vk_zp_report(u32 ea)
 +{
 +    vk_zp_poll();
 +    if (s_zp.rhead - s_zp.rtail >= VK_ZP_REPORTS) return 0;
 +    const u32 r = s_zp.rhead++ % VK_ZP_REPORTS;
-+    s_zp.rep[r].ea = ea; s_zp.rep[r].samples = samples;
++    s_zp.rep[r].ea = ea;
 +    s_zp.rep[r].from = s_zp.start; s_zp.rep[r].to = s_zp.next;
 +    s_zp.rep[r].gen = s_gen_sub + (s_eb_pending ? 1u : 0u);
 +    return 1;
@@ -198,7 +197,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      if (!s_e2.pipeline || !vertex_count) return raw ? 1 : 0;
      if (!raw && (!vertices || !stride)) return 0;
      if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) return 0;
-@@ -5333,7 +5437,9 @@
+@@ -5333,7 +5438,9 @@
      VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                    .renderPass = rp, .framebuffer = fb,
                                    .renderArea = { { 0, 0 }, { w, h } } };
@@ -208,7 +207,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
      VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
      if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
-@@ -5378,6 +5484,7 @@
+@@ -5378,6 +5485,7 @@
      } else {
          pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
      }
@@ -216,7 +215,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      pvkCmdEndRenderPass(s_vk.cmd);
      if (!batched) { vk_submit_and_wait(); return 0; }
      s_eb.draws++;
-@@ -5572,6 +5679,9 @@
+@@ -5572,6 +5680,9 @@
      /* Per-target colour mask and blend enable (an MRT set's targets B..D
       * have their own); without it every target takes target A's. */
      want.independentBlend = have.independentBlend;
