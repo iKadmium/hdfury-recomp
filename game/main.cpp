@@ -861,6 +861,11 @@ int main(int argc, char** argv)
      * every frame and showed it worst (spiky streaks on ship select, at
      * slowdowns most). PS3RECOMP_VK_ZERO_COPY=1 turns it back on. */
     if (!getenv("PS3RECOMP_VK_ZERO_COPY")) set_env("PS3RECOMP_VK_ZERO_COPY", "0");
+    /* Small colour targets in main memory are written back for the CPUs (local
+     * patch 0027). The game averages each frame down to one (160x90, shrunk
+     * further) for its automatic exposure; reading stale memory there, it
+     * overexposed everything (RPCS3 as reference). 0 turns it off. */
+    if (!getenv("RSX_ENGINE_WRITEBACK")) set_env("RSX_ENGINE_WRITEBACK", "20000");
     /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
      * every draw, clear and texture upload was its own submission followed by
      * a wait for the GPU: in the race the game waited on the RSX, which waited
