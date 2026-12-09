@@ -283,6 +283,7 @@ add_executable(hdfury
     jm_native.cpp
     edge_submit.cpp
     autosave_probe.cpp
+    debug_weapons.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -319,6 +320,7 @@ set(HDFURY_PPU_OWNED
     00172D6C    # save manager update (autosave_probe.cpp, diagnostics)
     00172D4C    # save manager dialog callbacks (autosave_probe.cpp, diagnostics)
     00172D40
+    00291798    # the pickup roll (debug_weapons.cpp: HDFURY_FORCE_WEAPON)
 )
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"
