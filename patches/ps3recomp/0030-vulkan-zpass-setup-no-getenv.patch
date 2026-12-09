@@ -1,0 +1,17 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -5343,9 +5343,12 @@
+ 
+ static void vk_zp_setup(void)
+ {
++    /* Runs before every draw: only the flag test may happen each time. A
++     * getenv here (a locked scan of the environment) cost ~8% of the RSX
++     * thread in a race. */
++    if (s_zp.on) return;
+     g_rsx_readback_start = vk_arb_start; g_rsx_readback_poll = vk_arb_poll;
+     const char* e = getenv("GCM_ZPASS");
+-    if (s_zp.on) return;
+     s_zp.on = -1;
+     if (e && *e == '0') return;
+     if (!s_zp_precise) { VK_LOG("zpass: no precise occlusion queries; reports say visible\n"); return; }
