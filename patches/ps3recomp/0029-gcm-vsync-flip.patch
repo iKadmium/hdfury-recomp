@@ -1,0 +1,91 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2322,8 +2322,37 @@
+ /* Host thread that last walked the FIFO, for PS3_SAMPLE_DRAIN. */
+ volatile unsigned long g_gcm_drain_tid;
+ 
++/* GCM_FLIP_VSYNC_STALL=1: the RSX's vsync flip. On hardware the command
++ * processor stops at a flip until the vblank that shows it, so the commands
++ * after it -- the frame's closing reference write a title waits on before it
++ * starts the next frame -- run just after a vblank, and a title can never get
++ * more than one flip per vblank ahead of the display. Without the stall the
++ * walker went straight on, and WipEout HD ran two frames inside one vblank
++ * and then none, feeding its physics alternating time steps: its ships
++ * jittered. The walker stops at each flip word (it already ends its pass
++ * there) and resumes once the vblank count has moved on. */
++static int s_flip_vsync_stall = -1;
++static volatile u32 s_flip_gate, s_flip_gate_vbl;
++static int gcm_flip_vsync_stall(void)
++{
++    if (s_flip_vsync_stall < 0) {
++        const char* e = getenv("GCM_FLIP_VSYNC_STALL");
++        s_flip_vsync_stall = e && *e == '1';
++        if (s_flip_vsync_stall) fprintf(stderr, "[gcm] the walker holds at each flip until the next vblank\n");
++    }
++    return s_flip_vsync_stall;
++}
++static void gcm_flip_gate_arm(void)
++{
++    if (gcm_flip_vsync_stall()) { s_flip_gate_vbl = s_vblank_count; s_flip_gate = 1; }
++}
++
+ void cellGcm_rsx_process_fifo(void)
+ {
++    if (s_flip_gate) {
++        if (s_vblank_count == s_flip_gate_vbl) return;
++        s_flip_gate = 0;
++    }
+     { extern void (*g_rsx_zpass_poll)(void); if (g_rsx_zpass_poll) g_rsx_zpass_poll(); }
+     { extern void rsx_draw_engine_writeback(int flipped); static u32 flips;
+       const int flipped = flips != s_flip_request_count; flips = s_flip_request_count;
+@@ -2760,6 +2789,7 @@
+             } else {
+                 cellGcmSetFlipCommand(w & 0xFFu);
+             }
++            gcm_flip_gate_arm();
+             /* ...unless the FIFO is badly backlogged. One flip per drain is
+              * right while `get` is keeping up with `put`; when it is megabytes
+              * behind it is a deadlock, because the title's ring can only be
+@@ -2862,6 +2892,7 @@
+         }
+         if (type == 0 || type == 2) {          /* method (incrementing / NI) */
+             u32 count  = (w >> 18) & 0x7FF;
++            int flip_method = 0;
+             u32 method = w & 0x1FFCu;
+             u32 subch  = (w >> 13) & 7;
+             /* TCONST_FIFO=1: how the title actually streams vertex constants.
+@@ -3137,6 +3168,8 @@
+                     cellGcmQueueUserCommand(vm_read32(dea));
+                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
+                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
++                    gcm_flip_gate_arm();
++                    flip_method = 1;
+                 } else if (subch == 0 || (subch == 1 && !s1_2d)) {
+                     gcm_3d_method(&s_state, m, vm_read32(dea), legacy_state_live, s_fifo_getoff + 4 + count * 4);
+                 } else
+@@ -3144,6 +3177,11 @@
+                 }
+             }
+             s_fifo_getoff += 4 + count * 4;
++            /* A driver-method flip ends the pass as a flip word does (above),
++             * so the present comes before the next frame's commands -- and,
++             * with GCM_FLIP_VSYNC_STALL, the walker then holds for the vblank. */
++            if (flip_method && gcm_flip_vsync_stall() &&
++                gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES) { why = "flip"; break; }
+             continue;
+         }
+         { static int _uw = 0; if (PS3_LOG_FIRST(_uw, 16) && getenv("RTT_DUMP"))
+@@ -3474,6 +3512,12 @@
+         if (vm_read32(ctx + 0x8) + bytes > vm_read32(ctx + 0x4)) gcm_fifo_next_segment(ctx);
+         return vm_read32(ctx + 0x8) + bytes <= vm_read32(ctx + 0x4);
+     }
++    /* The slack is the reserve a ring needs before it wraps. A context with no
++     * buffer-full callback is one the title fills and resets itself, and may
++     * be smaller than the slack: WipEout HD writes each flip into its own
++     * 4 KB context and CALLs it from the main stream. Refusing those flipped
++     * at call time, ahead of the frame's commands. */
++    if (!vm_read32(ctx + 0xC)) return vm_read32(ctx + 0x8) + bytes <= vm_read32(ctx + 0x4);
+     return vm_read32(ctx + 0x8) + bytes + GCM_RECYCLE_SLACK <= vm_read32(ctx + 0x4);
+ }
+ 
