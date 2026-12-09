@@ -1,11 +1,18 @@
 """Patch weaponstats_*.xml in a PSARC copy so every pickup is the given weapon (a test aid).
 
-usage: weapon-odds.py <archive copy, patched in place> [weapon=Quake]
+usage: weapon-odds.py <archive copy, patched in place> [weapon=Quake] [ai=same|none]
 (normally run by tools/weapon-test-hdd0.sh)
 
 Each Pickupodds <Stats ai= human= back= front=> weight (back and front are the
 odds when last and when leading) becomes zeros of the same
 width, except the chosen weapon's, which become 9s, so the XML keeps its length.
+ai=none zeroes the chosen weapon's AI weight too -- but the pickup roll
+(guest 0x00291798) then has nothing to offer anyone, the player included.
+
+For Quake: the roll withholds it while another quake is in progress (a
+counter the roll checks before counting Quake's weight), so with every AI
+ship holding quakes the player rarely gets one. The AI fire them nearly
+nonstop, though, which is what a track-lift test needs.
 The entry's zlib blocks are re-encoded to exactly their original slot sizes
 (deflate plus a final stored block sized to fit; no padding).
 """
@@ -13,6 +20,7 @@ import re, struct, sys, zlib
 
 path = sys.argv[1]
 weapon = sys.argv[2] if len(sys.argv) > 2 else 'Quake'
+ai_same = not (len(sys.argv) > 3 and sys.argv[3] == 'ai=none')
 f = open(path, 'r+b')
 h = f.read(32)
 magic, ver, comp, toc_len, ent_sz, n, block, flags = struct.unpack('>4sI4sIIIII', h)
@@ -65,7 +73,8 @@ def fix(m):
         typ = w.group(1)
         def num(a):
             v = a.group(2)
-            return a.group(1) + ('9' * len(v) if typ == weapon else '0' * len(v)) + '"'
+            on = typ == weapon and (ai_same or not a.group(1).startswith('ai'))
+            return a.group(1) + ('9' * len(v) if on else '0' * len(v)) + '"'
         return re.sub(r'((?:ai|human|back|front)=")(\d+)"', num, w.group(0))
     return re.sub(r'<Weapon type="(\w+)">\s*<Stats[^>]*>', stat, body)
 
@@ -96,5 +105,5 @@ for k, nm in enumerate(names):
     odds = ''.join(re.findall(r'<Pickupodds.*?</Pickupodds>', new, flags=re.S))
     for w in re.findall(r'(?:ai|human|back|front)="(\d+)"', odds):
         assert set(w) <= {'0'} or set(w) <= {'9'}, ('weight left unchanged', nm, w)
-    q = len(re.findall(r'type="%s">\s*<Stats ai="9+" back="9+" front="9+" human="9+"' % weapon, new))
+    q = len(re.findall(r'type="%s">\s*<Stats ai="(?:0+|9+)" back="9+" front="9+" human="9+"' % weapon, new))
     print('patched', nm, 'classes with only %s:' % weapon, q)
