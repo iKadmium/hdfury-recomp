@@ -1,0 +1,86 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2462,6 +2462,12 @@
+     const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
+         rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
+         rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
++    /* Alpha to coverage: both the antialiasing and the A2C enable set, on an
++     * antialiased surface. How a title cuts out sprites and foliage with
++     * neither blending nor an alpha test; without it their whole quads draw. */
++    const u32 aa_mode = (rsx_dsp_reg(&g.rsx, 0x0208u) >> 12) & 0xFu;
++    const u32 a2c = !fixed && (rsx_dsp_reg(&g.rsx, 0x1D7Cu) & 0x11u) == 0x11u
++                        ? (aa_mode == 3u ? 2u : aa_mode >= 4u ? 4u : 0u) : 0u;
+     const u32 cube_mask = eng_cube_mask();
+     const u32 vol_mask = eng_volume_mask();
+     const u32 vtex_mask = eng_vtex_mask();
+@@ -2540,6 +2546,7 @@
+         const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
+         key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
+         if (srgb_output) key = eng_fnv1a(&srgb_output, sizeof srgb_output, key);
++        if (a2c) { const u32 k = 0xA2C00000u | a2c; key = eng_fnv1a(&k, sizeof k, key); }
+         if (gamma_units) key = eng_fnv1a(gamma_masks, sizeof gamma_masks, key);
+         if (expand_units) key = eng_fnv1a(expand_masks, sizeof expand_masks, key);
+         key = eng_fnv1a(&cube_mask, sizeof cube_mask, key);
+@@ -2612,6 +2619,10 @@
+             rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
+                                              rs->alpha_func) < 0)
+             fi = -1;
++        if (fi > 0 && a2c && rsx_fp_apply_alpha_coverage(s_ps_hlsl, sizeof s_ps_hlsl, a2c) < 0) {
++            static u32 said;   /* drawn uncut rather than dropped */
++            if (PS3_LOG_FIRST(said, 8)) fprintf(stderr, "[rsx engine] alpha to coverage not applied to a fragment program (unexpected text)\n");
++        }
+         if (fi > 0 && dbz) {
+             if (rsx_fp_apply_depth_bounds(s_ps_hlsl, sizeof s_ps_hlsl, dbz - 1u) > 0) {
+                 dbz_bit = 1u << (dbz - 1u);   /* read with Load: no rsx_samp[] names it */
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1919,6 +1919,33 @@
+            color_format != 0x0Bu && color_format != 0x0Cu && color_format != 0x0Du;
+ }
+ 
++int rsx_fp_apply_alpha_coverage(char* hlsl, u32 capacity, u32 samples)
++{
++    if (!hlsl || !capacity) return -1;
++    char* marker = NULL;
++    for (char* p = strstr(hlsl, "    return "); p; p = strstr(p + 1, "    return ")) marker = p;
++    if (!marker) return -1;
++    const char* expression = marker + strlen("    return ");
++    const char* end = strstr(expression, ";\n}\n");
++    if (!end || end == expression || (size_t)(end - expression) >= 96) return -1;
++    char output[96];
++    memcpy(output, expression, (size_t)(end - expression));
++    output[end - expression] = 0;
++    const int mrt = fp_returns_struct(hlsl);
++    char suffix[512];
++    const int n = snprintf(suffix, sizeof suffix,
++        "    %s _rsx_cov = %s;\n"
++        "    uint2 _rsx_smp = uint2(input.position.xy) & 1u;\n"
++        "    if (_rsx_cov%s.a < (float(%s) + 0.5) / %u.0) discard;\n"
++        "    return _rsx_cov;\n}\n",
++        mrt ? "PSOutput" : "float4", output, mrt ? ".t0" : "",
++        samples == 4u ? "_rsx_smp.x * 2u + (_rsx_smp.x ^ _rsx_smp.y)" : "_rsx_smp.x", samples == 4u ? 4u : 2u);
++    const size_t prefix = (size_t)(marker - hlsl);
++    if (n < 0 || (size_t)n >= sizeof suffix || prefix + (size_t)n + 1 > capacity) return -1;
++    memcpy(marker, suffix, (size_t)n + 1);
++    return 1;
++}
++
+ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity)
+ {
+     static const char helper[] =
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -210,6 +210,10 @@
+  * Returns 1, or -1 without mutation for malformed source/insufficient space.
+  * Apply before alpha-test wrapping; disabled draws should skip this helper. */
+ int rsx_fp_apply_srgb_output(char* hlsl, u32 capacity);
++/* Alpha to coverage (NV4097_SET_ANTI_ALIASING_CONTROL / 0x1D7C) on a target
++ * held at its sample grid, so each fragment is one sample: it is kept when its
++ * alpha reaches that sample's threshold. samples: 2 (2x1) or 4 (2x2). */
++int rsx_fp_apply_alpha_coverage(char* hlsl, u32 capacity, u32 samples);
+ 
+ /* Gamma metadata is a post-filter/post-remap RGBA lane mask, with formats
+  * validated by rsx_texture_gamma_mask. EXP_TEX overrides gamma per fetch.

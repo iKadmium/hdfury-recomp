@@ -1,0 +1,127 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2325,6 +2325,9 @@
+ void cellGcm_rsx_process_fifo(void)
+ {
+     { extern void (*g_rsx_zpass_poll)(void); if (g_rsx_zpass_poll) g_rsx_zpass_poll(); }
++    { extern void rsx_draw_engine_writeback(int flipped); static u32 flips;
++      const int flipped = flips != s_flip_request_count; flips = s_flip_request_count;
++      if (rsx_draw_engine_enabled()) rsx_draw_engine_writeback(flipped); }
+     wprof_note_walker();
+     g_gcm_drain_tid = GetCurrentThreadId();
+     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -4504,6 +4504,47 @@
+     eng_present(g.last_flip_buffer);
+ }
+ 
++/* RSX_ENGINE_WRITEBACK=<max pixels> (0, the default: off). Small colour targets
++ * a title keeps in main memory are there for its CPUs to read: WipEout HD
++ * averages each frame down for its automatic exposure, and reading stale memory
++ * there raises the exposure to its maximum. Every one drawn since the last flip
++ * is written back. A backend that can (g_rsx_readback_start) copies it behind
++ * the draws already recorded and calls rsx_draw_engine_readback_done when the
++ * GPU has run them, a frame or so later; another is waited for. Called by the
++ * drain, on its thread, at every pass. */
++int  (*g_rsx_readback_start)(u32 surface, u32 location, u32 offset, u32 pitch) = NULL;
++void (*g_rsx_readback_poll)(void) = NULL;
++void rsx_draw_engine_readback_done(u32 location, u32 offset, u32 pitch, u32 w, u32 h, u8* rows)
++{
++    const int rgba = rsx_texture_argb_is_rgba();
++    for (u32 r = 0; r < h; r++) {
++        u8* dst = (u8*)eng_guest_ptr(NULL, location, offset + r * pitch, w * 4u);
++        if (!dst) return;
++        u8* src = rows + (size_t)r * w * 4u;
++        if (!rgba) eng_row_convert(src, src, w, 0, 1);
++        if (rsx_tiling_active()) rsx_tiled_write(&s_eng_mem, location, offset + r * pitch, src, w * 4u);
++        else                     memcpy(dst, src, (size_t)w * 4u);
++    }
++}
++
++void rsx_draw_engine_writeback(int flipped)
++{
++    static long max = -1;
++    if (max < 0) { const char* e = getenv("RSX_ENGINE_WRITEBACK"); max = e ? atol(e) : 0; }
++    if (!max || !g.ready) return;
++    if (g_rsx_readback_poll) g_rsx_readback_poll();
++    if (!flipped) return;
++    static unsigned long long seen[sizeof g.surfaces / sizeof g.surfaces[0]];
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const eng_surface* s = &g.surfaces[i];
++        if (!s->handle || s->location != 1 || (long)s->w * s->h > max || s->color_serial == seen[i]) continue;
++        seen[i] = s->color_serial;
++        if (g_rsx_readback_start && eng_transfer_bpp(s->fmt) == 4u &&
++            g_rsx_readback_start(s->handle, s->location, s->offset, s->pitch)) continue;
++        rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
++    }
++}
++
+ void rsx_draw_engine_note_flip(u32 buffer_id)
+ {
+     g.last_flip_buffer = buffer_id & 7u;
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -5291,8 +5291,59 @@
+     return (int)q;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Colour targets copied to the guest without waiting (rsx_draw_engine.c's
++ * RSX_ENGINE_WRITEBACK). The copy is one more operation of the open batch; its
++ * host buffer is handed over once that batch's fence has signalled.
++ * -------------------------------------------------------------------------*/
++#define VK_RB_MAX 16u
++static struct { vk_buffer b; int busy; u32 w, h, location, offset, pitch; unsigned long long gen; } s_arb[VK_RB_MAX];
++static u32 s_arb_next;   /* the oldest: requested, and so delivered, in order */
++extern int  (*g_rsx_readback_start)(u32 surface, u32 location, u32 offset, u32 pitch);
++extern void (*g_rsx_readback_poll)(void);
++void rsx_draw_engine_readback_done(u32 location, u32 offset, u32 pitch, u32 w, u32 h, u8* rows);
++
++static void vk_arb_poll(void)
++{
++    for (u32 n = 0; n < VK_RB_MAX; n++) {
++        const u32 i = (s_arb_next + n) % VK_RB_MAX;
++        if (!s_arb[i].busy) continue;
++        if (!vk_zp_done(s_arb[i].gen)) return;
++        s_arb[i].busy = 0;
++        vk_invalidate(&s_arb[i].b);
++        rsx_draw_engine_readback_done(s_arb[i].location, s_arb[i].offset, s_arb[i].pitch, s_arb[i].w, s_arb[i].h, (u8*)s_arb[i].b.ptr);
++    }
++}
++
++static int vk_arb_start(u32 surface, u32 location, u32 offset, u32 pitch)
++{
++    vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!o || o->bpp != 4u || !vk_eb_active()) return 0;
++    const u32 i = s_arb_next;
++    if (s_arb[i].busy) return 1;   /* the GPU is that far behind: skip this frame's */
++    if (vk_ensure_buffer(&s_arb[i].b, (VkDeviceSize)o->w * o->h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return 0;
++    if (!s_eb_pending && vk_begin()) return 0;
++    vk_cmd_after_everything(s_vk.cmd);
++    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                                 .imageExtent = { o->w, o->h, 1 } };
++    pvkCmdCopyImageToBuffer(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, s_arb[i].b.buf, 1, &region);
++    VkBufferMemoryBarrier hb = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .buffer = s_arb[i].b.buf, .offset = 0, .size = VK_WHOLE_SIZE };
++    pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &hb, 0, NULL);
++    s_arb[i].busy = 1; s_arb[i].gen = s_gen_sub + 1u;
++    s_arb[i].w = o->w; s_arb[i].h = o->h;
++    s_arb[i].location = location; s_arb[i].offset = offset; s_arb[i].pitch = pitch;
++    s_arb_next = (i + 1u) % VK_RB_MAX;
++    vk_eb_recorded();
++    return 1;
++}
++
+ static void vk_zp_setup(void)
+ {
++    g_rsx_readback_start = vk_arb_start; g_rsx_readback_poll = vk_arb_poll;
+     const char* e = getenv("GCM_ZPASS");
+     if (s_zp.on) return;
+     s_zp.on = -1;
