@@ -5,7 +5,8 @@
 # selections take Main Menu -> Campaign -> ... -> InGame.
 #   tools/drive-to-race.sh [seconds to keep running after InGame]  (default 60)
 # In the race it taps CROSS to start and then holds it (accelerate);
-# DRIVE_RACE_INPUT=0 leaves the pad alone.
+# DRIVE_RACE_INPUT=0 leaves the pad alone; DRIVE_FIRE=<s> also fires the held
+# weapon (SQUARE) every <s> seconds.
 # PRESET=<preset> picks the build (default windows-x64-debug).
 # Extra runtime diagnostics can be passed in the environment. Log:
 # out/<preset>/race.log
@@ -52,7 +53,12 @@ if [ "${DRIVE_RACE_INPUT:-1}" != 0 ]; then
         echo 0x4000 > "$PAD"; sleep 2
     done
     echo "[drive] race started (CROSS); holding CROSS to accelerate"
+    # DRIVE_FIRE=<s>: every <s> seconds also press SQUARE (fire the weapon held).
+    next_fire=$((SECONDS + ${DRIVE_FIRE:-0}))
     while [ $SECONDS -lt $end ] && kill -0 "$PID" 2>/dev/null; do
+        if [ "${DRIVE_FIRE:-0}" != 0 ] && [ $SECONDS -ge $next_fire ]; then
+            echo "0xC000 400" > "$PAD"; next_fire=$((SECONDS + DRIVE_FIRE))
+        fi
         [ -s "$PAD" ] || echo "0x4000 600" > "$PAD"
         sleep 1
     done

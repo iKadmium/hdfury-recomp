@@ -8,6 +8,7 @@
 #   HDFURY_WATCHDOG=<s>[,<s>...]    report where every guest thread is parked
 #   PS3RECOMP_VK_DUMP=<file.ppm>     write presented frames (with ..._DUMP_EVERY=<n>)
 #   HDFURY_LOG=<file>|-              where the log goes (default out/<preset>/hdfury.log)
+#   HDFURY_HDD0=<dir under data/>    another hdd0 root (e.g. a test copy with edited data)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRESET="${1:-windows-x64-debug}"
@@ -26,7 +27,7 @@ cd "$ROOT/out/$PRESET"
 # second -- so it goes to a file. HDFURY_LOG=- keeps it on the terminal.
 LOG="${HDFURY_LOG:-$ROOT/out/$PRESET/hdfury.log}"
 if [ "$LOG" = "-" ]; then
-    exec ./hdfury.exe "$DATA/elf/EBOOT.elf" "$DATA/extracted/disc" "$DATA/hdd0"
+    exec ./hdfury.exe "$DATA/elf/EBOOT.elf" "$DATA/extracted/disc" "$DATA/${HDFURY_HDD0:-hdd0}"
 fi
 echo "Running $PRESET; log: $LOG"
-exec ./hdfury.exe "$DATA/elf/EBOOT.elf" "$DATA/extracted/disc" "$DATA/hdd0" > "$LOG" 2>&1
+exec ./hdfury.exe "$DATA/elf/EBOOT.elf" "$DATA/extracted/disc" "$DATA/${HDFURY_HDD0:-hdd0}" > "$LOG" 2>&1
