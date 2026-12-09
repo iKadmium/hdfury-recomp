@@ -976,7 +976,10 @@ struct Init {
     Init()
     {
         const char* m = getenv("HDFURY_MSDSP");
-        g_mode = m && !strcmp(m, "shadow") ? 1 : m && !strcmp(m, "native") ? 2 : 0;
+        /* Native unless told otherwise: interpreted, the mixer misses its
+         * deadline and the sound breaks up even in the menus.
+         * HDFURY_MSDSP=0 (or plugin) runs the plugins; shadow compares. */
+        g_mode = !m || !*m || !strcmp(m, "native") ? 2 : !strcmp(m, "shadow") ? 1 : 0;
         g_commit_state = g_mode == 2;
         const char* e = getenv("HDFURY_MSDSP_TRACE");
         if (e && *e) {
