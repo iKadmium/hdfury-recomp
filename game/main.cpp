@@ -42,6 +42,7 @@
  * names over pthreads and mmap, so the call sites below are written once. */
 #include "win32_compat.h"
 
+#include "ps3emu/guest_host_thread.h"
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 
 #include <atomic>
@@ -201,19 +202,138 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 /* HDFURY_FPS=1: once a second, presents per second and how much of that second
  * the present call itself took (it blocks on the GPU and the swapchain). */
 static ULONGLONG g_present_ms_total = 0;
+static volatile LONGLONG g_last_present_qpc;
 
 static void present_guest_frame(void)
 {
     const ULONGLONG t0 = GetTickCount64();
+    /* HDFURY_PRESENT_LOG=1: every present: when (us), how long it blocked (us)
+     * and the guest flip it shows. */
+    static int plog = -1;
+    if (plog < 0) plog = getenv("HDFURY_PRESENT_LOG") ? 1 : 0;
+    static LARGE_INTEGER freq; LARGE_INTEGER a, b;
+    if (plog) { if (!freq.QuadPart) QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&a); }
     rsx_backend_present();
+    if (plog) {
+        QueryPerformanceCounter(&b);
+        fprintf(stderr, "[present] t=%lld dur=%lld flip=%u\n", (long long)(a.QuadPart * 1000000 / freq.QuadPart),
+                (long long)((b.QuadPart - a.QuadPart) * 1000000 / freq.QuadPart), (unsigned)cellGcm_flip_request_count());
+    }
     g_present_ms_total += GetTickCount64() - t0;
+    { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_last_present_qpc = q.QuadPart; }
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
 }
 
+/* HDFURY_HITCH=1: where this thread (it drains the RSX queue and presents) is
+ * when more than 20 ms pass without a present: its call stack every ms, as
+ * RVAs in hdfury.exe, innermost first ("[hitch] <ms since present> <module> <rvas>");
+ * symbolize offline. */
+static HANDLE g_frame_thread = NULL;
+static DWORD WINAPI hitch_sampler(LPVOID)
+{
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    for (;;) {
+        Sleep(1);
+        LARGE_INTEGER n; QueryPerformanceCounter(&n);
+        const LONGLONG last = g_last_present_qpc;
+        const double ms = last ? (n.QuadPart - last) * 1000.0 / f.QuadPart : 0;
+        if (ms < 20) continue;
+        DWORD64 fr[10]; int nf = 0; DWORD64 top = 0;
+        if (SuspendThread(g_frame_thread) == (DWORD)-1) continue;
+        CONTEXT u; memset(&u, 0, sizeof u); u.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(g_frame_thread, &u)) {   /* nothing here may allocate: the thread may hold the heap lock */
+            top = u.Rip;
+            for (int k = 0; k < 40 && u.Rip && nf < 10; k++) {
+                if (u.Rip >= base && u.Rip < base + 0x10000000ull) fr[nf++] = u.Rip - base;
+                DWORD64 ib = 0; PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(u.Rip, &ib, NULL);
+                if (!fe) { if (!u.Rsp) break; u.Rip = *(DWORD64*)u.Rsp; u.Rsp += 8; }
+                else { PVOID hd = NULL; DWORD64 est = 0; RtlVirtualUnwind(UNW_FLAG_NHANDLER, ib, u.Rip, fe, &u, &hd, &est, NULL); }
+            }
+        }
+        ResumeThread(g_frame_thread);
+        char path[MAX_PATH] = "?"; HMODULE m = NULL;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)top, &m);
+        if (m) GetModuleFileNameA(m, path, sizeof path);
+        const char* sl = strrchr(path, 92);
+        char line[400]; int o = snprintf(line, sizeof line, "[hitch] %.0f %s", ms, sl ? sl + 1 : path);
+        for (int k = 0; k < nf; k++) o += snprintf(line + o, sizeof line - o, " %llx", (unsigned long long)fr[k]);
+        fprintf(stderr, "%s\n", line);
+    }
+}
+
+/* The vblank (HDFURY_VBLANK_THREAD, on unless 0). WipEout HD paces itself from
+ * its vblank handler: it counts vblanks, releases the label its next flip
+ * waits on, and stamps the time it uses as the frame's duration. Ticked from
+ * the drain-and-present loop (every 16 ms by a 15.6 ms clock, from a thread
+ * that blocks in present) and delivered whenever a guest thread next reached
+ * an HLE call, the handler ran several ms early or late each frame, and the
+ * game's physics took that as uneven frame times: the ships jittered. Here a
+ * thread of its own ticks on an exact 60 Hz grid (high-resolution timer, then
+ * a short spin) and runs the handler itself at once, as the PS3's interrupt
+ * thread does. */
+extern "C" void ppu_gcm_pump(void);
+static volatile LONG g_vblank_thread = 0;
+static void vblank_clock(void*)
+{
+    SetThreadDescription(GetCurrentThread(), L"vblank");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER f, n; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&n);
+    const double period = (double)f.QuadPart / 60.0;
+    double next = (double)n.QuadPart + period;
+    for (;;) {
+        QueryPerformanceCounter(&n);
+        double left = next - (double)n.QuadPart;
+        if (left > f.QuadPart / 1000.0 * 1.5 && t) {   /* sleep to ~1 ms before, then spin */
+            LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((left - f.QuadPart / 1000.0) * 1e7 / f.QuadPart);
+            if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t, INFINITE);
+        }
+        do { YieldProcessor(); QueryPerformanceCounter(&n); } while ((double)n.QuadPart < next);
+        cellGcmTickVBlank();
+        cellGcmTickFlip();
+        ppu_gcm_pump();
+        next += period;
+        if ((double)n.QuadPart - next > 4 * period) next = (double)n.QuadPart + period;   /* stalled: resync */
+    }
+}
+
+/* HDFURY_VBL_PROBE=1 (diagnostic): the time stamp WipEout's vblank handler
+ * stores for its frame (struct at *(0x733B4C), u64 timebase at +0), logged
+ * each time it changes: "[vblstamp] <delta ms>". */
+static void vbl_probe(void*)
+{
+    extern uint8_t* vm_base;
+    uint64_t last = 0;
+    for (;;) {
+        Sleep(1);
+        const uint8_t* q = vm_base + 0x733B4C;
+        const uint32_t sp = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
+        if (!sp || sp >= 0x40000000u) continue;
+        const uint8_t* b = vm_base + sp;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v = v << 8 | b[i];
+        if (v != last) { if (last && v > last) fprintf(stderr, "[vblstamp] %.2f\n", (double)(v - last) / 79800.0); last = v; }
+    }
+}
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
+    if (getenv("HDFURY_VBL_PROBE")) ps3_guest_host_thread_start(vbl_probe, NULL);
+    {
+        const char* e = getenv("HDFURY_VBLANK_THREAD");
+        if (!(e && *e == '0')) {
+            g_vblank_thread = 1;
+            ps3_guest_host_thread_start(vblank_clock, NULL);
+            fprintf(stderr, "[vblank] own thread, exact 60 Hz, handler delivered at the tick\n");
+        }
+    }
+    if (getenv("HDFURY_HITCH")) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_frame_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        CloseHandle(CreateThread(NULL, 0, hitch_sampler, NULL, 0, NULL));
+    }
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "WipEout HD Fury (recomp)";
 
@@ -233,8 +353,7 @@ static DWORD WINAPI frame_clock(LPVOID)
 
         int fired = 0;
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
-            cellGcmTickVBlank();
-            cellGcmTickFlip();
+            if (!g_vblank_thread) { cellGcmTickVBlank(); cellGcmTickFlip(); }
             /* Present a pending flip BEFORE draining any further. The flip
              * fires at a get==put frame boundary on the guest thread, so the
              * batch held right now is exactly the completed frame; presenting
@@ -277,6 +396,12 @@ static DWORD WINAPI frame_clock(LPVOID)
              * present freely, so the window is not blank during boot. */
             unsigned fc = cellGcm_flip_request_count();
             if (fc != last_flip) {
+                /* This flip is also the pending one: left set, the next pass
+                 * would present it a second time. HDFURY_PRESENT_TWICE=1
+                 * keeps the old behaviour. */
+                static int twice = -1;
+                if (twice < 0) { const char* e = getenv("HDFURY_PRESENT_TWICE"); twice = e && *e == '1'; }
+                if (!twice) cellGcm_take_flip_pending();
                 present_guest_frame();
                 last_flip = fc;
             } else if (fc == 0) {
