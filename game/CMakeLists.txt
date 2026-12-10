@@ -282,6 +282,7 @@ add_executable(hdfury
     jm_trace.cpp
     jm_native.cpp
     edge_submit.cpp
+    live_rcs.cpp
     autosave_probe.cpp
     debug_weapons.cpp
     port_extension.cpp
@@ -315,6 +316,7 @@ target_link_libraries(hdfury PRIVATE hdfury_lifted)
 # does not handle. Only the defining chunks recompile when this list changes.
 set(HDFURY_PPU_OWNED
     003A6880    # Edge submission builder (edge_submit.cpp)
+    003A8190    # draw list to the SPU (LiveRcsBlackBox) (live_rcs.cpp)
     0051C9E4    # the game's printf (autosave_probe.cpp, diagnostics)
     0051C974    # the game's other printf (autosave_probe.cpp, diagnostics)
     00172D6C    # save manager update (autosave_probe.cpp, diagnostics)

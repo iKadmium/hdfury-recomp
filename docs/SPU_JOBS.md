@@ -158,3 +158,81 @@ Race results (2026-12-08):
 Port-owned functions: `HDFURY_PPU_OWNED` in game/CMakeLists.txt,
 tools/ppu_owned.py. Only the lifted definition is renamed (func_X_lifted);
 every call, in any chunk, reaches the port's func_X.
+
+## LiveRcsBlackBox: an SPU render-command-stream interpreter
+
+What it is (2026-12-08):
+- The renderer (guest 0x003A8190, exported through stub 0x005F873C; called
+  from the engine's pass code at 0x53281C, 0x534AD8, 0x5368F8, 0x538720,
+  0x53A638, 0x53C580, on render threads 5 and 6) hands a **render command
+  stream** (RCS) to the SPU. It snapshots the renderer context R (352 bytes;
+  word 0 replaced by the stream's EA), the gcm context (16 bytes) and the
+  matrix palette (R+0xD8, R+0xDC * 32 bytes), and queues a LiveRcsBlackBox
+  job. Before the call the engine swaps a temporary gcm context into R+0x154
+  whose buffer is a 32 KB command segment (begin = current, end = begin +
+  0x7FFC, callback 0x718DD0); it has already written jumps into the main
+  stream to those segments (0x5F8720). The job fills the segment.
+- The job (module c94c11297c60, ~1 ms each, ~35/s in a race) interprets the
+  stream: a reader (LS 0xC9F0, 128-byte chunks into LS 0x11C80) returns the
+  next word; opcode 1 ends the stream; otherwise it calls
+  `table[LS 0x11680 + 4 * op]` (47 opcodes, 0x00-0x30, 0x3D, 0x3E). For type
+  5 draws it queues Edge jobs itself (the remaining ~11k Edge jobs/s).
+- Opcode operand counts, from real streams (`HDFURY_RCS_DUMP`):
+  13:2, 16:3, 12:1, 2B:1, 17:3, 15:2, 1B:1, 2D:2, 11:1, 1C:0, 1D:0, 30:1.
+  A typical object: `17 5 <ptr> 1`, `17 6 <ptr+0x10> 1` (constant blocks),
+  `1B <n>` (matrix index: R+0xB8), `16 48 <ptr> 1`, `2D <a> <b>`,
+  `[11 <hash>]`, `1C`, `[1D]`, `30 <segment|flags>` (draw an Edge segment:
+  the r4 the PPU builder takes), `2B 1`.
+- So the stream is a script of renderer calls. The renderer's exports
+  (stubs 0x5F860C-0x5F877C) include the PPU draw dispatch (0x3A620C), the
+  per-view setup (0x3A64A4), the state helpers the PPU path calls before
+  each draw (0x3A5F58, 0x3A5EE8) and the gcm helpers.
+
+Opcode semantics (from the module's handlers; R is the job's copy of the
+renderer context, `dirty` is R+4):
+
+| op | operands | effect |
+|---|---|---|
+| 13 | a b | R+0xC4 = a (material table), R+0xC8 = b, R+0xEC = 0; dirty 0x1F0000 |
+| 11 / 12 | h | R+0xD0 / R+0xD4 = h; dirty 0x10000 if it changed |
+| 16 / 17 | a p n | palette (R+0xD8, 32-byte entries) [a]+24 = p, +28 = n; dirty 0xC0000 / 0x40000 |
+| 15 | a n | palette [a]+28 = n; dirty 0x100000 |
+| 1B | n | if R+0xCC != n: dirty 0x1F0000; R+0xCC = n (material index) |
+| 2D | a b | R+0x14C = a, R+0x150 = b (the lights Edge's term reads) |
+| 2B | v | dirty bit 0x2000 = (v != 0) |
+| 1C | | emit material state if dirty & 0x1D0000: the PPU's 0x3A5F58(R) |
+| 1D | | emit if dirty & 0x20000: the PPU's 0x3A5EE8(R) |
+| 30 | x | draw Edge segment x (segment \| flags): the Edge builder (R, x) |
+| 01 | | end; the main stream CALLs the segment (0x45F5C0 writes the CALL), so it ends with RET |
+
+### Native interpreter (default; HDFURY_RCS_NATIVE=0 off)
+
+game/live_rcs.cpp interprets the stream at submission on a private copy of
+R and its palette (scratch guest memory per thread), calling the game's own
+PPU functions for 1C/1D and the native Edge builder for 30, writing into the
+segment's gcm context and ending with RET. Any other opcode sends the whole
+stream to the SPU as before.
+
+Race (2026-12-09): every stream handled natively (no fallbacks, no
+failures); frames look right; all SPU job time ~135% -> ~72% of a core
+(A-B-B-A), LiveRcsBlackBox gone, EdgeGeom idle.
+
+Not yet verified to the bit. `HDFURY_RCS_CAP` + `HDFURY_RCS_SHADOW=1` record,
+per stream, what the job writes (following its jumps) and what the
+interpreter writes; the comparator (out of tree) folds Edge draws/holes.
+Streams agree for their first 20-50 commands, then differ in:
+- vertex-program constant values (0x1EFC): the job reads its matrices when
+  it runs, later than submission (values differ per job, the native ones are
+  the same for all streams of a frame) -- expected;
+- fragment program addresses (0x08E4): copies go to a ring, so addresses
+  depend on allocation order -- probably benign, contents not compared yet;
+- some texture setups (0x1A00 + 0x20 n): some only the address, a few the
+  format or unit -- not explained yet.
+
+Made the default on 2026-12-10, on a play test: on current main, a race
+handled ~20,000 streams (2.9 M commands) natively with none sent to the SPU
+and none failed, and nothing looked wrong -- no wrong textures noticed, no
+flicker. The texture-setup differences above remain unexplained; if a
+material ever looks wrong, compare with HDFURY_RCS_NATIVE=0 first, then the
+fragment program contents and texture choices (R+0xD0/0xD4, the material
+table).
