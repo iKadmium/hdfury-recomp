@@ -947,6 +947,17 @@ to **02.51**) into native executables, built on
         of its own.
    4. Then resolution, aspect ratio and anti-aliasing.
 7. **Ports:** Linux x64, then Linux ARM64, then Android.
+8. **Packaging (polish, last):** an end-user build with an install step.
+   The install step includes a shader pre-compile: every pipeline the game
+   uses built ahead of time, so a first encounter never stutters. (Zone
+   mode's first run froze ~7 s at a zone change: hundreds of pipelines
+   the driver had never seen, 20-50 ms each on the renderer thread; with
+   the SPIR-V cache (#34) and the driver's own cache warm, a minor hitch at
+   most.) It needs a list of pipelines (shaders + render state) recorded
+   locally and rebuilt on worker threads; derived from the game, so built
+   on the user's machine, never shipped in the repo. Optional alongside:
+   compiling an unseen pipeline in the background and skipping its draws
+   until it is ready, as a setting.
 
 ## Open questions
 
