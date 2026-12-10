@@ -676,6 +676,23 @@ to **02.51**) into native executables, built on
          AMD driver crashed in vkCreateComputePipelines on that. Use
          [[vk::push_constant]] ConstantBuffer<T>, and buffers over images;
          check with glslangValidator -D -V -S comp and spirv-dis.
+     - GPU syncs (2026-12-10, branch perf/sync-stats, patch 0033). Every
+       GPU-to-guest-memory round trip ends in a full GPU drain, so the
+       detector counts drains: RSX_SYNC_STATS=<s> prints drains per second
+       by site (engine: depth or colour sampled through guest memory, guest
+       reads tagged by caller -- NV3089 blits, the writeback's synchronous
+       fallback; backend: each synchronous submit, by function), and a
+       "[rsx-sync] slow path" line is printed once per new case whatever
+       the switch. Swept boot -> menus -> Talon's Junction race: no slow
+       paths at all; every drain was the backend creating a resource
+       (texture, colour or depth target) and waiting for every batch in
+       flight to run one layout transition -- 6.8/s on average, 2-6/s
+       racing, ~52/s as the race starts. Those commands now go into the
+       open batch (PS3RECOMP_VK_SYNC_CREATE=1 restores the wait): 0 drains
+       a second after boot. Hitches over 50 ms in a race A-B-B-A: 2 / 27 /
+       45 / 50 (new / old / old / new) -- inconclusive, the machine drifted.
+       Not yet swept: other tracks, Zone, Elimination, Detonator, photo
+       mode, replays.
      - Audio glitches at slowdowns (branch audio/glitches): the game's main
        port ring is 8 blocks (2048 samples, 42.7 ms at 48 kHz) and MultiStream
        writes only 2-4 blocks ahead. The WASAPI path kept its whole ~60 ms

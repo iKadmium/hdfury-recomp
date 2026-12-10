@@ -1,0 +1,268 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1290,6 +1290,7 @@
+     const u32 sy1 = (u32)((nv3089_origin(v0) + (u64)(out_h - 1) * s_nv3089.dt_dy) >> 20);
+     if (sx1 < sx0 || sy1 < sy0) return;
+     const u32 loc = (s_nv3089.src_dma != 0xFEED0001u) ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
++    rsx_draw_engine_sync_tag("NV3089 blit from a render target");
+     rsx_draw_engine_guest_read(loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch,
+                                sx1 - sx0 + 1u, sy1 - sy0 + 1u);
+ }
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1056,6 +1056,74 @@
+ /* RSX_ENGINE_COHERENCE_LOG=<n>: log the first n transfers the engine syncs,
+  * with how many non-zero pixels moved -- the question when a composite comes
+  * out black is whether the GPU surface had anything in it. */
++/* ---- RSX_SYNC_STATS (rsx_draw_engine.h) -------------------------------- */
++#define ENG_SYNC_KEYS 96u
++static struct { const char* site; u32 fmt, w, h; unsigned long long n; } s_sync[ENG_SYNC_KEYS];
++static const char* s_sync_next_tag;
++static u32 s_sync_texfmt;                 /* the texture format a slow path serves */
++static unsigned long long eng_sync_ms(void)
++{
++    struct timespec t;
++    timespec_get(&t, TIME_UTC);
++    return (unsigned long long)t.tv_sec * 1000ull + (unsigned long long)t.tv_nsec / 1000000ull;
++}
++static int eng_sync_every_ms(void)
++{
++    static int ms = -1;
++    if (ms < 0) { const char* e = getenv("RSX_SYNC_STATS"); ms = (e && atoi(e) > 0) ? atoi(e) * 1000 : 0; }
++    return ms;
++}
++void rsx_draw_engine_sync_tag(const char* tag) { s_sync_next_tag = tag; }
++void rsx_draw_engine_sync_note(const char* site, u32 fmt, u32 w, u32 h)
++{
++    if (!eng_sync_every_ms()) return;
++    for (u32 i = 0; i < ENG_SYNC_KEYS; i++) {
++        if (!s_sync[i].site) { s_sync[i].site = site; s_sync[i].fmt = fmt; s_sync[i].w = w; s_sync[i].h = h; }
++        if (s_sync[i].site == site && s_sync[i].fmt == fmt && s_sync[i].w == w && s_sync[i].h == h) {
++            s_sync[i].n++;
++            return;
++        }
++    }
++}
++static void eng_sync_report(void)
++{
++    const int every = eng_sync_every_ms();
++    if (!every) return;
++    static unsigned long long t0;
++    const unsigned long long now = eng_sync_ms();
++    if (!t0) { t0 = now; return; }
++    if (now - t0 < (unsigned long long)every) return;
++    const double secs = (double)(now - t0) / 1000.0;
++    unsigned long long total = 0;
++    for (u32 i = 0; i < ENG_SYNC_KEYS && s_sync[i].site; i++) total += s_sync[i].n;
++    fprintf(stderr, "[rsx-sync] %.1f s: %.1f GPU syncs/s\n", secs, total / secs);
++    for (;;) {
++        u32 best = ENG_SYNC_KEYS;
++        for (u32 i = 0; i < ENG_SYNC_KEYS && s_sync[i].site; i++)
++            if (s_sync[i].n && (best == ENG_SYNC_KEYS || s_sync[i].n > s_sync[best].n)) best = i;
++        if (best == ENG_SYNC_KEYS) break;
++        if (s_sync[best].w)
++            fprintf(stderr, "[rsx-sync]   %7.1f/s  %s  fmt 0x%X  %ux%u\n", s_sync[best].n / secs,
++                    s_sync[best].site, s_sync[best].fmt, s_sync[best].w, s_sync[best].h);
++        else
++            fprintf(stderr, "[rsx-sync]   %7.1f/s  %s\n", s_sync[best].n / secs, s_sync[best].site);
++        s_sync[best].n = 0;
++    }
++    t0 = now;
++}
++/* Once per (kind, surface format, texture format, size): a GPU product that a
++ * GPU consumer reads through guest memory. */
++static void eng_sync_slow_once(const char* kind, u32 surf_fmt, u32 tex_fmt, u32 w, u32 h)
++{
++    static struct { const char* k; u32 s, t, w, h; } seen[64];
++    static u32 n;
++    for (u32 i = 0; i < n; i++)
++        if (seen[i].k == kind && seen[i].s == surf_fmt && seen[i].t == tex_fmt && seen[i].w == w && seen[i].h == h) return;
++    if (n < 64) { seen[n].k = kind; seen[n].s = surf_fmt; seen[n].t = tex_fmt; seen[n].w = w; seen[n].h = h; n++; }
++    fprintf(stderr, "[rsx-sync] slow path: %s (surface format %u, %ux%u) sampled as texture format 0x%X goes through guest memory: a GPU drain, a readback and an upload each time it changes\n",
++            kind, surf_fmt, w, h, tex_fmt);
++}
++
+ static int eng_coherence_log(void)
+ {
+     static int left = -1;
+@@ -1129,6 +1197,8 @@
+     const u32 n = (skip + bytes + bpp - 1u) / bpp;
+     u8* rows = eng_coherence_buffer(n * bpp * h);
+     if (!rows) return;
++    rsx_draw_engine_sync_note(s_sync_next_tag ? s_sync_next_tag : "surface read for the guest", (u32)s->fmt, n, h);
++    s_sync_next_tag = NULL;
+     g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
+     g.be->readback(g.be->user, s->handle, x, y, n, h, rows, n * bpp);
+     if (eng_coherence_log())
+@@ -1800,6 +1870,8 @@
+     if (!s->guest_dirty) return 1;
+     if (s->fmt != RSX_BE_FMT_R8G8B8A8 || s->pitch < s->w * 4u || !g.be->readback)
+         return 0;
++    eng_sync_slow_once("colour surface", (u32)s->fmt, s_sync_texfmt, s->w, s->h);
++    rsx_draw_engine_sync_tag("colour surface sampled through guest memory");
+     rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
+     s->guest_dirty = 0;
+     eng_textures_touch(s->location, s->offset, s->pitch * s->h);
+@@ -1860,6 +1932,8 @@
+         s_depth_rows = n;
+         s_depth_cap = w * h;
+     }
++    eng_sync_slow_once("depth", z->zfmt, s_sync_texfmt, w, h);
++    rsx_draw_engine_sync_note("depth sampled through guest memory", (z->zfmt << 8) | (s_sync_texfmt & 0xFFu), w, h);
+     g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
+     if (g.be->depth_readback(g.be->user, z->handle, 0, 0, w, h, s_depth_rows,
+                              w * (u32)sizeof(float)) != 0)
+@@ -3318,6 +3392,7 @@
+             }
+             const u32 conv = eng_zdepth_as_color((u32)zsrc, &t);
+             if (conv) { textures[u] = conv; continue; }
++            s_sync_texfmt = t.format;
+             if (eng_zdepth_to_guest((u32)zsrc)) {
+                 textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                                t.width, t.height, t.mipmaps, t.pitch,
+@@ -3357,7 +3432,7 @@
+         if (sampled >= 0 && zsrc < 0 &&
+             g.surfaces[sampled].fmt == RSX_BE_FMT_R8G8B8A8 &&
+             eng_format_reinterprets_rgba8(base_fmt) &&
+-            eng_surface_to_guest((u32)sampled)) {
++            (s_sync_texfmt = t.format, eng_surface_to_guest((u32)sampled))) {
+             textures[u] = eng_texture_slot(t.location, t.offset, t.format,
+                                            t.width, t.height, t.mipmaps, t.pitch,
+                                            (int)t.cubemap, t.remap & 0xFFFFu,
+@@ -4491,6 +4566,7 @@
+ 
+ void rsx_draw_engine_present(void)
+ {
++    eng_sync_report();
+     /* A host that drives the flip itself gets whichever buffer the guest's
+      * own last flip named, and display buffer 0 before there has been one:
+      * a runner that both consumes 0xE944 and calls here would otherwise
+@@ -4552,6 +4628,7 @@
+         seen[i] = s->color_serial;
+         if (g_rsx_readback_start && eng_transfer_bpp(s->fmt) == 4u &&
+             g_rsx_readback_start(s->handle, s->location, s->offset, s->pitch)) continue;
++        rsx_draw_engine_sync_tag("small-target writeback (synchronous fallback)");
+         rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
+     }
+ }
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -413,6 +413,16 @@
+  * pitch, `w` and `h` in 32-bit pixels. Only 8-bit-per-channel surfaces laid
+  * out with the same pitch take part; anything else is left alone. */
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
++
++/* RSX_SYNC_STATS=<s>: every <s> seconds, how often per second the renderer
++ * stopped for the GPU, and why -- one line per (site, format, size), most
++ * frequent first. A sync is a full GPU drain: the CPU waits for every
++ * submitted batch, which ends CPU/GPU overlap. A slow path that feeds a GPU
++ * consumer through guest memory (a surface read back, converted on the CPU and
++ * uploaded again) is printed once per new case even without the switch.
++ * sync_tag names the caller of the next rsx_draw_engine_guest_read. */
++void rsx_draw_engine_sync_note(const char* site, u32 fmt, u32 w, u32 h);
++void rsx_draw_engine_sync_tag(const char* tag);
+ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ 
+ /* --- test hooks ---------------------------------------------------------- */
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -520,6 +520,8 @@
+ static u32 vk_eb_max(void);
+ static void vk_eb_recorded(void);   /* one more command in the open batch */
+ static void vk_eb_drain(void);      /* flush and wait for every batch in flight */
++static int vk_create_cmds_begin(int* batched);   /* a new image's first commands */
++static int vk_create_cmds_end(int batched);
+ static void vk_eb_wait_inflight(void); /* wait for submitted batches, no flush */
+ static void vk_eb_release(void);    /* engine shutdown: rings and pool */
+ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
+@@ -723,8 +725,12 @@
+     return 0;
+ }
+ 
+-static int vk_submit_and_wait(void)
++/* Every synchronous submission is a GPU drain; RSX_SYNC_STATS counts them by
++ * the function that asked (rsx_draw_engine.h). */
++#define vk_submit_and_wait() vk_submit_and_wait_at(__func__)
++static int vk_submit_and_wait_at(const char* who)
+ {
++    rsx_draw_engine_sync_note(who, 0, 0, 0);
+     /* Whoever waits for this submission also expects everything before it
+      * to be finished (readbacks read memory earlier batches wrote). */
+     vk_eb_wait_inflight();
+@@ -2865,12 +2871,13 @@
+     o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = w; o->h = h;
+     /* UNDEFINED -> GENERAL, then the guest's own bytes when the engine could
+      * resolve them, else transparent black so the contents are defined. */
+-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
++    int batched;
++    if (vk_create_cmds_begin(&batched)) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+     VkClearColorValue zero = { .float32 = { 0.0f, 0.0f, 0.0f, 0.0f } };
+     VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+     pvkCmdClearColorImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
+-    if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
++    if (vk_create_cmds_end(batched)) { vk_eng_release(user, hd); return 0; }
+     if (seed && seed_row_bytes)
+         vk_eng_upload(o->im.img, 0, 0, w, h, bpp, seed, seed_row_bytes);
+     return hd;
+@@ -2891,12 +2898,13 @@
+     }
+     o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = w; o->h = h;
+     /* Far plane, for the reason the display depth starts there. */
+-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
++    int batched;
++    if (vk_create_cmds_begin(&batched)) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_UNDEFINED);
+     VkClearDepthStencilValue far_plane = { 1.0f, 0 };
+     VkImageSubresourceRange r = { s_vk.depth_aspect, 0, 1, 0, 1 };
+     pvkCmdClearDepthStencilImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &far_plane, 1, &r);
+-    if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
++    if (vk_create_cmds_end(batched)) { vk_eng_release(user, hd); return 0; }
+     return hd;
+ }
+ 
+@@ -3353,6 +3361,27 @@
+  * six-layer cube-compatible image, each face uploaded into its layer, sampled
+  * through a CUBE view; the pipelines that sample one use the split set layout
+  * (vk_eng_split_layout). */
++/* A new image's first commands (its UNDEFINED -> GENERAL transition, a
++ * target's initial clear) go into the open batch when batching is on, ahead
++ * of anything that uses the image (uploads are batched too): a synchronous
++ * submit here waited for every batch in flight, a full GPU drain per texture
++ * or target created -- 2-6 a second in a race, ~44 a second as it starts
++ * (RSX_SYNC_STATS). PS3RECOMP_VK_SYNC_CREATE=1 submits and waits as before.
++ * vk_create_cmds_begin opens the command buffer (0, or -1 on failure) and
++ * sets *batched; vk_create_cmds_end submits or counts the batched command. */
++static int vk_create_cmds_begin(int* batched)
++{
++    static int sync = -1;
++    if (sync < 0) { const char* e = getenv("PS3RECOMP_VK_SYNC_CREATE"); sync = e && *e == '1'; }
++    *batched = !sync && vk_eb_active();
++    return *batched ? (!s_eb_pending && vk_begin()) : vk_begin();
++}
++static int vk_create_cmds_end(int batched)
++{
++    if (batched) { vk_eb_recorded(); return 0; }
++    return vk_submit_and_wait();
++}
++
+ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+                                  u32 mips, u32 faces, u32 remap, u32 rsx_fmt)
+ {
+@@ -3391,9 +3420,10 @@
+     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
+     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
+     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
+-    if (vk_begin()) goto fail;
++    int batched;
++    if (vk_create_cmds_begin(&batched)) goto fail;
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+-    if (vk_submit_and_wait()) goto fail;
++    if (vk_create_cmds_end(batched)) goto fail;
+     return hd;
+ fail:
+     vk_destroy_image(&o->im);
