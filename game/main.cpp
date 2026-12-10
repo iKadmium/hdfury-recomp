@@ -292,7 +292,10 @@ static void vblank_clock(void*)
     HANDLE t = CreateWaitableTimerW(NULL, FALSE, NULL);   /* the compat timer is already fine-grained */
 #endif
     LARGE_INTEGER f, n; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&n);
-    const double period = (double)f.QuadPart / 60.0;
+    /* HDFURY_VBLANK_HZ (experiment): another refresh rate than the PS3's 60. */
+    const char* hz_s = getenv("HDFURY_VBLANK_HZ");
+    const double hz = hz_s && atof(hz_s) > 0 ? atof(hz_s) : 60.0;
+    const double period = (double)f.QuadPart / hz;
     double next = (double)n.QuadPart + period;
     for (;;) {
         QueryPerformanceCounter(&n);
