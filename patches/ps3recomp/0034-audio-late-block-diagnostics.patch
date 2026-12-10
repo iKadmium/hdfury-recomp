@@ -1,0 +1,141 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index 8c4334a..1847812 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -149,6 +149,12 @@ static u64            s_audio_start_us = 0;
+ static unsigned long long g_audio_dropped;   /* frames the device had no room for */
+ #ifdef _WIN32
+ static unsigned g_audio_holes[CELL_AUDIO_PORT_MAX];   /* AUDIO_RATE: empty blocks right after a block with sound */
++/* AUDIO_RATE: consumed blocks get a sentinel in their last sample (bytes
++ * 01 01 01 01: 2.4e-38 in either byte order, inaudible even if mixed into);
++ * a block read with it still there was never written: the guest was late. */
++#define AUDIO_SENTINEL 0x01010101u
++static int g_audio_sentinel_on = -1;;
++static unsigned g_audio_late[CELL_AUDIO_PORT_MAX], g_audio_partial[CELL_AUDIO_PORT_MAX];
+ #endif
+ static volatile int  s_mix_thread_running = 0;
+ static thread_t      s_mix_thread;
+@@ -458,6 +464,7 @@ static inline float ld_be_f32(const float* p)
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
+ static void audio_mix_one_block(void)
+ {
++    if (g_audio_sentinel_on < 0) g_audio_sentinel_on = getenv("AUDIO_RATE") ? 1 : 0;
+     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+ 
+     mutex_lock(&s_audio_mutex);
+@@ -494,6 +501,22 @@ static void audio_mix_one_block(void)
+         u32 block_idx = (u32)(port->read_index % nblock);
+         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
+         float* src = port->buffer + block_offset;
++        u32* const src_last = (u32*)&src[(CELL_AUDIO_BLOCK_SAMPLES - 1) * nch];   /* channel 0 of the last frame */
++        { static int said[CELL_AUDIO_PORT_MAX]; if (g_audio_sentinel_on && !said[p]) { said[p] = 1; fprintf(stderr, "[audio-rate] port %d: %u channels, %u blocks%c", p, nch, nblock, 10); } }
++#ifdef _WIN32
++        /* AUDIO_RATE: the block's last sample still holds the sentinel left
++         * when it was last consumed -- the guest has not written it since:
++         * late, not silent. */
++        if (g_audio_sentinel_on && *src_last == AUDIO_SENTINEL) {
++            if (*(u32*)src == AUDIO_SENTINEL) {   /* not started */
++                g_audio_late[p]++;
++                static int rl = -1; if (rl < 0) rl = getenv("AUDIO_ROUND_LOG") ? 1 : 0;
++                if (rl) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
++                    fprintf(stderr, "[late] %llu blk %u%c", (unsigned long long)(t.QuadPart / (f.QuadPart / 1000000)), block_idx, 10); }
++            }
++            else g_audio_partial[p]++;                             /* begun, not finished */
++        }
++#endif
+ 
+         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
+          * vs which block the read cursor is on -- distinguishes "writer never
+@@ -555,6 +578,9 @@ static void audio_mix_one_block(void)
+          * preventing stale PCM from replaying when a producer stalls, the
+          * cleared block is an observable consumption signal for producers. */
+         memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
++#ifdef _WIN32
++        if (g_audio_sentinel_on) *src_last = *(u32*)src = AUDIO_SENTINEL;
++#endif
+ 
+         /* Keep the monotonic counter for tags/timestamps, but publish the
+          * ring slot to the guest. SurMixer multiplies this value by the block
+@@ -677,15 +703,15 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+             { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
+               if (!nz) z++; }
+             if (now - t0 >= 5000) {
+-                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, device buf %u, holes %u+%u%c",
++                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), silent %.1f%%, dropped %.0f frames/s, underruns %llu, device buf %u, holes %u+%u, late %u (part-written %u)%c",
+                         n * 1000.0 / (now - t0), n ? 100.0 * z / n : 0.0, (g_audio_dropped - d0) * 1000.0 / (now - t0),
+                         g_audio_underruns - u0,
+                 #if AUDIO_BACKEND_WASAPI
+-                        (unsigned)s_wasapi_buf_frames, g_audio_holes[0], g_audio_holes[1], 10);
++                        (unsigned)s_wasapi_buf_frames, g_audio_holes[0], g_audio_holes[1], g_audio_late[0], g_audio_partial[0], 10);
+ #else
+-                        0u, g_audio_holes[0], g_audio_holes[1], 10);
++                        0u, g_audio_holes[0], g_audio_holes[1], g_audio_late[0], g_audio_partial[0], 10);
+ #endif
+-                g_audio_holes[0] = g_audio_holes[1] = 0;
++                g_audio_holes[0] = g_audio_holes[1] = 0; g_audio_late[0] = g_audio_late[1] = 0; g_audio_partial[0] = g_audio_partial[1] = 0;
+                 n = z = 0; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now; } } }
+ 
+         /* Notify event queues */
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index dc3333e..efeba60 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -650,6 +650,7 @@ static uint32_t samp_stack_guest(HANDLE h, const CONTEXT* c)
+  * code that sits between two lifted functions to the first of them; naming
+  * these RVAs from the linker map (scripts/gow1hd.py symbolize does the
+  * parsing) attributes guest and runtime code exactly. */
++extern "C" { volatile unsigned long g_samp_task_tid; }
+ static FILE*     s_samp_rva_file;
+ static uint32_t* s_samp_rvas;
+ static uint32_t  s_samp_rva_n, s_samp_rva_cap;
+@@ -739,9 +740,12 @@ static DWORD WINAPI samp_thread(LPVOID p)
+         ? OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, s_samp_boot_tid) : NULL;
+     DWORD one_tid = s_samp_main > 0 ? s_samp_boot_tid : 0;
+     for (;;) {
+-        if (s_samp_drain > 0 && g_gcm_drain_tid && g_gcm_drain_tid != one_tid) {
++        /* PS3_SAMPLE_TASK=1 (with PS3_SAMPLE_DRAIN=1): follow the host thread
++         * of SPURS task 0 instead (spu_workload.c records it). */
++        const DWORD want_tid = g_samp_task_tid ? g_samp_task_tid : (DWORD)g_gcm_drain_tid;
++        if (s_samp_drain > 0 && want_tid && want_tid != one_tid) {
+             if (main_h) CloseHandle(main_h);
+-            one_tid = (DWORD)g_gcm_drain_tid;
++            one_tid = want_tid;
+             main_h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, one_tid);
+         }
+         if (main_h) {
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index d884d0e..28be023 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -1510,6 +1510,18 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+      * per round) -- decisive for "is the Bink decode CPU-bound". TLS: each
+      * task runs on its own host thread. */
+     static _Thread_local unsigned long long s_wait_exit_ms;
++#ifdef _WIN32
++    /* AUDIO_ROUND_LOG=1: every round of task 0 (enter time and how long it
++     * ran), on the QPC microsecond timeline cellAudio's late blocks use. */
++    static _Thread_local unsigned long long s_round_exit_us;
++    { static int on = -1; if (on < 0) on = getenv("AUDIO_ROUND_LOG") ? 1 : 0;
++      { static int st = -1; if (st < 0) st = getenv("PS3_SAMPLE_TASK") ? 1 : 0;
++        extern volatile unsigned long g_samp_task_tid;
++        if (st && taskId == 0) g_samp_task_tid = GetCurrentThreadId(); }
++      if (on && taskId == 0) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
++        const unsigned long long us = (unsigned long long)(t.QuadPart / (f.QuadPart / 1000000));
++        fprintf(stderr, "[round] %llu ts=%08X ran %llu%c", us, taskset_ea, s_round_exit_us ? us - s_round_exit_us : 0ull, 10); } }
++#endif
+     { extern unsigned long long ps3_ms_now(void);
+       unsigned long long _now = ps3_ms_now();
+       static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
+@@ -1599,7 +1611,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
+     spu_serial_acquire();       /* resume: re-take the serial lock */
+     { extern unsigned long long ps3_ms_now(void);
+-      s_wait_exit_ms = ps3_ms_now(); }   /* stamp for the next entry's ran= */
++      s_wait_exit_ms = ps3_ms_now();
++#ifdef _WIN32
++      { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); s_round_exit_us = (unsigned long long)(t.QuadPart / (f.QuadPart / 1000000)); }
++#endif
++    }   /* stamp for the next entry's ran= */
+     return 0;
+ }
+ 

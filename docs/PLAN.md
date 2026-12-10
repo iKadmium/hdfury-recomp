@@ -705,6 +705,31 @@ to **02.51**) into native executables, built on
        native; if not, make the output tolerate a late block (wait briefly or
        time-stretch instead of playing silence). The AUDIO_RATE hole counter
        can't tell a late block from real silence.
+       Measured (2026-12-10, patch 0034): with AUDIO_RATE, a consumed block
+       gets a sentinel in channel 0 of its first and last frame, so a block
+       read with it still there was never written ("late"). The WAV of the
+       final mix confirmed late blocks are the audible gaps, block for block;
+       the WASAPI sink itself never underran. Cause: MultiStream's mixer. Its
+       PPU "Audio MS Update Thread" signals the mixer SPU task (taskset
+       0x0138ED80) every 10 ms for two blocks (10.7 ms of sound); the task's
+       round took 2.5 ms in the menus and ~11 ms in a race (AUDIO_ROUND_LOG=1,
+       p50) -- CPU-bound on its host thread (76-92% of a core), not waiting.
+       Over budget every round: up to ~130 gaps every 5 s, worse at a lower
+       CPU clock. Not SPURS contention (the slots were idle), not the timer
+       resolution (1 ms already).
+       Profile (PS3_SAMPLE=1 PS3_SAMPLE_DRAIN=1 PS3_SAMPLE_TASK=1
+       PS3_SAMPLE_RVAS=<file>, symbolized): the native DSP effects
+       (ms_dsp_native.cpp) emulated SPU float rounding bit for bit for the
+       shadow check; plain float arithmetic outside shadow mode
+       (HDFURY_MSDSP_EXACT=1 restores it) took the round from ~9 to ~7 ms.
+       The rest is the recompiled mixer itself: spu_func_000030D8 ~17%, then
+       C000, 5298, 53B8, 5178, 8E2C at 5-8% each (voice mixing/resampling,
+       not yet identified), plus a little still interpreted. Next: native
+       versions of those, as for the DSP plugins -- this matters even more on
+       a slower ARM core.
+       Tried and dropped: waiting for a late block while the device queue has
+       slack. The mixer is short on throughput, not jittery, so waiting only
+       drained the queue and traded gaps for device underruns.
      - The autosave-screen stall (found 2026-12-08): game logic, not
        presentation or threading. After the profile autoload the save
        manager (update 0x00172D6C, state +0xF0, timer +0xFC) shows the Save

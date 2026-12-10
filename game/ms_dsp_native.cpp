@@ -30,6 +30,9 @@
 #include <utility>
 #include <vector>
 
+#include <xmmintrin.h>
+#include <pmmintrin.h>
+
 #include "spu_context.h"
 
 extern "C" int (*volatile g_spu_branch_hook)(spu_context*);
@@ -129,6 +132,13 @@ inline float vmf(uint32_t ea) { const uint8_t* q = vm_base + ea; const uint32_t 
 inline void vmf_put(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); uint8_t* q = vm_base + ea; q[0] = (uint8_t)(u >> 24); q[1] = (uint8_t)(u >> 16); q[2] = (uint8_t)(u >> 8); q[3] = (uint8_t)u; }
 
 bool g_commit_state = false;   /* native mode: write the instance block back, as the plugin's PUT does */
+/* Bit-exact SPU arithmetic (rv:: below) only where it is checked: shadow mode,
+ * or HDFURY_MSDSP_EXACT=1. Played, the effects use plain float arithmetic --
+ * round to nearest instead of the SPU's toward zero, with flush-to-zero and
+ * denormals-are-zero set around them (FtzScope) as the SPU has no denormals.
+ * The exact path made the mixer's round in a race ~11 ms of its 10 ms budget,
+ * most of it here: the music and effects broke up. */
+bool g_exact = false;
 
 /* SPU single-precision arithmetic (Cell BE SPU ISA section 9): truncation
  * toward zero, no denormals (an exponent-0 word is zero), any zero result +0. */
@@ -149,10 +159,10 @@ inline float pack(double s, double err)
     return (float)t;
 }
 inline float sum2(double x, double y) { const double s = x + y, bb = s - x; return pack(s, (x - (s - bb)) + (y - bb)); }
-inline float mul(float a, float b) { return pack((double)fz(a) * fz(b), 0.0); }
-inline float add(float a, float b) { return sum2(fz(a), fz(b)); }
-inline float fma(float a, float b, float c) { return sum2((double)fz(a) * fz(b), fz(c)); }       /* a*b + c */
-inline float fnms(float a, float b, float c) { return sum2(-((double)fz(a) * fz(b)), fz(c)); }    /* c - a*b */
+inline float mul(float a, float b) { return g_exact ? pack((double)fz(a) * fz(b), 0.0) : a * b; }
+inline float add(float a, float b) { return g_exact ? sum2(fz(a), fz(b)) : a + b; }
+inline float fma(float a, float b, float c) { return g_exact ? sum2((double)fz(a) * fz(b), fz(c)) : a * b + c; }       /* a*b + c */
+inline float fnms(float a, float b, float c) { return g_exact ? sum2(-((double)fz(a) * fz(b)), fz(c)) : c - a * b; }    /* c - a*b */
 }  // namespace rv
 
 /* The biquad core shared by the filter and parametric EQ plugins (the same SPU
@@ -168,6 +178,17 @@ void biquad_core(const float* in, float* out, uint32_t blk, uint32_t k, uint32_t
     const float b0 = vmf(co), b1 = vmf(co + 4), b2 = vmf(co + 8), c1 = vmf(co + 100), c2 = vmf(co + 104);
     float x1 = vmf(h + 0xC0), x2 = vmf(h + 0xC4), y1 = vmf(h + 0x100), y2 = vmf(h + 0x104);
     float sx1 = 0, sx2 = 0, sy1 = 0, sy2 = 0;
+    if (!g_exact) {   /* the same recurrence in plain float (see g_exact) */
+        for (uint32_t i = 0; i < nch * n; i++) {
+            const float x = in[i];
+            const float y = c2 * y2 + (c1 * y1 + (b2 * x2 + (b1 * x1 + b0 * x)));
+            x2 = x1; x1 = x; y2 = y1; y1 = y;
+            out[i] = y;
+            if (i == n - 1) { sx1 = x1; sx2 = x2; sy1 = y1; sy2 = y2; }
+        }
+        if (g_commit_state) { vmf_put(h + 0xC0, sx1); vmf_put(h + 0xC4, sx2); vmf_put(h + 0x100, sy1); vmf_put(h + 0x104, sy2); }
+        return;
+    }
     for (uint32_t i = 0; i < nch * n; i++) {
         const float x = in[i];
         /* The plugin's fused order: v = fma(x2, b2, fma(x1, b1, x*b0)),
@@ -903,6 +924,15 @@ void prof_hook(const spu_context* c)
 extern "C" int hdfury_jm_hook(spu_context* ctx);   /* jm_native.cpp */
 namespace {
 
+/* Flush-to-zero and denormals-are-zero while a native effect runs, unless
+ * the arithmetic is exact (it handles SPU zeros itself); the thread's own
+ * mode is restored after, for the recompiled SPU code around it. */
+struct FtzScope {
+    unsigned saved = 0; bool set = false;
+    FtzScope() { if (!g_exact) { saved = _mm_getcsr(); _mm_setcsr(saved | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON); set = true; } }
+    ~FtzScope() { if (set) _mm_setcsr(saved); }
+};
+
 int native_hook(spu_context* ctx)
 {
     if ((int)ctx->image_id == 360460871) return hdfury_jm_hook(ctx);   /* the Wws job manager */
@@ -925,9 +955,10 @@ int native_hook(spu_context* ctx)
         }
     }
     if (pc < kSlot || pc >= kSlotEnd) return 0;
-    if (g_mode && (!getenv("HDFURY_MSDSP_ONLY") || strstr(getenv("HDFURY_MSDSP_ONLY"), "reverb")) && rvb_hook(ctx)) return 1;
-    if (g_mode && (!getenv("HDFURY_MSDSP_ONLY") || strstr(getenv("HDFURY_MSDSP_ONLY"), "aux_send")) && aux_hook(ctx)) return 1;
     static const char* only = getenv("HDFURY_MSDSP_ONLY");   /* comma list of plugin names */
+    FtzScope ftz;
+    if (g_mode && (!only || strstr(only, "reverb")) && rvb_hook(ctx)) return 1;
+    if (g_mode && (!only || strstr(only, "aux_send")) && aux_hook(ctx)) return 1;
     for (const Plugin& p : kPlugins) {
         if (pc < kSlot + p.process) continue;
         if (only && !strstr(only, p.name)) continue;
@@ -981,6 +1012,7 @@ struct Init {
          * HDFURY_MSDSP=0 (or plugin) runs the plugins; shadow compares. */
         g_mode = !m || !*m || !strcmp(m, "native") ? 2 : !strcmp(m, "shadow") ? 1 : 0;
         g_commit_state = g_mode == 2;
+        { const char* x = getenv("HDFURY_MSDSP_EXACT"); g_exact = g_mode == 1 || (x && *x == '1'); }
         const char* e = getenv("HDFURY_MSDSP_TRACE");
         if (e && *e) {
             snprintf(g_prefix, sizeof g_prefix, "%s", e);
@@ -988,7 +1020,8 @@ struct Init {
         }
         g_last = g_stat_last = std::chrono::steady_clock::now();
         g_spu_branch_hook = native_hook;   /* also the job manager shortcuts (jm_native.cpp) */
-        if (g_mode) fprintf(stderr, "[msdsp] native effects: %s\n", g_mode == 1 ? "shadow (compare only)" : "on");
+        if (g_mode) fprintf(stderr, "[msdsp] native effects: %s%s\n", g_mode == 1 ? "shadow (compare only)" : "on",
+                            g_exact ? ", SPU-exact arithmetic" : "");
     }
 } g_init;
 }  // namespace
