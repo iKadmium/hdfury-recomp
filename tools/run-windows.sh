@@ -8,7 +8,7 @@
 #   HDFURY_WATCHDOG=<s>[,<s>...]    report where every guest thread is parked
 #   PS3RECOMP_VK_DUMP=<file.ppm>     write presented frames (with ..._DUMP_EVERY=<n>)
 #   HDFURY_LOG=<file>|-              where the log goes (default out/<preset>/hdfury.log)
-#   HDFURY_HDD0=<dir under data/>    another hdd0 root (e.g. a test copy with edited data)
+#   HDFURY_HDD0=<dir under data/>    another hdd0 root (e.g. a copy with a separate test save)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRESET="${1:-windows-x64-debug}"

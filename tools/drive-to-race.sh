@@ -6,7 +6,8 @@
 #   tools/drive-to-race.sh [seconds to keep running after InGame]  (default 60)
 # In the race it taps CROSS to start and then holds it (accelerate);
 # DRIVE_RACE_INPUT=0 leaves the pad alone; DRIVE_FIRE=<s> also fires the held
-# weapon (SQUARE) every <s> seconds.
+# weapon (SQUARE) every <s> seconds; with HDFURY_FORCE_WEAPON=quake that is a
+# quake from your own ship at every pad.
 # PRESET=<preset> picks the build (default windows-x64-debug).
 # Extra runtime diagnostics can be passed in the environment. Log:
 # out/<preset>/race.log
