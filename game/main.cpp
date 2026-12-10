@@ -919,6 +919,11 @@ int main(int argc, char** argv)
      * overexposed everything (RPCS3 as reference). 0 turns it off. */
     if (!getenv("RSX_ENGINE_WRITEBACK")) set_env("RSX_ENGINE_WRITEBACK", "20000");
     if (!getenv("GCM_FLIP_VSYNC_STALL")) set_env("GCM_FLIP_VSYNC_STALL", "1");
+    /* The guest write watch (ps3recomp's vm_watch, opt-in upstream): the draw
+     * engine skips re-hashing a texture whose pages nobody wrote since its
+     * last check (local patch 0037). In a race 93% of the checks; on the
+     * Odin 3 (Balanced) 47.5-49.5 -> 54.2-55.7 fps. 0 turns it off. */
+    if (!getenv("PS3RECOMP_VM_WRITE_WATCH")) set_env("PS3RECOMP_VM_WRITE_WATCH", "1");
     /* Batch Vulkan draws (ps3recomp's VK_DRAW_BATCH, opt-in upstream). Off,
      * every draw, clear and texture upload was its own submission followed by
      * a wait for the GPU: in the race the game waited on the RSX, which waited

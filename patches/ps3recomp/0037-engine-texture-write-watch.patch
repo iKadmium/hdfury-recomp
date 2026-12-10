@@ -1,0 +1,127 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -18,6 +18,7 @@
+ #include "rsx_tiling.h"
+ #include "rsx_vertex_formats.h"
+ #include "rsx_vp_decompiler.h"
++#include "../../runtime/memory/vm_watch.h"   /* the texture write watch */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -162,6 +163,12 @@
+     u32 depth;                  /* slices of a 3D texture, else 1 */
+     u32 levels;                 /* SET_TEXTURE_FORMAT mipmap count it was built with */
+     int rewritten;              /* guest bytes rewritten by the engine itself */
++    /* The write watch over its bytes (eng_texwatch_*): the epoch it was
++     * armed at (0: not watched), how many checks in a row found it written,
++     * and the frame before which it is not armed again after such a streak. */
++    u64 watch_epoch;
++    u32 watch_streak;
++    u32 watch_retry;
+ 
+ } eng_texture;
+ 
+@@ -1721,6 +1728,63 @@
+     return handle;
+ }
+ 
++/* ---- the texture write watch (hdfury-recomp local patch) ------------------
++ * Checking a cached texture means hashing guest memory: a sparse hash every
++ * frame it is used, the full hash every ENG_TEXHASH_FULL_EVERY frames or
++ * every frame for a small one -- in a race about a tenth of the RSX thread.
++ * With the runtime's write watch (vm_watch.h, PS3RECOMP_VM_WRITE_WATCH=1)
++ * the texture's pages are write-protected after a check, and a later check
++ * finds them untouched without reading them: no hash at all. A write to a
++ * watched page faults once and marks it, and the next check hashes as
++ * before. Textures written over and over (render targets stored for the
++ * CPUs, a video) would fault and re-protect every frame; after
++ * ENG_TEXWATCH_STREAK checks in a row find one written it is left
++ * unwatched for ENG_TEXWATCH_BACKOFF frames. PS3RECOMP_ENG_TEXWATCH=0 turns
++ * it off; PS3RECOMP_ENG_TEXWATCH_STATS=1 reports it every 10 s. */
++#define ENG_TEXWATCH_STREAK  3u
++#define ENG_TEXWATCH_BACKOFF 240u
++static int s_texwatch = -1, s_texwatch_stats;
++static unsigned long long s_tw_clean, s_tw_dirty, s_tw_unwatched, s_tw_armed;
++static int eng_texwatch_on(void)
++{
++    if (s_texwatch < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_TEXWATCH");
++        s_texwatch = !(e && *e == '0') && !s_guest_reader && vm_watch_enable();
++        s_texwatch_stats = getenv("PS3RECOMP_ENG_TEXWATCH_STATS") != NULL;
++        if (s_texwatch) fprintf(stderr, "[draw-engine] texture write watch: on\n");
++    }
++    return s_texwatch;
++}
++/* The guest range a texture's check reads (the tiled footprint, as
++ * eng_texture_sparse_hash reads it). */
++static int eng_texwatch_range(u32 location, u32 offset, u32 span, u32* ea, u32* len)
++{
++    if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
++    if (!span) return 0;
++    const u32 a = cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset);
++    if (!a || (ppu_vm_size && (u64)a + span > ppu_vm_size)) return 0;
++    *ea = a; *len = span;
++    return 1;
++}
++/* Arm the watch for an entry about to be checked or uploaded; call before
++ * reading its bytes. */
++static void eng_texwatch_arm(eng_texture* e, int can, u32 ea, u32 len)
++{
++    e->watch_epoch = 0;
++    if (!can || (s32)(g.frames - e->watch_retry) < 0) return;
++    e->watch_epoch = vm_watch(ea, len);
++    if (e->watch_epoch) s_tw_armed++;
++}
++static void eng_texwatch_report(void)
++{
++    static time_t last;
++    const time_t now = time(NULL);
++    if (!s_texwatch_stats || now - last < 10) return;
++    last = now;
++    fprintf(stderr, "[draw-engine] texture watch: %llu checks skipped (clean), %llu hashed (written), "
++            "%llu hashed (unwatched), %llu arms\n", s_tw_clean, s_tw_dirty, s_tw_unwatched, s_tw_armed);
++}
++
+ /* The cache slot for a texture unit's bytes, keyed on where they are and what
+  * the registers say they are. An already-cached entry is re-hashed at most
+  * once per presented frame and re-decoded when the guest changed it, which is
+@@ -1763,6 +1827,29 @@
+ #undef ENG_TEXTURE_KEY_MATCHES
+     if (hit) {
+         eng_texture* e = hit;
++        u32 wea = 0, wlen = 0;
++        const int can_watch = e->handle && e->last_hash_frame != g.frames &&
++                              eng_texwatch_on() && eng_texwatch_range(location, offset, span, &wea, &wlen);
++        if (can_watch) {
++            eng_texwatch_report();
++            if (e->watch_epoch && !e->rewritten && vm_clean_since(wea, wlen, e->watch_epoch)) {
++                /* Not written since the last check: unchanged, no hash. */
++                e->watch_streak = 0;
++                e->last_hash_frame = g.frames;
++                s_tw_clean++;
++            } else {
++                if (e->watch_epoch) {
++                    s_tw_dirty++;
++                    if (++e->watch_streak >= ENG_TEXWATCH_STREAK) {
++                        e->watch_streak = 0;
++                        e->watch_retry = g.frames + ENG_TEXWATCH_BACKOFF;
++                    }
++                } else {
++                    s_tw_unwatched++;
++                }
++                eng_texwatch_arm(e, 1, wea, wlen);   /* before the hash reads the bytes */
++            }
++        }
+         if (e->handle && e->last_hash_frame != g.frames) {
+             /* Every cached texture used to be hashed in full every frame;
+              * in a big scene that is hundreds of MB a second for the few
+@@ -1828,6 +1915,9 @@
+     e.last_hash_frame = g.frames;
+     e.last_full_frame = g.frames - (index & (ENG_TEXHASH_FULL_EVERY - 1u));
+     e.last_use_serial = ++g.texture_use_serial;
++    { u32 wea = 0, wlen = 0;
++      const int can = eng_texwatch_on() && eng_texwatch_range(location, offset, span, &wea, &wlen);
++      eng_texwatch_arm(&e, can, wea, wlen); }   /* before the hashes read the bytes */
+     { int readable = 0;
+       e.content_hash = eng_texture_content_hash(location, offset, span, &readable);
+       e.sparse_hash = eng_texture_sparse_hash(location, offset, span, &readable); }
