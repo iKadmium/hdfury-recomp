@@ -285,6 +285,7 @@ add_executable(hdfury
     live_rcs.cpp
     autosave_probe.cpp
     debug_weapons.cpp
+    boot_skip.cpp
     mp3_native.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
@@ -325,6 +326,7 @@ set(HDFURY_PPU_OWNED
     00172D40
     00291798    # the AI pickup roll (debug_weapons.cpp: HDFURY_FORCE_WEAPON)
     00292224    # the player pickup roll (debug_weapons.cpp)
+    000932D8    # the front end's screen switch (boot_skip.cpp)
     005C1500    # LibMP3 feed (mp3_native.cpp)
     005C13C8    # LibMP3 decode_frame (mp3_native.cpp)
 )
