@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * MultiStream's mixer, natively: its hot inner routines.
+ *
+ * In a race the mixer SPU task (one host thread) spends most of each 10 ms
+ * round in a handful of textbook signal-processing routines (docs/PLAN.md,
+ * "Audio glitches at slowdowns"). Each one here is written from the algorithm
+ * or the public format, not translated from the lifted code, and reached
+ * through an SPU entry hook (game/CMakeLists.txt, HDFURY_SPU_HOOKS): the hook
+ * runs first thing in the lifted function and, when it returns 1, the lifted
+ * body never runs.
+ *
+ * The originals use SPU single precision (truncating fma); these use host
+ * floats, so results differ in the last bits. The bar is audible: shadow mode
+ * checks every call against the lifted routine and reports the worst relative
+ * RMS difference per routine.
+ *
+ *   HDFURY_MSMIX=native   (default) the native routines do the work
+ *   HDFURY_MSMIX=shadow   run both, keep the original's output, compare
+ *   HDFURY_MSMIX=0        the lifted routines only
+ *
+ * Routines:
+ *   0x30D8  PS-ADPCM ("VAG") frame decode
+ *   0xBFAC  Catmull-Rom resampler loop (of the routine at 0xBE90)
+ *   0x8E2C, 0x8ED8  buffer fills (exact; native in native mode only)
+ */
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "spu_context.h"
+
+#define MIXER_FN(addr) spu_e33837bb55e56b6d6ae06bac574b8fa614976a6c4cf40b0b98348c868d490c53_spu_func_##addr
+extern "C" void MIXER_FN(000030D8)(spu_context*);
+
+namespace {
+
+int g_mode = 2;   /* 0 off, 1 shadow, 2 native */
+thread_local bool t_inner;   /* shadow: the lifted body is running under our hook */
+
+inline uint8_t* ls(spu_context* c, uint32_t a) { return c->ls + (a & SPU_LS_MASK); }
+
+inline float ls_get_f32(const uint8_t* p)
+{
+    const uint32_t u = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    float f; memcpy(&f, &u, 4); return f;
+}
+
+inline void ls_put_f32(uint8_t* p, float f)
+{
+    uint32_t u; memcpy(&u, &f, 4);
+    p[0] = (uint8_t)(u >> 24); p[1] = (uint8_t)(u >> 16); p[2] = (uint8_t)(u >> 8); p[3] = (uint8_t)u;
+}
+
+/* Byte b (0 = first in local store) of a register. */
+inline uint8_t reg_byte(const u128& r, int b) { return (uint8_t)(r._u32[b >> 2] >> (24 - 8 * (b & 3))); }
+
+/* ---- shadow statistics ------------------------------------------------------ */
+struct Stats {
+    const char* name;
+    unsigned long long calls = 0, over = 0;
+    double worst = 0;   /* relative RMS difference, worst single call */
+    double worst_sig = 0, worst_abs = 0;   /* that call's signal RMS, and the worst absolute RMS difference */
+};
+Stats g_vag{ "vag" }, g_cubic{ "cubic" };
+Stats* const g_stats[] = { &g_vag, &g_cubic };
+std::chrono::steady_clock::time_point g_last;
+
+/* Relative RMS difference between n floats (big-endian, in local store) and ours. */
+double g_sig, g_abs;   /* the last rel_rms call's signal and difference RMS */
+double rel_rms(const uint8_t* orig, const float* ours, int n)
+{
+    double e = 0, s = 0;
+    for (int i = 0; i < n; i++) {
+        const double o = ls_get_f32(orig + 4 * i), d = o - ours[i];
+        e += d * d; s += o * o;
+    }
+    g_sig = std::sqrt(s / n); g_abs = std::sqrt(e / n);
+    return s > 1e-24 ? std::sqrt(e / s) : std::sqrt(e / n) * 1e6;   /* silence: absolute, scaled up */
+}
+
+void shadow_note(Stats& st, double r)
+{
+    st.calls++;
+    if (r > 0.05) st.over++;
+    if (r > st.worst) { st.worst = r; st.worst_sig = g_sig; }
+    if (g_abs > st.worst_abs) st.worst_abs = g_abs;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_last >= std::chrono::seconds(10)) {
+        g_last = now;
+        for (const Stats* s : g_stats)
+            fprintf(stderr, "[msmix] shadow %s: %llu calls, worst relative RMS %.2e (signal RMS %.1e), worst absolute %.1e, %llu over 5%%\n",
+                    s->name, s->calls, s->worst, s->worst_sig, s->worst_abs, s->over);
+    }
+}
+
+/* ---- PS-ADPCM frame decode (0x30D8) -------------------------------------------
+ * The PlayStation ADPCM format: a 16-byte frame holds 28 4-bit samples. Byte 0
+ * is (filter << 4) | shift, byte 1 flags, bytes 2..15 the samples, low nibble
+ * first. Each sample is the nibble, sign-extended, scaled by 2^(12 - shift),
+ * plus a two-tap prediction from the previous two outputs:
+ *     s[n] = x[n] + K1 * s[n-1] + K2 * s[n-2]
+ * Output is float, 1.0 = full scale (s / 32768).
+ *
+ * Call: r3 the frame (in the register), r4 the output (28 floats, LS), r5
+ * words 2 and 3 the history s[-2], s[-1]. The filter pairs are the mixer's
+ * own tables (LS 0x171A0 for K2, 0x171B0 for K1), stored as the top two bytes
+ * of each float: byte f and byte f|8. Nothing is returned in registers. */
+constexpr uint32_t kVagK2 = 0x171A0, kVagK1 = 0x171B0;
+
+float vag_coef(spu_context* c, uint32_t table, int f)
+{
+    const uint8_t* t = ls(c, table);
+    const uint32_t u = (uint32_t)t[f] << 24 | (uint32_t)t[f | 8] << 16;
+    float k; memcpy(&k, &u, 4); return k;
+}
+
+void vag_decode(spu_context* c, float out[28])
+{
+    const u128& frame = c->gpr[3];
+    const uint8_t head = reg_byte(frame, 0);
+    const int shift = head & 15, filter = head >> 4;
+    const float k1 = vag_coef(c, kVagK1, filter), k2 = vag_coef(c, kVagK2, filter);
+    float s2, s1;
+    { u128 h = c->gpr[5]; memcpy(&s2, &h._u32[2], 4); memcpy(&s1, &h._u32[3], 4); }
+    const float unit = 1.0f / 2147483648.0f;   /* nibble in bits 28..31 of an int: 2^-31 */
+    for (int n = 0; n < 28; n++) {
+        const uint8_t b = reg_byte(frame, 2 + (n >> 1));
+        const int32_t nib = (int32_t)((uint32_t)((n & 1) ? b >> 4 : b & 15) << 28);
+        const float x = (float)(nib >> shift) * unit;
+        const float s = (float)((double)k1 * s1 + ((double)k2 * s2 + x));
+        out[n] = s;
+        s2 = s1; s1 = s;
+    }
+}
+
+/* ---- Catmull-Rom resampler loop (0xBFAC, exit 0xC3F8) --------------------------
+ * The routine at 0xBE90 resamples 16-bit PCM (big-endian, in local store) to
+ * float with a 4-point Catmull-Rom spline: for an output at source position
+ * p, i = trunc(p), t = p - i, from samples y0..y3 at i..i+3 (the routine's
+ * own positions are offset so y1 is the sample at or before the point),
+ *     out = y1 + t(c1 + t(c2 + t c3)),   c1 = (y2 - y0) / 2,
+ *     c2 = y0 - 5/2 y1 + 2 y2 - 1/2 y3,  c3 = (3(y1 - y2) + y3 - y0) / 2.
+ * Its loop makes 16 outputs a pass from four position vectors (r70, r69, r68,
+ * r67: four consecutive outputs each), stepping each by 16 steps a pass (r60
+ * holds 4 steps; the vectors leapfrog). We replace the whole loop at its
+ * first pass and continue at its exit block, which reads the next pass's
+ * positions back from the stack (r1 + 0x20, where the loop keeps them).
+ *
+ *   r81 source - 16, r66 output, r71 passes done, r72 passes to do
+ *
+ * The positions step exactly as the lifted loop's do (single precision, the
+ * same leapfrog order), so the phase carried from block to block matches.
+ * Lifted SPU code does its float maths on host IEEE (HDFURY_SPU_FAST_FLOAT,
+ * on by default), rounding to nearest; real hardware rounds toward zero,
+ * which over a block drifts the phase by ~1e-5 of a step: inaudible either
+ * way, but shadow mode compares against the lifted loop, so we match it. */
+
+inline float s16_at(spu_context* c, uint32_t a)
+{
+    const uint8_t* p = ls(c, a);
+    return (float)(int16_t)(p[0] << 8 | p[1]) * (1.0f / 32768.0f);
+}
+
+inline float reg_f32(const u128& r, int k) { float f; memcpy(&f, &r._u32[k], 4); return f; }
+
+/* n passes from positions pos[4][4]: 16 n floats to dst. Leaves pos at the
+ * next pass's. */
+void cubic_run(spu_context* c, uint32_t src, int n, float pos[4][4], const float step4[4], float* dst)
+{
+    for (int it = 0; it < n; it++) {
+        for (int q = 0; q < 4; q++) {
+            for (int l = 0; l < 4; l++) {
+                const float p = pos[q][l];
+                const int32_t i = (int32_t)p;
+                const float t = p - (float)i;
+                const uint32_t a = src + 2u * (uint32_t)i;
+                const float y0 = s16_at(c, a), y1 = s16_at(c, a + 2), y2 = s16_at(c, a + 4), y3 = s16_at(c, a + 6);
+                const float h = 0.5f * (y2 - y0);       /* c1 */
+                const float d1 = y1 - y2;
+                const float e = h + d1;
+                const float c3 = 0.5f * (y3 - y1) + (d1 + e);
+                const float nc2 = e + c3;                /* -c2 */
+                const float y = t * (t * (t * c3 - nc2) + h) + y1;
+                dst[16 * it + 4 * q + l] = y;
+            }
+        }
+        for (int l = 0; l < 4; l++) {
+            pos[0][l] = pos[3][l] + step4[l];
+            pos[1][l] = pos[0][l] + step4[l];
+            pos[2][l] = pos[1][l] + step4[l];
+            pos[3][l] = pos[2][l] + step4[l];
+        }
+    }
+}
+
+struct CubicPending { bool on = false; uint32_t out = 0; int n = 0; };
+thread_local float t_cubic_buf[64 * 16];
+thread_local CubicPending t_cubic;
+
+/* ---- buffer fills (0x8E2C, 0x8ED8) ----------------------------------------------
+ * do { store q at r3; r3 += 16 } while (r3 != end). Done natively when the
+ * range is a whole number of quads ahead; otherwise left to the loop. */
+int fill(spu_context* c, int val_reg, int end_reg, int flag_reg)
+{
+    const uint32_t a = c->gpr[3]._u32[0], end = c->gpr[end_reg]._u32[0];
+    const uint32_t len = end - a;
+    if (len == 0 || (len & 15) || len > SPU_LS_SIZE || (a & 15)) return 0;
+    uint8_t q[16];
+    for (int b = 0; b < 16; b++) q[b] = reg_byte(c->gpr[val_reg], b);
+    for (uint32_t off = 0; off < len; off += 16) memcpy(ls(c, a + off), q, 16);
+    for (int k = 0; k < 4; k++) {
+        c->gpr[3]._u32[k] += len;
+        c->gpr[flag_reg]._u32[k] = c->gpr[3]._u32[k] == c->gpr[end_reg]._u32[k] ? 0xFFFFFFFFu : 0;
+    }
+    return 1;
+}
+
+}  // namespace
+
+extern "C" int hdfury_msmix_cubic(spu_context* ctx)
+{
+    if (!g_mode || ctx->gpr[71]._u32[0] != 0) return 0;   /* only at the first pass */
+    const int n = (int)ctx->gpr[72]._u32[0];
+    if (n <= 0 || n > 64) return 0;
+    float pos[4][4], step4[4];
+    for (int l = 0; l < 4; l++) {
+        pos[0][l] = reg_f32(ctx->gpr[70], l); pos[1][l] = reg_f32(ctx->gpr[69], l);
+        pos[2][l] = reg_f32(ctx->gpr[68], l); pos[3][l] = reg_f32(ctx->gpr[67], l);
+        step4[l] = reg_f32(ctx->gpr[60], l);
+    }
+    const uint32_t src = ctx->gpr[81]._u32[0], out = ctx->gpr[66]._u32[0];
+    float* const buf = t_cubic_buf;
+    cubic_run(ctx, src, n, pos, step4, buf);
+    if (g_mode == 1) {
+        /* Shadow: the lifted loop runs; its exit hook compares. */
+        t_cubic.on = true; t_cubic.out = out; t_cubic.n = n;
+        return 0;
+    }
+    for (int i = 0; i < 16 * n; i++) ls_put_f32(ls(ctx, out + 4u * i), buf[i]);
+    /* The state the loop leaves: the next pass's positions on the stack and
+     * in r70..r67, the pass count reached, the output pointer advanced. */
+    const uint32_t sp = ctx->gpr[1]._u32[0];
+    for (int l = 0; l < 4; l++) {
+        ls_put_f32(ls(ctx, sp + 0x20 + 4u * l), pos[0][l]);
+        memcpy(&ctx->gpr[70]._u32[l], &pos[0][l], 4); memcpy(&ctx->gpr[69]._u32[l], &pos[1][l], 4);
+        memcpy(&ctx->gpr[68]._u32[l], &pos[2][l], 4); memcpy(&ctx->gpr[67]._u32[l], &pos[3][l], 4);
+    }
+    ctx->gpr[71]._u32[0] = (uint32_t)n;
+    ctx->gpr[66]._u32[0] = out + 64u * (uint32_t)n;
+    return 1;
+}
+
+/* Shadow only: the loop has finished; compare its output with ours. */
+extern "C" int hdfury_msmix_cubic_exit(spu_context* ctx)
+{
+    CubicPending& pd = t_cubic;
+    if (!pd.on) return 0;
+    pd.on = false;
+    shadow_note(g_cubic, rel_rms(ls(ctx, pd.out), t_cubic_buf, 16 * pd.n));
+    return 0;
+}
+
+extern "C" int hdfury_msmix_fill_a(spu_context* ctx) { return g_mode == 2 && fill(ctx, 6, 4, 14); }
+extern "C" int hdfury_msmix_fill_b(spu_context* ctx) { return g_mode == 2 && fill(ctx, 80, 94, 48); }
+
+extern "C" int hdfury_msmix_vag(spu_context* ctx)
+{
+    if (t_inner || !g_mode) return 0;
+    float out[28];
+    vag_decode(ctx, out);
+    const uint32_t dst = ctx->gpr[4]._u32[0] & SPU_LS_MASK & ~0xFu;
+    if (g_mode == 1) {
+        t_inner = true;
+        MIXER_FN(000030D8)(ctx);   /* leaf: returns here (host_depth > 0) */
+        t_inner = false;
+        shadow_note(g_vag, rel_rms(ls(ctx, dst), out, 28));
+        return 1;   /* the original ran; its output stands */
+    }
+    uint8_t* p = ls(ctx, dst);
+    for (int n = 0; n < 28; n++) ls_put_f32(p + 4 * n, out[n]);
+    return 1;
+}
+
+namespace {
+struct Init {
+    Init()
+    {
+        const char* m = getenv("HDFURY_MSMIX");
+        g_mode = !m || !*m || !strcmp(m, "native") ? 2 : !strcmp(m, "shadow") ? 1 : 0;
+        g_last = std::chrono::steady_clock::now();
+        fprintf(stderr, "[msmix] native mixer routines: %s\n", g_mode == 2 ? "on" : g_mode == 1 ? "shadow (compare only)" : "off");
+    }
+} g_init;
+
+}  // namespace
