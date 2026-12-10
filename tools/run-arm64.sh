@@ -38,7 +38,7 @@ scp -q -o BatchMode=yes "$ROOT/tools/arm64/drive.sh" "$HOST:hdfury/drive.sh"
 envs=""
 while IFS='=' read -r k v; do
     case "$k" in
-        PS3RECOMP_*|PS3_*|HDFURY_*|SPU_*|SPURS_*|RSX_*|VK_*|GCM_*|EDGE_*|DRIVE_*)
+        PS3RECOMP_*|PS3_*|HDFURY_*|AUDIO_*|SPU_*|SPURS_*|RSX_*|VK_*|GCM_*|EDGE_*|DRIVE_*)
             [ "$k" = HDFURY_ARM64_HOST ] && continue
             envs+="$k=$(printf %q "$v") " ;;
     esac

@@ -46,6 +46,9 @@
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 
 #include <atomic>
+#include <filesystem>
+#include <string>
+#include <system_error>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,7 +232,8 @@ static void present_guest_frame(void)
 /* HDFURY_HITCH=1: where this thread (it drains the RSX queue and presents) is
  * when more than 20 ms pass without a present: its call stack every ms, as
  * RVAs in hdfury.exe, innermost first ("[hitch] <ms since present> <module> <rvas>");
- * symbolize offline. */
+ * symbolize offline. Windows only (it walks the x64 unwind tables). */
+#ifdef _WIN32
 static HANDLE g_frame_thread = NULL;
 static DWORD WINAPI hitch_sampler(LPVOID)
 {
@@ -263,6 +267,7 @@ static DWORD WINAPI hitch_sampler(LPVOID)
         fprintf(stderr, "%s\n", line);
     }
 }
+#endif
 
 /* The vblank (HDFURY_VBLANK_THREAD, on unless 0). WipEout HD paces itself from
  * its vblank handler: it counts vblanks, releases the label its next flip
@@ -281,7 +286,11 @@ static void vblank_clock(void*)
 {
     SetThreadDescription(GetCurrentThread(), L"vblank");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#ifdef _WIN32
     HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#else
+    HANDLE t = CreateWaitableTimerW(NULL, FALSE, NULL);   /* the compat timer is already fine-grained */
+#endif
     LARGE_INTEGER f, n; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&n);
     const double period = (double)f.QuadPart / 60.0;
     double next = (double)n.QuadPart + period;
@@ -332,10 +341,12 @@ static DWORD WINAPI frame_clock(LPVOID)
             fprintf(stderr, "[vblank] own thread, exact 60 Hz, handler delivered at the tick\n");
         }
     }
+#ifdef _WIN32
     if (getenv("HDFURY_HITCH")) {
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_frame_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
         CloseHandle(CreateThread(NULL, 0, hitch_sampler, NULL, 0, NULL));
     }
+#endif
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "WipEout HD Fury (recomp)";
 
