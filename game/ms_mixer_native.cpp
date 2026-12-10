@@ -18,12 +18,15 @@
  *   HDFURY_MSMIX=native   (default) the native routines do the work
  *   HDFURY_MSMIX=shadow   run both, keep the original's output, compare
  *   HDFURY_MSMIX=0        the lifted routines only
+ *   HDFURY_MSMIX_OFF=a,b  leave these routines lifted (vag, cubic, fill, fft,
+ *                         rfft): for A/B measurements of one routine
  *
  * Routines:
  *   0x30D8  PS-ADPCM ("VAG") frame decode
  *   0xBFAC  Catmull-Rom resampler loop (of the routine at 0xBE90)
  *   0x8E2C, 0x8ED8  buffer fills (exact; native in native mode only)
  *   0x5560  the output stage's 1024-point FFT (8 a round, one per channel)
+ *   0x5B90  the same FFT on a real input (the forward side of the mix)
  */
 #include <atomic>
 #include <chrono>
@@ -63,12 +66,13 @@ inline uint8_t reg_byte(const u128& r, int b) { return (uint8_t)(r._u32[b >> 2] 
 /* ---- shadow statistics ------------------------------------------------------ */
 struct Stats {
     const char* name;
+    bool off = false;   /* HDFURY_MSMIX_OFF: this routine stays lifted */
     unsigned long long calls = 0, over = 0;
     double worst = 0;   /* relative RMS difference, worst single call */
     double worst_sig = 0, worst_abs = 0;   /* that call's signal RMS, and the worst absolute RMS difference */
 };
-Stats g_vag{ "vag" }, g_cubic{ "cubic" }, g_fft{ "fft" };
-Stats* const g_stats[] = { &g_vag, &g_cubic, &g_fft };
+Stats g_vag{ "vag" }, g_cubic{ "cubic" }, g_fft{ "fft" }, g_rfft{ "rfft" }, g_fill{ "fill" };
+Stats* const g_stats[] = { &g_vag, &g_cubic, &g_fft, &g_rfft, &g_fill };
 std::chrono::steady_clock::time_point g_last;
 
 /* Relative RMS difference between n floats (big-endian, in local store) and ours. */
@@ -94,7 +98,7 @@ void shadow_note(Stats& st, double r)
     if (now - g_last >= std::chrono::seconds(10)) {
         g_last = now;
         for (const Stats* s : g_stats)
-            fprintf(stderr, "[msmix] shadow %s: %llu calls, worst relative RMS %.2e (signal RMS %.1e), worst absolute %.1e, %llu over 5%%\n",
+            if (s->calls) fprintf(stderr, "[msmix] shadow %s: %llu calls, worst relative RMS %.2e (signal RMS %.1e), worst absolute %.1e, %llu over 5%%\n",
                     s->name, s->calls, s->worst, s->worst_sig, s->worst_abs, s->over);
     }
 }
@@ -225,7 +229,7 @@ int fill(spu_context* c, int val_reg, int end_reg, int flag_reg)
 
 extern "C" int hdfury_msmix_cubic(spu_context* ctx)
 {
-    if (!g_mode || ctx->gpr[71]._u32[0] != 0) return 0;   /* only at the first pass */
+    if (!g_mode || g_cubic.off || ctx->gpr[71]._u32[0] != 0) return 0;   /* only at the first pass */
     const int n = (int)ctx->gpr[72]._u32[0];
     if (n <= 0 || n > 64) return 0;
     float pos[4][4], step4[4];
@@ -266,12 +270,12 @@ extern "C" int hdfury_msmix_cubic_exit(spu_context* ctx)
     return 0;
 }
 
-extern "C" int hdfury_msmix_fill_a(spu_context* ctx) { return g_mode == 2 && fill(ctx, 6, 4, 14); }
-extern "C" int hdfury_msmix_fill_b(spu_context* ctx) { return g_mode == 2 && fill(ctx, 80, 94, 48); }
+extern "C" int hdfury_msmix_fill_a(spu_context* ctx) { return g_mode == 2 && !g_fill.off && fill(ctx, 6, 4, 14); }
+extern "C" int hdfury_msmix_fill_b(spu_context* ctx) { return g_mode == 2 && !g_fill.off && fill(ctx, 80, 94, 48); }
 
 extern "C" int hdfury_msmix_vag(spu_context* ctx)
 {
-    if (t_inner || !g_mode) return 0;
+    if (t_inner || !g_mode || g_vag.off) return 0;
     float out[28];
     vag_decode(ctx, out);
     const uint32_t dst = ctx->gpr[4]._u32[0] & SPU_LS_MASK & ~0xFu;
@@ -295,6 +299,16 @@ struct Init {
         g_mode = !m || !*m || !strcmp(m, "native") ? 2 : !strcmp(m, "shadow") ? 1 : 0;
         g_last = std::chrono::steady_clock::now();
         fprintf(stderr, "[msmix] native mixer routines: %s\n", g_mode == 2 ? "on" : g_mode == 1 ? "shadow (compare only)" : "off");
+        if (const char* o = getenv("HDFURY_MSMIX_OFF"))
+            for (Stats* s : g_stats) {
+                const size_t n = strlen(s->name);
+                for (const char* q = o; (q = strstr(q, s->name)); q += n)
+                    if ((q == o || q[-1] == ',') && (q[n] == ',' || !q[n])) {
+                        s->off = true;
+                        fprintf(stderr, "[msmix] %s stays lifted (HDFURY_MSMIX_OFF)\n", s->name);
+                        break;
+                    }
+            }
     }
 } g_init;
 
@@ -364,34 +378,35 @@ void fft_load(spu_context* c, uint32_t re_at, uint32_t im_at, float* re, float* 
     for (int k = 0; k < kFftN; k++) { re[k] = ls_get_f32(ls(c, re_at + 4u * k)); im[k] = ls_get_f32(ls(c, im_at + 4u * k)); }
 }
 
-struct FftPending { bool on = false; uint32_t re_at = 0, im_at = 0; };
+struct FftPending { Stats* st = nullptr; uint32_t re_at = 0, im_at = 0; };
 thread_local FftPending t_fft;
 thread_local float t_fft_re[kFftN], t_fft_im[kFftN];
-}  // namespace
 
-extern "C" int hdfury_msmix_fft(spu_context* ctx)
+/* Both entries: transform the arrays the pointers name. real_in: the input's
+ * imaginary part is taken as zero (the routine never reads that array). */
+int fft_entry(spu_context* ctx, Stats& st, bool real_in)
 {
-    if (!g_mode) return 0;
+    if (!g_mode || st.off) return 0;
     const uint32_t re_at = ls_word(ctx, kFftRePtr) & SPU_LS_MASK, im_at = ls_word(ctx, kFftImPtr) & SPU_LS_MASK;
     float* const re = t_fft_re; float* const im = t_fft_im;
     fft_load(ctx, re_at, im_at, re, im);
+    if (real_in) std::memset(im, 0, sizeof t_fft_im);
     fft1024(re, im);
     if (g_mode == 1) {
-        /* Shadow: the lifted FFT runs; the caller's next call (0x4D70)
-         * compares. */
-        t_fft.on = true; t_fft.re_at = re_at; t_fft.im_at = im_at;
+        /* Shadow: the lifted FFT runs; the code after it compares. */
+        t_fft.st = &st; t_fft.re_at = re_at; t_fft.im_at = im_at;
         return 0;
     }
     for (int k = 0; k < kFftN; k++) { ls_put_f32(ls(ctx, re_at + 4u * k), re[k]); ls_put_f32(ls(ctx, im_at + 4u * k), im[k]); }
     return 1;
 }
 
-/* Shadow only: 0x4D70 follows the FFT in the output stage; compare. */
-extern "C" int hdfury_msmix_fft_done(spu_context* ctx)
+int fft_done(spu_context* ctx)
 {
     FftPending& pd = t_fft;
-    if (!pd.on) return 0;
-    pd.on = false;
+    if (!pd.st) return 0;
+    Stats& st = *pd.st;
+    pd.st = nullptr;
     float got[2 * kFftN], ours[2 * kFftN];
     for (int k = 0; k < kFftN; k++) {
         got[k] = ls_get_f32(ls(ctx, pd.re_at + 4u * k)); got[kFftN + k] = ls_get_f32(ls(ctx, pd.im_at + 4u * k));
@@ -399,6 +414,24 @@ extern "C" int hdfury_msmix_fft_done(spu_context* ctx)
     }
     uint8_t be[8 * kFftN];
     for (int k = 0; k < 2 * kFftN; k++) ls_put_f32(be + 4 * k, got[k]);
-    shadow_note(g_fft, rel_rms(be, ours, 2 * kFftN));
+    shadow_note(st, rel_rms(be, ours, 2 * kFftN));
     return 0;
 }
+}  // namespace
+
+extern "C" int hdfury_msmix_fft(spu_context* ctx) { return fft_entry(ctx, g_fft, false); }
+
+/* Shadow only: 0x4D70 follows the FFT in the output stage; compare. */
+extern "C" int hdfury_msmix_fft_done(spu_context* ctx) { return fft_done(ctx); }
+
+/* ---- the real-input FFT (0x5B90) ---------------------------------------------
+ * The forward side of the frequency-domain mix. 0x5C70 stores the two array
+ * addresses at 0x1A850/0x1A840 and, for one of its modes (r6 = -1), runs
+ * 0x5D88: 0x5B90, then a pass (0x5DB0 on) that reads the spectrum. 0x5B90 is
+ * the same 1024-point forward DFT as 0x5560 except that its first stage never
+ * reads the imaginary array: a real signal's transform. After it returns only
+ * r1 and r80 are read before being written, and the FFT touches neither. */
+extern "C" int hdfury_msmix_rfft(spu_context* ctx) { return fft_entry(ctx, g_rfft, true); }
+
+/* Shadow only: 0x5DB0 is the first code after the real-input FFT; compare. */
+extern "C" int hdfury_msmix_rfft_done(spu_context* ctx) { return fft_done(ctx); }

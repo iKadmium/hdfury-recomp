@@ -747,6 +747,20 @@ to **02.51**) into native executables, built on
        the frequency domain. Only the FFT (0x5560: forward, natural order,
        in place; established by comparing against reference DFTs) is
        native; the glue stays lifted. Shadow: worst 7.7e-7 relative RMS.
+       A re-profile of the mixer thread in a race (all of the above native)
+       had it idle 70% of the time; the largest lifted work left (~28% of
+       its busy time) was a second entry into the same FFT, 0x5B90 (from
+       0x5D88, under 0x5C70): its first stage never reads the imaginary
+       array, so it is a real signal's forward transform -- the voice side
+       of the frequency-domain mix, ~48 a round (about one per voice), 6x
+       the output stage's. Native as well (branch audio/mixer-rfft); after
+       it only r1 and r80 are read before being written (out/raw/live.py).
+       Shadow: worst 8.1e-7 over 268k transforms. A-B-B-A (lifted/native),
+       HDFURY_MSMIX_OFF=rfft for the lifted runs: round p50 4.8 -> 4.0 ms,
+       p90 5.8 -> 4.8 at 208/205% clock; the second pair 4.8/6.4 native at
+       180% against 6.1/8.1 lifted at 165% (the clock fell, so that pair
+       overstates it). Still open: whether WipEout ever applies a
+       non-flat per-voice response (filtering or reverb) in that domain.
        Tried and dropped: waiting for a late block while the device queue has
        slack. The mixer is short on throughput, not jittery, so waiting only
        drained the queue and traded gaps for device underruns.
