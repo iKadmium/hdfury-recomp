@@ -586,6 +586,7 @@ extern "C" void cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/syst
 #include <map>
 #include <vector>
 #include <algorithm>
+#include <filesystem>
 #include <string>
 /* HDFURY_THREAD_CPU=<seconds>: every <seconds>, the busiest threads of this
  * process by CPU time over the interval, with their names. Reads thread times
@@ -812,6 +813,24 @@ int main(int argc, char** argv)
      * glslang) instead of the Vulkan backend's fixed-function fallback, which
      * draws nothing recognisable for this game. Still opt-in upstream. */
     if (!getenv("PS3RECOMP_VK_GUEST_PROGRAMS")) set_env("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
+    /* Keep the translated shaders between runs (the SPIR-V cache): glslang
+     * takes 1-3 ms a shader, ~0.2 s of the renderer thread as a race starts.
+     * In the user's local cache directory; PS3RECOMP_SPIRV_CACHE overrides it,
+     * and an empty value turns it off. */
+    if (!getenv("PS3RECOMP_SPIRV_CACHE")) {
+        std::string dir;
+#ifdef _WIN32
+        if (const char* b = getenv("LOCALAPPDATA")) dir = std::string(b) + "\\hdfury-recomp\\spirv-cache";
+#else
+        if (const char* b = getenv("XDG_CACHE_HOME")) dir = std::string(b) + "/hdfury-recomp/spirv-cache";
+        else if (const char* h = getenv("HOME")) dir = std::string(h) + "/.cache/hdfury-recomp/spirv-cache";
+#endif
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);   /* false, no error, if it exists */
+            if (!ec) set_env("PS3RECOMP_SPIRV_CACHE", dir.c_str());
+        }
+    }
     /* Open a window. The Vulkan backend renders offscreen and only blits to a
      * swapchain when this is set (PS3RECOMP_VK_WINDOW=0 for headless runs). */
     if (!getenv("PS3RECOMP_VK_WINDOW")) set_env("PS3RECOMP_VK_WINDOW", "1");
