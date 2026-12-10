@@ -332,6 +332,7 @@ static void vbl_probe(void*)
 
 static DWORD WINAPI frame_clock(LPVOID)
 {
+    SetThreadDescription(GetCurrentThread(), L"rsx frame");   /* drains the FIFO, presents */
     if (getenv("HDFURY_VBL_PROBE")) ps3_guest_host_thread_start(vbl_probe, NULL);
     {
         const char* e = getenv("HDFURY_VBLANK_THREAD");
@@ -1002,6 +1003,7 @@ int main(int argc, char** argv)
     g_ppu_main_stack_addr = STACK_TOP - STACK_SIZE;
     g_ppu_main_stack_size = STACK_SIZE;
 
+    SetThreadDescription(GetCurrentThread(), L"ppu boot");   /* the game's main loop runs here */
     int rc = run_guest(entry, STACK_TOP);
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
 
