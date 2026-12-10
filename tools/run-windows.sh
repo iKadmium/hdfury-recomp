@@ -9,6 +9,7 @@
 #   PS3RECOMP_VK_DUMP=<file.ppm>     write presented frames (with ..._DUMP_EVERY=<n>)
 #   HDFURY_LOG=<file>|-              where the log goes (default out/<preset>/hdfury.log)
 #   HDFURY_HDD0=<dir under data/>    another hdd0 root (e.g. a copy with a separate test save)
+#   HDFURY_SKIP_INTRO=1              skip the PSN check and the logo movie: main menu in ~7 s, not ~18
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRESET="${1:-windows-x64-debug}"
