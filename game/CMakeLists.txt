@@ -151,7 +151,9 @@ set(HDFURY_SPU_HOOKS
     "${_msmix}:0000BFAC:hdfury_msmix_cubic:0000C3F8"
     "${_msmix}:0000C3F8:hdfury_msmix_cubic_exit"
     "${_msmix}:00008E2C:hdfury_msmix_fill_a:00008E3C"
-    "${_msmix}:00008ED8:hdfury_msmix_fill_b:00008EE8")
+    "${_msmix}:00008ED8:hdfury_msmix_fill_b:00008EE8"
+    "${_msmix}:00005560:hdfury_msmix_fft"
+    "${_msmix}:00004D70:hdfury_msmix_fft_done")
 # Every generated source is first stripped of hooks from earlier configures, so
 # the list given is the whole truth; a file is rewritten only if it changes.
 # Sources are <dir>/<image>/spu_recomp.c; a hook names its image by <image>.

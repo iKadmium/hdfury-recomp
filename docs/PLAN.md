@@ -738,6 +738,15 @@ to **02.51**) into native executables, built on
        VAG worst 2.8e-6 relative RMS, resampler 1.5e-7 (bar: 5%). A-B-B-A
        in a race at ~185% clock: round p50 9.2/8.9 ms lifted, 6.6/6.7 native;
        p90 11.6/10.4 -> 8.0. Next: what the FFT is for, then the FFT.
+       The FFT (branch audio/mixer-fft) is the mixer's output stage
+       (0x5678, called from 0x8498): once a round per output channel (8), it
+       turns the channel's half-spectrum into 512 samples -- unpack and
+       mirror it (conjugate-symmetric), a 1024-point complex FFT with the
+       real/imaginary arrays swapped (an inverse done forwards), then
+       overlap-add of the real half, scaled by 1/1024. So the mixer works in
+       the frequency domain. Only the FFT (0x5560: forward, natural order,
+       in place; established by comparing against reference DFTs) is
+       native; the glue stays lifted. Shadow: worst 7.7e-7 relative RMS.
        Tried and dropped: waiting for a late block while the device queue has
        slack. The mixer is short on throughput, not jittery, so waiting only
        drained the queue and traded gaps for device underruns.

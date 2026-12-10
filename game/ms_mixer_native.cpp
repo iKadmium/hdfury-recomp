@@ -23,6 +23,7 @@
  *   0x30D8  PS-ADPCM ("VAG") frame decode
  *   0xBFAC  Catmull-Rom resampler loop (of the routine at 0xBE90)
  *   0x8E2C, 0x8ED8  buffer fills (exact; native in native mode only)
+ *   0x5560  the output stage's 1024-point FFT (8 a round, one per channel)
  */
 #include <atomic>
 #include <chrono>
@@ -66,8 +67,8 @@ struct Stats {
     double worst = 0;   /* relative RMS difference, worst single call */
     double worst_sig = 0, worst_abs = 0;   /* that call's signal RMS, and the worst absolute RMS difference */
 };
-Stats g_vag{ "vag" }, g_cubic{ "cubic" };
-Stats* const g_stats[] = { &g_vag, &g_cubic };
+Stats g_vag{ "vag" }, g_cubic{ "cubic" }, g_fft{ "fft" };
+Stats* const g_stats[] = { &g_vag, &g_cubic, &g_fft };
 std::chrono::steady_clock::time_point g_last;
 
 /* Relative RMS difference between n floats (big-endian, in local store) and ours. */
@@ -298,3 +299,106 @@ struct Init {
 } g_init;
 
 }  // namespace
+
+/* ---- the output stage's FFT (0x5560) ------------------------------------------
+ * The mixer's output stage (0x5678) turns each output channel's half-spectrum
+ * into 512 new samples a round: it unpacks the spectrum and mirrors it
+ * (conjugate-symmetric) into split real/imaginary arrays, runs a complex FFT
+ * with the arrays swapped (0x4D70: an inverse transform done forwards), then
+ * overlap-adds the real half and scales by 1/1024. The FFT itself is 0x5560:
+ * a 1024-point forward DFT, X[k] = sum_n x[n] e^(-2 pi i k n / 1024), in
+ * natural order, in place, on the arrays whose addresses are at LS 0x1A850
+ * (real) and 0x1A840 (imaginary). Everything but the FFT stays lifted.
+ *
+ * A plain iterative radix-2 FFT (bit-reversal, then log2 N butterfly stages
+ * with each stage's twiddles contiguous). Floats, big-endian in LS. */
+namespace {
+constexpr int kFftN = 1024, kFftLog = 10;
+constexpr uint32_t kFftRePtr = 0x1A850, kFftImPtr = 0x1A840;
+
+struct FftTables {
+    uint16_t rev[kFftN];
+    float wr[kFftN], wi[kFftN];   /* stage with half-length h: entries [h, 2h) */
+    FftTables()
+    {
+        for (int k = 0; k < kFftN; k++) {
+            int r = 0;
+            for (int b = 0; b < kFftLog; b++) r |= ((k >> b) & 1) << (kFftLog - 1 - b);
+            rev[k] = (uint16_t)r;
+        }
+        for (int h = 1; h < kFftN; h <<= 1)
+            for (int j = 0; j < h; j++) {
+                const double a = -3.14159265358979323846 * j / h;
+                wr[h + j] = (float)std::cos(a); wi[h + j] = (float)std::sin(a);
+            }
+    }
+};
+const FftTables g_ft;
+
+uint32_t ls_word(spu_context* c, uint32_t a) { const uint8_t* p = ls(c, a); return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+void fft1024(float* re, float* im)
+{
+    for (int k = 0; k < kFftN; k++) {
+        const int r = g_ft.rev[k];
+        if (r > k) { std::swap(re[k], re[r]); std::swap(im[k], im[r]); }
+    }
+    for (int h = 1; h < kFftN; h <<= 1) {
+        const float* wr = g_ft.wr + h;
+        const float* wi = g_ft.wi + h;
+        for (int i = 0; i < kFftN; i += 2 * h) {
+            float* ar = re + i; float* ai = im + i;
+            float* br = ar + h; float* bi = ai + h;
+            for (int j = 0; j < h; j++) {
+                const float tr = br[j] * wr[j] - bi[j] * wi[j];
+                const float ti = br[j] * wi[j] + bi[j] * wr[j];
+                br[j] = ar[j] - tr; bi[j] = ai[j] - ti;
+                ar[j] += tr; ai[j] += ti;
+            }
+        }
+    }
+}
+
+void fft_load(spu_context* c, uint32_t re_at, uint32_t im_at, float* re, float* im)
+{
+    for (int k = 0; k < kFftN; k++) { re[k] = ls_get_f32(ls(c, re_at + 4u * k)); im[k] = ls_get_f32(ls(c, im_at + 4u * k)); }
+}
+
+struct FftPending { bool on = false; uint32_t re_at = 0, im_at = 0; };
+thread_local FftPending t_fft;
+thread_local float t_fft_re[kFftN], t_fft_im[kFftN];
+}  // namespace
+
+extern "C" int hdfury_msmix_fft(spu_context* ctx)
+{
+    if (!g_mode) return 0;
+    const uint32_t re_at = ls_word(ctx, kFftRePtr) & SPU_LS_MASK, im_at = ls_word(ctx, kFftImPtr) & SPU_LS_MASK;
+    float* const re = t_fft_re; float* const im = t_fft_im;
+    fft_load(ctx, re_at, im_at, re, im);
+    fft1024(re, im);
+    if (g_mode == 1) {
+        /* Shadow: the lifted FFT runs; the caller's next call (0x4D70)
+         * compares. */
+        t_fft.on = true; t_fft.re_at = re_at; t_fft.im_at = im_at;
+        return 0;
+    }
+    for (int k = 0; k < kFftN; k++) { ls_put_f32(ls(ctx, re_at + 4u * k), re[k]); ls_put_f32(ls(ctx, im_at + 4u * k), im[k]); }
+    return 1;
+}
+
+/* Shadow only: 0x4D70 follows the FFT in the output stage; compare. */
+extern "C" int hdfury_msmix_fft_done(spu_context* ctx)
+{
+    FftPending& pd = t_fft;
+    if (!pd.on) return 0;
+    pd.on = false;
+    float got[2 * kFftN], ours[2 * kFftN];
+    for (int k = 0; k < kFftN; k++) {
+        got[k] = ls_get_f32(ls(ctx, pd.re_at + 4u * k)); got[kFftN + k] = ls_get_f32(ls(ctx, pd.im_at + 4u * k));
+        ours[k] = t_fft_re[k]; ours[kFftN + k] = t_fft_im[k];
+    }
+    uint8_t be[8 * kFftN];
+    for (int k = 0; k < 2 * kFftN; k++) ls_put_f32(be + 4 * k, got[k]);
+    shadow_note(g_fft, rel_rms(be, ours, 2 * kFftN));
+    return 0;
+}
