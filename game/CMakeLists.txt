@@ -131,23 +131,33 @@ endforeach()
 string(REPLACE ";" "," HDFURY_MS_DSP_IDS "${HDFURY_MS_DSP_IDS}")
 message(STATUS "Game:            MultiStream DSP overlays: ${HDFURY_MS_DSP_IDS}")
 
-# Port-owned replacements for lifted SPU routines, as image:func_addr:hook.
-# Each hook is called first thing in the lifted function; when it returns
-# nonzero the function returns through the link register (SPU_RET) and the
-# lifted body never runs. Inserted into the generated source at configure time.
+# Port-owned replacements for lifted SPU routines, as image:func_addr:hook,
+# or image:func_addr:hook:cont_addr. Each hook is called first thing in the
+# lifted function; when it returns nonzero the lifted body never runs, and the
+# function returns through the link register (SPU_RET) -- or, given cont_addr,
+# goes on to the lifted code there (a replaced loop continues to its exit
+# block). Inserted into the generated source at configure time.
 #   - FIOS task (image spu_3f06...): its two-step CellSpursLFQueue pop,
 #     begin at LS 0x94B0 and end at 0x9398, paired with our
 #     _cellSpursLFQueuePushBody (spurs_lfqueue.cpp)
 set(_fios spu_3f06153c7889669635cedcedfb0e8ee50758c16428856d2369da59647b35e72b)
+#   - MultiStream's mixer task (image spu_e338...): its hot DSP routines,
+#     done natively (ms_mixer_native.cpp)
+set(_msmix spu_e33837bb55e56b6d6ae06bac574b8fa614976a6c4cf40b0b98348c868d490c53)
 set(HDFURY_SPU_HOOKS
     "${_fios}:000094B0:hdfury_spu_lfq_pop_begin"
-    "${_fios}:00009398:hdfury_spu_lfq_pop_end")
+    "${_fios}:00009398:hdfury_spu_lfq_pop_end"
+    "${_msmix}:000030D8:hdfury_msmix_vag"
+    "${_msmix}:0000BFAC:hdfury_msmix_cubic:0000C3F8"
+    "${_msmix}:0000C3F8:hdfury_msmix_cubic_exit"
+    "${_msmix}:00008E2C:hdfury_msmix_fill_a:00008E3C"
+    "${_msmix}:00008ED8:hdfury_msmix_fill_b:00008EE8")
 # Every generated source is first stripped of hooks from earlier configures, so
 # the list given is the whole truth; a file is rewritten only if it changes.
 # Sources are <dir>/<image>/spu_recomp.c; a hook names its image by <image>.
 function(hdfury_apply_spu_hooks dir hooks)
     file(GLOB _srcs "${dir}/*/spu_recomp.c")
-    set(_hook_re "\n    { extern int [A-Za-z0-9_]+\\(spu_context\\*\\); if \\([A-Za-z0-9_]+\\(ctx\\)\\) { SPU_RET\\(ctx\\); } } /\\* hdfury hook \\*/")
+    set(_hook_re "\n    { extern int [A-Za-z0-9_]+\\(spu_context\\*\\); if \\([A-Za-z0-9_]+\\(ctx\\)\\) { [^\n]* } } /\\* hdfury hook \\*/")
     foreach(_src IN LISTS _srcs)
         file(READ "${_src}" _orig)
         string(REGEX REPLACE "${_hook_re}" "" _text "${_orig}")
@@ -161,13 +171,23 @@ function(hdfury_apply_spu_hooks dir hooks)
             endif()
             list(GET _h 1 _addr)
             list(GET _h 2 _fn)
+            set(_then "SPU_RET(ctx);")
+            list(LENGTH _h _hn)
+            if(_hn GREATER 3)
+                list(GET _h 3 _cont)
+                set(_then "SPU_DIRECT(ctx, 0x${_cont}, ${_img}_spu_func_${_cont});")
+                string(FIND "${_text}" "void ${_img}_spu_func_${_cont}(spu_context* ctx) {" _at)
+                if(_at EQUAL -1)
+                    message(FATAL_ERROR "SPU hook ${hook}: continuation not found in ${_src}")
+                endif()
+            endif()
             set(_sig "void ${_img}_spu_func_${_addr}(spu_context* ctx) {")
             string(FIND "${_text}" "${_sig}" _at)
             if(_at EQUAL -1)
                 message(FATAL_ERROR "SPU hook ${hook}: function not found in ${_src}")
             endif()
             string(REPLACE "${_sig}"
-                "${_sig}\n    { extern int ${_fn}(spu_context*); if (${_fn}(ctx)) { SPU_RET(ctx); } } /* hdfury hook */"
+                "${_sig}\n    { extern int ${_fn}(spu_context*); if (${_fn}(ctx)) { ${_then} } } /* hdfury hook */"
                 _text "${_text}")
             message(STATUS "Game:            SPU hook ${_fn} at ${_img}+0x${_addr}")
         endforeach()
@@ -279,6 +299,7 @@ add_executable(hdfury
     audio_inventory.cpp
     ms_dsp_overlays.cpp
     ms_dsp_native.cpp
+    ms_mixer_native.cpp
     jm_trace.cpp
     jm_native.cpp
     edge_submit.cpp

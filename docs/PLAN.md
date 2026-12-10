@@ -727,6 +727,17 @@ to **02.51**) into native executables, built on
        not yet identified), plus a little still interpreted. Next: native
        versions of those, as for the DSP plugins -- this matters even more on
        a slower ARM core.
+       Identified (branch audio/mixer-native): 30D8 decodes one PS-ADPCM
+       (VAG) frame; the loop at BFAC/C000 is a 4-point Catmull-Rom resampler
+       of 16-bit PCM; 8E2C/8ED8 are buffer fills; 4DB0-5BB0 (driven by 5800)
+       a 1024-point radix-4 FFT, purpose not yet known. The first three are
+       native (game/ms_mixer_native.cpp), written from the format and the
+       algorithm, reached by SPU entry hooks -- which can now continue at a
+       given address instead of returning, so a loop can be replaced and run
+       on into its exit block. HDFURY_MSMIX=shadow runs both and compares:
+       VAG worst 2.8e-6 relative RMS, resampler 1.5e-7 (bar: 5%). A-B-B-A
+       in a race at ~185% clock: round p50 9.2/8.9 ms lifted, 6.6/6.7 native;
+       p90 11.6/10.4 -> 8.0. Next: what the FFT is for, then the FFT.
        Tried and dropped: waiting for a late block while the device queue has
        slack. The mixer is short on throughput, not jittery, so waiting only
        drained the queue and traded gaps for device underruns.
