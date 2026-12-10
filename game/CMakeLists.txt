@@ -305,6 +305,7 @@ add_executable(hdfury
     ms_dsp_native.cpp
     ms_mixer_native.cpp
     frame_timeline.cpp
+    linux_sampler.cpp
     jm_trace.cpp
     jm_native.cpp
     edge_submit.cpp

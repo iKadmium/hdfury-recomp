@@ -30,8 +30,10 @@
 #include <utility>
 #include <vector>
 
+#if !defined(__aarch64__)
 #include <xmmintrin.h>
 #include <pmmintrin.h>
+#endif
 
 #include "spu_context.h"
 
@@ -927,11 +929,22 @@ namespace {
 /* Flush-to-zero and denormals-are-zero while a native effect runs, unless
  * the arithmetic is exact (it handles SPU zeros itself); the thread's own
  * mode is restored after, for the recompiled SPU code around it. */
+#if defined(__aarch64__)
+/* FPCR.FZ (bit 24) flushes denormal inputs and outputs alike: FTZ and DAZ. */
+inline uint64_t fpcr_get() { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+inline void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
+struct FtzScope {
+    uint64_t saved = 0; bool set = false;
+    FtzScope() { if (!g_exact) { saved = fpcr_get(); fpcr_set(saved | (1ull << 24)); set = true; } }
+    ~FtzScope() { if (set) fpcr_set(saved); }
+};
+#else
 struct FtzScope {
     unsigned saved = 0; bool set = false;
     FtzScope() { if (!g_exact) { saved = _mm_getcsr(); _mm_setcsr(saved | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON); set = true; } }
     ~FtzScope() { if (set) _mm_setcsr(saved); }
 };
+#endif
 
 int native_hook(spu_context* ctx)
 {

@@ -17,6 +17,22 @@ PAD_FILE="$PAD" PS3RECOMP_VK_DUMP="$OUT/ff.ppm" PS3RECOMP_VK_DUMP_EVERY="${PS3RE
 HDFURY_FPS="${HDFURY_FPS:-1}" \
     ./hdfury data/elf/EBOOT.elf data/extracted/disc data/hdd0 > "$LOG" 2>&1 &
 PID=$!
+# Clocks and temperatures every 5 s (docs: log the clock with every timing run):
+# seconds, then per CPU cluster the mean current MHz, then the hottest CPU and
+# GPU zones in degrees C.
+( t0=$SECONDS; while kill -0 "$PID" 2>/dev/null; do
+      line="$((SECONDS - t0))"
+      for pol in /sys/devices/system/cpu/cpufreq/policy*; do
+          line+=" $(basename "$pol")=$(( $(cat "$pol/scaling_cur_freq") / 1000 ))"
+      done
+      cpu=0; gpu=0
+      for z in /sys/class/thermal/thermal_zone*; do
+          ty=$(cat "$z/type" 2>/dev/null); t=$(cat "$z/temp" 2>/dev/null || echo 0)
+          case "$ty" in cpu*) [ "$t" -gt "$cpu" ] && cpu=$t ;; gpu*) [ "$t" -gt "$gpu" ] && gpu=$t ;; esac
+      done
+      echo "$line cpuC=$((cpu / 1000)) gpuC=$((gpu / 1000))" >> "$OUT/clock.txt"
+      sleep 5
+  done ) & CLOCKER=$!
 ( i=0; while kill -0 "$PID" 2>/dev/null; do
       sleep 10; i=$((i + 1))
       [ -f "$OUT/ff.ppm" ] && cp "$OUT/ff.ppm" "$OUT/ff_$(printf %03d $i).ppm"
@@ -36,7 +52,7 @@ done
 if ! kill -0 "$PID" 2>/dev/null; then
     echo "[drive] the game exited before the race; tail of the log:"
     tail -20 "$LOG"
-    kill $DUMPER 2>/dev/null
+    kill $DUMPER $CLOCKER 2>/dev/null
     exit 1
 fi
 echo "[drive] in game; running ${AFTER}s more"
@@ -52,6 +68,6 @@ if [ "${DRIVE_RACE_INPUT:-1}" != 0 ]; then
 fi
 [ $SECONDS -lt $end ] && sleep $((end - SECONDS))
 kill "$PID" 2>/dev/null; sleep 2; kill -9 "$PID" 2>/dev/null
-kill $DUMPER 2>/dev/null
+kill $DUMPER $CLOCKER 2>/dev/null
 rm -f "$OUT/ff.ppm" "$PAD"
 echo "[drive] done"
