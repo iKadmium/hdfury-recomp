@@ -236,3 +236,40 @@ flicker. The texture-setup differences above remain unexplained; if a
 material ever looks wrong, compare with HDFURY_RCS_NATIVE=0 first, then the
 fragment program contents and texture choices (R+0xD0/0xD4, the material
 table).
+
+## LibMP3: the music, decoded natively (game/mp3_native.cpp)
+
+The game streams its music through SCEA's LibMP3 1.32 (`ps3/libmp3`), whose
+decoding runs as two Wws jobs on the "LibMP3 JobList" workload (wid 4): a
+"LibMP3 stereo job" (module 6659eade9f24, 55 KB, at 0x6E8E00) and a "LibMP3
+surround job" (1e5c03960336, 105 KB, at 0x6CE700), one of each per MP3 frame
+(~14% of a core in a race, 2026-12-10).
+
+How it was found: a write watchpoint on the queue's command slot
+(0x138B080 + 0x80) caught only the generic Wws queue library; the job trace
+(HDFURY_JM_TRACE) showed one reused 0x100-byte descriptor at 0x138B480 for
+both modules; a write watchpoint on that, with the host stack symbolized,
+gave the chain game 0x0030D93C -> 0x005C13C8 -> 0x005C32A0 -> 0x005C2768 ->
+the Wws descriptor writer 0x00478CA8.
+
+The interface (owned by the port):
+- 0x005C1500 feed(stream, data, size <= 8192): MP3 bytes, 8 KB chunks of a
+  plain MP3 stream; the 132-byte stream record gets +0x8 = size, +0xC = 0.
+  A new track: the record's frame count (+0x10) is back to 0 when its first
+  chunk is fed.
+- 0x005C13C8 decode_frame(stream, pcm, &count, &pos): one frame: 1152
+  samples x 6 channels, big-endian float (count 6912); returns 1 when the
+  chunk is used up. The music is 192 kbps, 48 kHz, joint-stereo MPEG-1
+  Layer III; the surround job rebuilds 5.1 from MP3 Surround side data
+  (0/1 front L/R, 2 centre, 3 LFE, 4/5 surrounds).
+
+Native (default; HDFURY_MP3=0 for the jobs, =shadow to compare): minimp3
+decodes the fed bytes; left/right go to channels 0/1, the rest silent; gain
+1.96. Shadow mode over menu and race music: correlation 0.97-0.999 with the
+jobs' channels 0/1 once aligned (the jobs' output is 576 samples later); the
+MP3's stereo layer is 0.50-0.52 of the standard downmix of the jobs' 5.1,
+hence the gain. The LibMP3 workload no longer runs.
+
+Seen on the way (both decoders): the game decodes ~41.7 frames a second in
+the menus (real time) but ~15-20 a second in a race, apparently paced by its
+frame rate -- not yet looked into (HDFURY_MP3_STATS=1).
