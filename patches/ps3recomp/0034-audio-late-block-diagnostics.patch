@@ -1,21 +1,24 @@
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index 8c4334a..1847812 100644
+index 8c4334a..9c1b9e1 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
-@@ -149,6 +149,12 @@ static u64            s_audio_start_us = 0;
+@@ -147,8 +147,15 @@ static u64            s_audio_start_us = 0;
+ 
+ /* Mixing thread */
  static unsigned long long g_audio_dropped;   /* frames the device had no room for */
++/* AUDIO_RATE: consumed blocks get a sentinel in channel 0 of their first and
++ * last frame (bytes 01 01 01 01: 2.4e-38 in either byte order, inaudible even
++ * if mixed into); a block read with it still there was never written: the
++ * guest's mixer was late. Counted and reported on Windows. */
++#define AUDIO_SENTINEL 0x01010101u
++static int g_audio_sentinel_on = -1;
  #ifdef _WIN32
  static unsigned g_audio_holes[CELL_AUDIO_PORT_MAX];   /* AUDIO_RATE: empty blocks right after a block with sound */
-+/* AUDIO_RATE: consumed blocks get a sentinel in their last sample (bytes
-+ * 01 01 01 01: 2.4e-38 in either byte order, inaudible even if mixed into);
-+ * a block read with it still there was never written: the guest was late. */
-+#define AUDIO_SENTINEL 0x01010101u
-+static int g_audio_sentinel_on = -1;;
 +static unsigned g_audio_late[CELL_AUDIO_PORT_MAX], g_audio_partial[CELL_AUDIO_PORT_MAX];
  #endif
  static volatile int  s_mix_thread_running = 0;
  static thread_t      s_mix_thread;
-@@ -458,6 +464,7 @@ static inline float ld_be_f32(const float* p)
+@@ -458,6 +465,7 @@ static inline float ld_be_f32(const float* p)
  /* Mix one block from all active ports into s_mix_buffer (stereo float) */
  static void audio_mix_one_block(void)
  {
@@ -23,7 +26,7 @@ index 8c4334a..1847812 100644
      memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
  
      mutex_lock(&s_audio_mutex);
-@@ -494,6 +501,22 @@ static void audio_mix_one_block(void)
+@@ -494,6 +502,22 @@ static void audio_mix_one_block(void)
          u32 block_idx = (u32)(port->read_index % nblock);
          u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
          float* src = port->buffer + block_offset;
@@ -46,7 +49,7 @@ index 8c4334a..1847812 100644
  
          /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
           * vs which block the read cursor is on -- distinguishes "writer never
-@@ -555,6 +578,9 @@ static void audio_mix_one_block(void)
+@@ -555,6 +579,9 @@ static void audio_mix_one_block(void)
           * preventing stale PCM from replaying when a producer stalls, the
           * cleared block is an observable consumption signal for producers. */
          memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
@@ -56,7 +59,7 @@ index 8c4334a..1847812 100644
  
          /* Keep the monotonic counter for tags/timestamps, but publish the
           * ring slot to the guest. SurMixer multiplies this value by the block
-@@ -677,15 +703,15 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -677,15 +704,15 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
              { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
                if (!nz) z++; }
              if (now - t0 >= 5000) {
@@ -77,14 +80,14 @@ index 8c4334a..1847812 100644
  
          /* Notify event queues */
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index dc3333e..efeba60 100644
+index dc3333e..d1bf35a 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -650,6 +650,7 @@ static uint32_t samp_stack_guest(HANDLE h, const CONTEXT* c)
   * code that sits between two lifted functions to the first of them; naming
   * these RVAs from the linker map (scripts/gow1hd.py symbolize does the
   * parsing) attributes guest and runtime code exactly. */
-+extern "C" { volatile unsigned long g_samp_task_tid; }
++extern "C" volatile unsigned long g_samp_task_tid;   /* spu_workload.c */
  static FILE*     s_samp_rva_file;
  static uint32_t* s_samp_rvas;
  static uint32_t  s_samp_rva_n, s_samp_rva_cap;
@@ -104,10 +107,21 @@ index dc3333e..efeba60 100644
          }
          if (main_h) {
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index d884d0e..28be023 100644
+index d884d0e..a6d409d 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
-@@ -1510,6 +1510,18 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1503,6 +1503,10 @@ void spu_taskset_line_committed(uint32_t line)
+ /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
+  * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
+  * until one is delivered. Returns 0 (the syscall's success rc). */
++/* PS3_SAMPLE_TASK=1: the host thread of SPURS task 0, for the sampler to
++ * follow (ppu_loader.cpp). */
++volatile unsigned long g_samp_task_tid;
++
+ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+ {
+     if (!taskset_ea || taskId >= 128) return 0;
+@@ -1510,6 +1514,17 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
       * per round) -- decisive for "is the Bink decode CPU-bound". TLS: each
       * task runs on its own host thread. */
      static _Thread_local unsigned long long s_wait_exit_ms;
@@ -117,7 +131,6 @@ index d884d0e..28be023 100644
 +    static _Thread_local unsigned long long s_round_exit_us;
 +    { static int on = -1; if (on < 0) on = getenv("AUDIO_ROUND_LOG") ? 1 : 0;
 +      { static int st = -1; if (st < 0) st = getenv("PS3_SAMPLE_TASK") ? 1 : 0;
-+        extern volatile unsigned long g_samp_task_tid;
 +        if (st && taskId == 0) g_samp_task_tid = GetCurrentThreadId(); }
 +      if (on && taskId == 0) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
 +        const unsigned long long us = (unsigned long long)(t.QuadPart / (f.QuadPart / 1000000));
@@ -126,7 +139,7 @@ index d884d0e..28be023 100644
      { extern unsigned long long ps3_ms_now(void);
        unsigned long long _now = ps3_ms_now();
        static unsigned _n = 0; if (_n++ < 200 || (_n % 500) == 0)   /* unsigned: periodic, wrapping is defined */
-@@ -1599,7 +1611,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+@@ -1599,7 +1614,11 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
                  "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
      spu_serial_acquire();       /* resume: re-take the serial lock */
      { extern unsigned long long ps3_ms_now(void);
