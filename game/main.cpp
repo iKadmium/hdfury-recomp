@@ -204,6 +204,19 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 static ULONGLONG g_present_ms_total = 0;
 static volatile LONGLONG g_last_present_qpc;
 
+extern "C" void hdfury_tl(char kind, uint32_t a, uint32_t b);   /* frame_timeline.cpp */
+extern "C" const char* volatile g_gcm_drain_why;   /* the last drain pass: why it stopped */
+extern "C" volatile uint32_t g_gcm_drain_bytes;    /* and how far it got */
+/* A drain pass, on the frame timeline. */
+static void drain_fifo(void)
+{
+    hdfury_tl('D', cellGcm_flip_request_count(), 0);
+    cellGcm_rsx_process_fifo();
+    /* b: the stop reason's first letter (caught-up, flip, parked, early...)
+     * in the top byte, the bytes consumed below it. */
+    hdfury_tl('d', cellGcm_flip_request_count(), (uint32_t)(unsigned char)g_gcm_drain_why[0] << 24 | (g_gcm_drain_bytes & 0xFFFFFFu));
+}
+
 static void present_guest_frame(void)
 {
     const ULONGLONG t0 = GetTickCount64();
@@ -213,7 +226,9 @@ static void present_guest_frame(void)
     if (plog < 0) plog = getenv("HDFURY_PRESENT_LOG") ? 1 : 0;
     static LARGE_INTEGER freq; LARGE_INTEGER a, b;
     if (plog) { if (!freq.QuadPart) QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&a); }
+    hdfury_tl('P', cellGcm_flip_request_count(), 0);
     rsx_backend_present();
+    hdfury_tl('p', cellGcm_flip_request_count(), 0);
     if (plog) {
         QueryPerformanceCounter(&b);
         fprintf(stderr, "[present] t=%lld dur=%lld flip=%u\n", (long long)(a.QuadPart * 1000000 / freq.QuadPart),
@@ -293,6 +308,7 @@ static void vblank_clock(void*)
             if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t, INFINITE);
         }
         do { YieldProcessor(); QueryPerformanceCounter(&n); } while ((double)n.QuadPart < next);
+        hdfury_tl('V', 0, 0);
         cellGcmTickVBlank();
         cellGcmTickFlip();
         ppu_gcm_pump();
@@ -368,7 +384,7 @@ static DWORD WINAPI frame_clock(LPVOID)
             /* Drain the FIFO every tick. This is what writes the RSX sync-fence
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
-            if (rsx_ok) cellGcm_rsx_process_fifo();
+            if (rsx_ok) drain_fifo();
             next_tick += 16;             /* ~60 Hz */
             fired++;
         }
@@ -384,7 +400,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                 present_guest_frame();
                 last_flip = cellGcm_flip_request_count();
             }
-            cellGcm_rsx_process_fifo();
+            drain_fifo();
 
             if (rsx_backend_pump() != 0) {
                 rsx_ok = 0;              /* window closed */

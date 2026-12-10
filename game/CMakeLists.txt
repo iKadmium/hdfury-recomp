@@ -304,6 +304,7 @@ add_executable(hdfury
     ms_dsp_overlays.cpp
     ms_dsp_native.cpp
     ms_mixer_native.cpp
+    frame_timeline.cpp
     jm_trace.cpp
     jm_native.cpp
     edge_submit.cpp
@@ -354,6 +355,7 @@ set(HDFURY_PPU_OWNED
     000932D8    # the front end's screen switch (boot_skip.cpp)
     005C1500    # LibMP3 feed (mp3_native.cpp)
     005C13C8    # LibMP3 decode_frame (mp3_native.cpp)
+    004521C4    # the game's poll-wait for the RSX (frame_timeline.cpp, timing only)
 )
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"
