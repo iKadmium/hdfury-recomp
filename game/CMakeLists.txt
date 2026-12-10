@@ -286,6 +286,7 @@ add_executable(hdfury
     autosave_probe.cpp
     debug_weapons.cpp
     boot_skip.cpp
+    mp3_native.cpp
     port_extension.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -326,6 +327,8 @@ set(HDFURY_PPU_OWNED
     00291798    # the AI pickup roll (debug_weapons.cpp: HDFURY_FORCE_WEAPON)
     00292224    # the player pickup roll (debug_weapons.cpp)
     000932D8    # the front end's screen switch (boot_skip.cpp)
+    005C1500    # LibMP3 feed (mp3_native.cpp)
+    005C13C8    # LibMP3 decode_frame (mp3_native.cpp)
 )
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"
