@@ -1,0 +1,32 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2348,10 +2348,17 @@
+     if (gcm_flip_vsync_stall()) { s_flip_gate_vbl = s_vblank_count; s_flip_gate = 1; }
+ }
+ 
++const char* volatile g_gcm_drain_why = "";
++volatile u32 g_gcm_drain_bytes;
+ void cellGcm_rsx_process_fifo(void)
+ {
++    g_gcm_drain_why = "early"; g_gcm_drain_bytes = 0;
+     if (s_flip_gate) {
+-        if (s_vblank_count == s_flip_gate_vbl) return;
++        if (s_vblank_count == s_flip_gate_vbl) {
++            g_gcm_drain_why = "gated";   /* bytes: the work waiting behind the gate */
++            g_gcm_drain_bytes = gcm_fifo_backlog(vm_read32(GCM_CONTROL_GUEST_ADDR + 0), s_fifo_getoff);
++            return;
++        }
+         s_flip_gate = 0;
+     }
+     { extern void (*g_rsx_zpass_poll)(void); if (g_rsx_zpass_poll) g_rsx_zpass_poll(); }
+@@ -3271,6 +3278,10 @@
+             fprintf(stderr, "[DRAINEND] %s: %08X -> %08X (%u bytes), put=%08X\n",
+                     why, start_off, s_fifo_getoff, s_fifo_getoff - start_off, put);
+     }
++    /* The pass's stop reason and progress, for a port's own instrumentation
++     * (hdfury-recomp local patch). */
++    g_gcm_drain_why = why;
++    g_gcm_drain_bytes = s_fifo_getoff - start_off;
+     /* Recycle the TITLE'S OWN command buffer when its callback will not.
+      *
+      * gCellGcmCurrentContext points at the title's context, not the one

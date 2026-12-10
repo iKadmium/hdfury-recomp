@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Summarize a frame timeline (game/frame_timeline.cpp, HDFURY_TIMELINE).
 
-    timeline.py <file> [--last S] [--slow MS]
+    timeline.py <file> [--last S]
 
-Per frame (present to present): its length, how much of it the drain was
-busy, how long the game thread sat in its poll-wait, and vblanks. Then the
-same for the slow frames (longer than --slow ms, default 17.5) against the
-rest, and the first few slow frames in detail.
+A frame here runs from one flip the drain reaches to the next. Per frame:
+  periods  vblank periods between the two flips (1 = on time)
+  work     the drain passes that did work (ms of the RSX thread)
+  gated    time the drain was held at the flip (GCM_FLIP_VSYNC_STALL) while
+           the next frame's commands were already waiting
+  wait     the game thread in its poll-wait for the reference register
+Then the frames that missed a vblank, against those that did not.
 """
 import argparse, collections, statistics
 
 ap = argparse.ArgumentParser()
 ap.add_argument("file"); ap.add_argument("--last", type=float, default=30)
-ap.add_argument("--slow", type=float, default=17.5)
-ap.add_argument("--show", type=int, default=6)
 a = ap.parse_args()
 
 ev = []
@@ -26,51 +27,41 @@ ev.sort()
 end = ev[-1][0]
 ev = [e for e in ev if e[0] >= end - a.last * 1e6]
 
-presents = [e[0] for e in ev if e[1] == "P"]
-frames = []
-open_d = {}; open_g = {}; open_p = None
-busy = []   # (start, end) intervals of each kind
-spans = collections.defaultdict(list)
+flips = []          # times the drain stopped at a flip
+work = []           # (start, end) of drain passes that did work
+gated = []          # (time, backlog bytes) of passes turned away by the gate
+waits = []          # (start, end) of game poll-waits
+dstart = {}; gstart = {}
 for t, k, tid, x, y in ev:
-    if k in "DGP": (open_d if k == "D" else open_g if k == "G" else spans.setdefault("_p", [])).__setitem__(tid, t) if k != "P" else None
-    if k == "P": open_p = t
-    elif k == "p" and open_p is not None: spans["present"].append((open_p, t)); open_p = None
-    elif k == "d" and tid in open_d: spans["drain"].append((open_d.pop(tid), t))
-    elif k == "g" and tid in open_g: spans["wait"].append((open_g.pop(tid), t))
-vbl = [e[0] for e in ev if e[1] == "V"]
+    if k == "D": dstart[tid] = t
+    elif k == "d" and tid in dstart:
+        s = dstart.pop(tid); why = chr(y >> 24) if y >> 24 else "?"; n = y & 0xFFFFFF
+        if why == "g": gated.append((t, n))
+        elif why == "f": work.append((s, t)); flips.append(t)
+        elif n: work.append((s, t))
+    elif k == "G": gstart[tid] = t
+    elif k == "g" and tid in gstart: waits.append((gstart.pop(tid), t))
 
-def overlap(kind, s, e):
-    return sum(max(0, min(e, b) - max(s, a_)) for a_, b in spans[kind] if b > s and a_ < e) / 1000
+def overlap(spans, s, e):
+    return sum(max(0, min(e, b) - max(s, a_)) for a_, b in spans if b > s and a_ < e) / 1000
 
-for s, e in zip(presents, presents[1:]):
-    frames.append(dict(len=(e - s) / 1000, drain=overlap("drain", s, e), wait=overlap("wait", s, e),
-                       present=overlap("present", s, e), vbl=sum(1 for v in vbl if s <= v < e), t=s))
+frames = []
+for s, e in zip(flips, flips[1:]):
+    g = [t for t, n in gated if s <= t < e and n > 0]
+    held = (max(g) - min(g)) / 1000 if len(g) > 1 else 0
+    frames.append(dict(len=(e - s) / 1000, periods=max(1, round((e - s) / 16667)),
+                       work=overlap(work, s, e), gated=held, wait=overlap(waits, s, e)))
 
-print(f"{len(frames)} frames in the last {a.last:.0f} s, {len(frames) / a.last:.1f} fps")
+print(f"{len(frames)} frames (flip to flip) in the last {a.last:.0f} s: {len(frames) / a.last:.1f} fps")
+print("  vblank periods per frame:", dict(sorted(collections.Counter(f["periods"] for f in frames).items())))
 def row(name, fs):
     if not fs: return
     m = lambda k: statistics.mean(f[k] for f in fs)
-    print(f"  {name:6} n={len(fs):5}  frame {m('len'):6.2f} ms | drain busy {m('drain'):6.2f} | game waiting {m('wait'):6.2f}"
-          f" | present {m('present'):5.2f} | vblanks {m('vbl'):.2f}")
-lens = sorted(f["len"] for f in frames)
-print("  frame ms p50 %.2f p90 %.2f p99 %.2f max %.2f" % (lens[len(lens) // 2], lens[int(len(lens) * .9)], lens[int(len(lens) * .99)], lens[-1]))
-slow = [f for f in frames if f["len"] > a.slow]
-row("all", frames); row("normal", [f for f in frames if f["len"] <= a.slow]); row("slow", slow)
-hist = collections.Counter(round(f["len"] / 16.667) for f in frames)
-print("  vblank periods per frame:", dict(sorted(hist.items())))
-
-# detail: the events around the first few slow frames
-t0 = ev[0][0]
-for f in slow[:a.show]:
-    s = f["t"]; e = s + f["len"] * 1000
-    print(f"\n-- slow frame at {(s - t0) / 1e6:.3f} s: {f['len']:.2f} ms")
-    last = None
-    for t, k, tid, x, y in ev:
-        if t < s - 2000: continue
-        if t > e + 500: break
-        if k in "Dd":   # condense runs of drain passes
-            if last and last[0] == "D-run" and t - last[2] < 300: last[2] = t; last[1] += k == "D"; continue
-            if last: print(f"   {(last[3] - s) / 1000:7.2f}..{(last[2] - s) / 1000:7.2f} ms  drain x{last[1]} (flips {last[4]:x})")
-            last = ["D-run", int(k == "D"), t, t, x]; continue
-        if last: print(f"   {(last[3] - s) / 1000:7.2f}..{(last[2] - s) / 1000:7.2f} ms  drain x{last[1]} (flips {last[4]:x})"); last = None
-        print(f"   {(t - s) / 1000:7.2f} ms  {k} tid{tid} {x:x} {y:x}")
+    q = lambda k, p: sorted(f[k] for f in fs)[min(len(fs) - 1, int(len(fs) * p))]
+    print(f"  {name:8} n={len(fs):5} | RSX work {m('work'):5.2f} ms (p90 {q('work', .9):5.2f}) | "
+          f"held at the gate with work queued {m('gated'):4.2f} ms | game waiting {m('wait'):5.2f} ms")
+row("on time", [f for f in frames if f["periods"] == 1])
+row("late", [f for f in frames if f["periods"] > 1])
+w = sorted(f["work"] for f in frames)
+print("  RSX work per frame: p50 %.2f  p90 %.2f  p99 %.2f  max %.2f ms; over 16.7 ms: %d" %
+      (w[len(w) // 2], w[int(len(w) * .9)], w[int(len(w) * .99)], w[-1], sum(1 for x in w if x > 16.67)))
