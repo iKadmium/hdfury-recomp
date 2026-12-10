@@ -958,6 +958,10 @@ to **02.51**) into native executables, built on
    on the user's machine, never shipped in the repo. Optional alongside:
    compiling an unseen pipeline in the background and skipping its draws
    until it is ready, as a setting.
+   Also for the end-user build: development defaults to revisit. The boot
+   intro (PSN check, logo movie) is skipped by default while developing
+   (HDFURY_SKIP_INTRO, game/boot_skip.cpp, #36): turn that off for release,
+   or make it a user setting.
 
 ## Open questions
 
