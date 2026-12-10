@@ -650,6 +650,29 @@ to **02.51**) into native executables, built on
          fragment-program reads and hashes ~6% (every draw has its own FP
          copy: constants are patched into the microcode), texture hashing
          ~3%, the AMD driver from vk_eng_draw_impl ~3%.
+     - The quake (track lift) slowdown (2026-12-10, branch perf/quake-depth;
+       HDFURY_FORCE_WEAPON=quake reproduces it). Per frame with the game's
+       quakes-in-progress counter: the RSX thread's time went from ~13 ms
+       to ~24 ms in quake frames with fewer draws (~810 vs ~1,010), so a
+       fixed cost; sampled, it was waiting for the GPU (vk_eb_wait_inflight
+       3% -> 17%), but GPU timestamps (RSX_GPU_PROF) showed the GPU only
+       22-38% busy either way. The cause was a full GPU drain about once a
+       frame: a draw samples the 2560x720 Z24S8 depth target as a linear
+       A8R8G8B8 texture, and the Vulkan backend's depth_as_color only
+       converted DEPTH16, so the engine stored the depth through guest
+       memory (drain, read back, convert on the CPU, re-upload). Patch 0032
+       converts it on the GPU (copy to a buffer, a compute pass packs the
+       texels in place, copy to an RGBA8 image) and adds the compute stage
+       to the HLSL compiler. The same read happens outside quakes too. Back
+       to back, RSX-thread time per frame: 15.7/14.7/19.0 ms (no/1/2 quakes)
+       against 29.7/31.7/45.6 without; a second pair 25.8/26.9/22.1 against
+       30.3/34.0/39.0 (the machine slowed between the pairs).
+       - Glslang's HLSL front end here ignores [[vk::image_format]] (an
+         RGBA8 storage image comes out Rgba32f) and maps a plain
+         [[vk::push_constant]] struct into a uniform block at binding 0; the
+         AMD driver crashed in vkCreateComputePipelines on that. Use
+         [[vk::push_constant]] ConstantBuffer<T>, and buffers over images;
+         check with glslangValidator -D -V -S comp and spirv-dis.
      - Audio glitches at slowdowns (branch audio/glitches): the game's main
        port ring is 8 blocks (2048 samples, 42.7 ms at 48 kHz) and MultiStream
        writes only 2-4 blocks ahead. The WASAPI path kept its whole ~60 ms
