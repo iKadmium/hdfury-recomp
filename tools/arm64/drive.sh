@@ -13,7 +13,7 @@ OUT="$PWD/out"
 rm -rf "$OUT"; mkdir -p "$OUT"
 PAD="$OUT/pad.txt"; LOG="$OUT/race.log"; : > "$PAD"
 
-PAD_FILE="$PAD" PS3RECOMP_VK_DUMP="$OUT/ff.ppm" PS3RECOMP_VK_DUMP_EVERY="${PS3RECOMP_VK_DUMP_EVERY:-30}" \
+PAD_FILE="$PAD" PS3RECOMP_VK_DUMP="$OUT/ff.ppm" PS3RECOMP_VK_DUMP_EVERY="${PS3RECOMP_VK_DUMP_EVERY:-600}" \
 HDFURY_FPS="${HDFURY_FPS:-1}" \
     ./hdfury data/elf/EBOOT.elf data/extracted/disc data/hdd0 > "$LOG" 2>&1 &
 PID=$!
