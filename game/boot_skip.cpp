@@ -1,9 +1,13 @@
 /*
- * boot_skip.cpp -- HDFURY_SKIP_INTRO=1: skip the boot intro, the PSN
- * connection screen ("PreFMVConnect", ~2 s: a check that moves on after a
- * 1.5 s failure timeout either way) and the Studio Liverpool logo movie
- * (9.3 s: StudioLiverpool_fury.bik, 558 frames at 60 fps). Main menu at
- * ~7 s from launch instead of ~18 s.
+ * boot_skip.cpp -- skip the boot intro: the PSN connection screen
+ * ("PreFMVConnect", ~2 s: a check that moves on after a 1.5 s failure
+ * timeout either way) and the Studio Liverpool logo movie (9.3 s:
+ * StudioLiverpool_fury.bik, 558 frames at 60 fps). Main menu at ~7 s from
+ * launch instead of ~18 s.
+ *
+ * On by default during development; HDFURY_SKIP_INTRO=0 plays the intro.
+ * For an end-user build, turn the default off or make it a setting
+ * (docs/PLAN.md, packaging).
  *
  * The front end is data-driven (data/plugins/frontend/gui/skin.xml): its
  * "Studio Logo" screen is an FMV screen whose own redirects send any of
@@ -50,8 +54,8 @@ void (func_000932D8)(ppu_context* ctx)
 {
     static const bool skip = [] {
         const char* e = getenv("HDFURY_SKIP_INTRO");
-        const bool on = e && *e == '1';
-        if (on) fprintf(stderr, "[boot] skipping the studio logo movie\n");
+        const bool on = !(e && *e == '0');   /* on by default during development */
+        if (on) fprintf(stderr, "[boot] skipping the intro (PSN check, logo movie); HDFURY_SKIP_INTRO=0 plays it\n");
         return on;
     }();
     static const bool log = getenv("HDFURY_SCREEN_LOG") != nullptr;
