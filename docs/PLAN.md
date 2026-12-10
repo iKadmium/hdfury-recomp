@@ -663,10 +663,13 @@ to **02.51**) into native executables, built on
        memory (drain, read back, convert on the CPU, re-upload). Patch 0032
        converts it on the GPU (copy to a buffer, a compute pass packs the
        texels in place, copy to an RGBA8 image) and adds the compute stage
-       to the HLSL compiler. The same read happens outside quakes too. Back
-       to back, RSX-thread time per frame: 15.7/14.7/19.0 ms (no/1/2 quakes)
-       against 29.7/31.7/45.6 without; a second pair 25.8/26.9/22.1 against
-       30.3/34.0/39.0 (the machine slowed between the pairs).
+       to the HLSL compiler. Back to back, in forced-quake races, RSX-thread
+       time per frame: 15.7/14.7/19.0 ms (0/1/2 quakes in progress) against
+       29.7/31.7/45.6 without; a second pair 25.8/26.9/22.1 against
+       30.3/34.0/39.0 (the machine slowed between the pairs). The "0 quakes"
+       frames there are mid-quake races too (a wave can still be on screen
+       with the counter at 0): in a normal race the engine drained for it
+       only 0-6 times a second, so it is not a per-frame cost outside quakes.
        - Glslang's HLSL front end here ignores [[vk::image_format]] (an
          RGBA8 storage image comes out Rgba32f) and maps a plain
          [[vk::push_constant]] struct into a uniform block at binding 0; the

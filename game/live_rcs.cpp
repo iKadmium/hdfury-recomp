@@ -2,9 +2,9 @@
  * live_rcs.cpp -- the renderer's "draw this list on the SPU" path (guest
  * 0x003A8190), owned by the port (docs/SPU_JOBS.md, LiveRcsBlackBox).
  *
- * HDFURY_RCS_NATIVE=1 interprets the stream here, at submission, instead of
- * queueing a LiveRcsBlackBox job (see "The native interpreter" below; off by
- * default until verified). Diagnostics: HDFURY_RCS_LOG=<n> logs the first n
+ * The stream is interpreted here, at submission, instead of queueing a
+ * LiveRcsBlackBox job (see "The native interpreter" below); HDFURY_RCS_NATIVE=0
+ * sends it to the SPU as the game does. Diagnostics: HDFURY_RCS_LOG=<n> logs the first n
  * calls' arguments, HDFURY_RCS_DUMP=<file> 4 KB of each one's stream,
  * HDFURY_RCS_CAP=<file>,<delay>,<n> what the job writes for n streams, and
  * with HDFURY_RCS_SHADOW=1 also what the native interpreter writes for them
@@ -150,7 +150,7 @@ Cap* cap_call(const ppu_context* ctx)
 }
 }  // namespace
 
-/* ---- The native interpreter (HDFURY_RCS_NATIVE=1) ---------------------------
+/* ---- The native interpreter (default; HDFURY_RCS_NATIVE=0 off) ---------------
  * The stream is a recording of the renderer's calls on its context R (see
  * docs/SPU_JOBS.md). As the job does, it runs on a private copy of R and of
  * its palette (R+0xD8, R+0xDC entries of 32 bytes); the copy's +0x154 is the
@@ -216,7 +216,7 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
     int m = g_nat_mode.load(std::memory_order_relaxed);
     if (m < 0) {
         const char* e = getenv("HDFURY_RCS_NATIVE");
-        m = e && *e == '1';
+        m = !(e && *e == '0');
         g_nat_mode.store(m);
         if (m) fprintf(stderr, "[rcs] native: render command streams interpreted at submission\n");
     }

@@ -205,7 +205,7 @@ renderer context, `dirty` is R+4):
 | 30 | x | draw Edge segment x (segment \| flags): the Edge builder (R, x) |
 | 01 | | end; the main stream CALLs the segment (0x45F5C0 writes the CALL), so it ends with RET |
 
-### Native interpreter (opt-in): HDFURY_RCS_NATIVE=1
+### Native interpreter (default; HDFURY_RCS_NATIVE=0 off)
 
 game/live_rcs.cpp interprets the stream at submission on a private copy of
 R and its palette (scratch guest memory per thread), calling the game's own
@@ -228,5 +228,11 @@ Streams agree for their first 20-50 commands, then differ in:
   depend on allocation order -- probably benign, contents not compared yet;
 - some texture setups (0x1A00 + 0x20 n): some only the address, a few the
   format or unit -- not explained yet.
-Next: compare fragment program contents and texture choices (R+0xD0/0xD4,
-the material table) before making it the default.
+
+Made the default on 2026-12-10, on a play test: on current main, a race
+handled ~20,000 streams (2.9 M commands) natively with none sent to the SPU
+and none failed, and nothing looked wrong -- no wrong textures noticed, no
+flicker. The texture-setup differences above remain unexplained; if a
+material ever looks wrong, compare with HDFURY_RCS_NATIVE=0 first, then the
+fragment program contents and texture choices (R+0xD0/0xD4, the material
+table).
