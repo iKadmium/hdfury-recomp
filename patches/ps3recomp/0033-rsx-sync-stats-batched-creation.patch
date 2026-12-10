@@ -12,7 +12,7 @@ diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
-@@ -1056,6 +1056,74 @@
+@@ -1056,6 +1056,93 @@
  /* RSX_ENGINE_COHERENCE_LOG=<n>: log the first n transfers the engine syncs,
   * with how many non-zero pixels moved -- the question when a composite comes
   * out black is whether the GPU surface had anything in it. */
@@ -34,6 +34,19 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
 +    return ms;
 +}
 +void rsx_draw_engine_sync_tag(const char* tag) { s_sync_next_tag = tag; }
++static struct { const char* what; unsigned long long n, us, max_us; } s_stall[16];
++void rsx_draw_engine_stall_note(const char* what, unsigned long long us)
++{
++    if (!eng_sync_every_ms()) return;
++    for (u32 i = 0; i < 16; i++) {
++        if (!s_stall[i].what) s_stall[i].what = what;
++        if (s_stall[i].what == what) {
++            s_stall[i].n++; s_stall[i].us += us;
++            if (us > s_stall[i].max_us) s_stall[i].max_us = us;
++            return;
++        }
++    }
++}
 +void rsx_draw_engine_sync_note(const char* site, u32 fmt, u32 w, u32 h)
 +{
 +    if (!eng_sync_every_ms()) return;
@@ -69,6 +82,12 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
 +            fprintf(stderr, "[rsx-sync]   %7.1f/s  %s\n", s_sync[best].n / secs, s_sync[best].site);
 +        s_sync[best].n = 0;
 +    }
++    for (u32 i = 0; i < 16 && s_stall[i].what; i++) {
++        if (!s_stall[i].n) continue;
++        fprintf(stderr, "[rsx-sync]   stall: %llu x %s, %.1f ms in all, longest %.1f ms\n", s_stall[i].n,
++                s_stall[i].what, s_stall[i].us / 1000.0, s_stall[i].max_us / 1000.0);
++        s_stall[i].n = s_stall[i].us = s_stall[i].max_us = 0;
++    }
 +    t0 = now;
 +}
 +/* Once per (kind, surface format, texture format, size): a GPU product that a
@@ -87,7 +106,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
  static int eng_coherence_log(void)
  {
      static int left = -1;
-@@ -1129,6 +1197,8 @@
+@@ -1129,6 +1216,8 @@
      const u32 n = (skip + bytes + bpp - 1u) / bpp;
      u8* rows = eng_coherence_buffer(n * bpp * h);
      if (!rows) return;
@@ -96,7 +115,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
      g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
      g.be->readback(g.be->user, s->handle, x, y, n, h, rows, n * bpp);
      if (eng_coherence_log())
-@@ -1800,6 +1870,8 @@
+@@ -1800,6 +1889,8 @@
      if (!s->guest_dirty) return 1;
      if (s->fmt != RSX_BE_FMT_R8G8B8A8 || s->pitch < s->w * 4u || !g.be->readback)
          return 0;
@@ -105,7 +124,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
      rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
      s->guest_dirty = 0;
      eng_textures_touch(s->location, s->offset, s->pitch * s->h);
-@@ -1860,6 +1932,8 @@
+@@ -1860,6 +1951,8 @@
          s_depth_rows = n;
          s_depth_cap = w * h;
      }
@@ -114,7 +133,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
      g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
      if (g.be->depth_readback(g.be->user, z->handle, 0, 0, w, h, s_depth_rows,
                               w * (u32)sizeof(float)) != 0)
-@@ -3318,6 +3392,7 @@
+@@ -3318,6 +3411,7 @@
              }
              const u32 conv = eng_zdepth_as_color((u32)zsrc, &t);
              if (conv) { textures[u] = conv; continue; }
@@ -122,7 +141,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
              if (eng_zdepth_to_guest((u32)zsrc)) {
                  textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                                 t.width, t.height, t.mipmaps, t.pitch,
-@@ -3357,7 +3432,7 @@
+@@ -3357,7 +3451,7 @@
          if (sampled >= 0 && zsrc < 0 &&
              g.surfaces[sampled].fmt == RSX_BE_FMT_R8G8B8A8 &&
              eng_format_reinterprets_rgba8(base_fmt) &&
@@ -131,7 +150,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
              textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                             t.width, t.height, t.mipmaps, t.pitch,
                                             (int)t.cubemap, t.remap & 0xFFFFu,
-@@ -4491,6 +4566,7 @@
+@@ -4491,6 +4585,7 @@
  
  void rsx_draw_engine_present(void)
  {
@@ -139,7 +158,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
      /* A host that drives the flip itself gets whichever buffer the guest's
       * own last flip named, and display buffer 0 before there has been one:
       * a runner that both consumes 0xE944 and calls here would otherwise
-@@ -4552,6 +4628,7 @@
+@@ -4552,6 +4647,7 @@
          seen[i] = s->color_serial;
          if (g_rsx_readback_start && eng_transfer_bpp(s->fmt) == 4u &&
              g_rsx_readback_start(s->handle, s->location, s->offset, s->pitch)) continue;
@@ -150,7 +169,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
 diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -413,6 +413,16 @@
+@@ -413,6 +413,20 @@
   * pitch, `w` and `h` in 32-bit pixels. Only 8-bit-per-channel surfaces laid
   * out with the same pitch take part; anything else is left alone. */
  void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
@@ -164,9 +183,46 @@ diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
 + * sync_tag names the caller of the next rsx_draw_engine_guest_read. */
 +void rsx_draw_engine_sync_note(const char* site, u32 fmt, u32 w, u32 h);
 +void rsx_draw_engine_sync_tag(const char* tag);
++/* The same report's stalls: work that holds up the renderer thread without
++ * draining the GPU (a shader translated, a pipeline built), as a count and
++ * the time it took. */
++void rsx_draw_engine_stall_note(const char* what, unsigned long long us);
  void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
  
  /* --- test hooks ---------------------------------------------------------- */
+diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
+--- a/libs/video/rsx_shader_spirv.cpp
++++ b/libs/video/rsx_shader_spirv.cpp
+@@ -37,6 +37,7 @@
+ #include <glslang/Public/ResourceLimits.h>
+ #include <glslang/SPIRV/GlslangToSpv.h>
+ 
++#include <chrono>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+@@ -151,6 +152,8 @@
+     return c.dir;
+ }
+ 
++extern "C" void rsx_draw_engine_stall_note(const char* what, unsigned long long us);
++
+ /* The key is the stage, then the HLSL text. */
+ std::string cache_key(const char* hlsl, int stage)
+ {
+@@ -259,7 +262,11 @@
+         if (!dir.empty() && cache_load(path, key, spirv)) {
+             c.stats.disk_hits++;
+         } else {
+-            if (translate(hlsl, stage, spirv, log, log_size)) return -1;
++            const auto t_start = std::chrono::steady_clock::now();
++            const int bad = translate(hlsl, stage, spirv, log, log_size);
++            rsx_draw_engine_stall_note("shader translated by glslang (HLSL -> SPIR-V)", (unsigned long long)
++                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_start).count());
++            if (bad) return -1;
+             c.stats.translations++;
+             if (!dir.empty()) cache_store(path, key, spirv);
+         }
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
@@ -179,21 +235,51 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  static void vk_eb_wait_inflight(void); /* wait for submitted batches, no flush */
  static void vk_eb_release(void);    /* engine shutdown: rings and pool */
  static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
-@@ -723,8 +725,12 @@
+@@ -723,8 +725,24 @@
      return 0;
  }
  
 -static int vk_submit_and_wait(void)
++/* Pipeline builds are timed for RSX_SYNC_STATS (rsx_draw_engine.h). */
++static VkResult vk_create_pipeline_timed(const VkGraphicsPipelineCreateInfo* gci, VkPipeline* out)
+ {
++    struct timespec a, b;
++    timespec_get(&a, TIME_UTC);
++    const VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, gci, NULL, out);
++    timespec_get(&b, TIME_UTC);
++    rsx_draw_engine_stall_note("pipeline built by the driver",
++        (unsigned long long)((b.tv_sec - a.tv_sec) * 1000000ll + (b.tv_nsec - a.tv_nsec) / 1000));
++    return r;
++}
++
 +/* Every synchronous submission is a GPU drain; RSX_SYNC_STATS counts them by
 + * the function that asked (rsx_draw_engine.h). */
 +#define vk_submit_and_wait() vk_submit_and_wait_at(__func__)
 +static int vk_submit_and_wait_at(const char* who)
- {
++{
 +    rsx_draw_engine_sync_note(who, 0, 0, 0);
      /* Whoever waits for this submission also expects everything before it
       * to be finished (readbacks read memory earlier batches wrote). */
      vk_eb_wait_inflight();
-@@ -2865,12 +2871,13 @@
+@@ -1161,7 +1179,7 @@
+         .pDynamicState = &dy, .layout = s_vk.pipe_layout, .renderPass = s_vk.render_pass,
+         .subpass = 0 };
+     VkPipeline p = VK_NULL_HANDLE;
+-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
++    VkResult r = vk_create_pipeline_timed(&gci, &p);
+     if (r != VK_SUCCESS) { VK_LOG("vkCreateGraphicsPipelines failed (%d)\n", (int)r); return VK_NULL_HANDLE; }
+     s_vk.pipelines[slot] = p;
+     return p;
+@@ -1502,7 +1520,7 @@
+         .pDynamicState = &dy, .layout = s_g.pipe_layout, .renderPass = s_vk.render_pass,
+         .subpass = 0 };
+     VkPipeline p = VK_NULL_HANDLE;
+-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
++    VkResult r = vk_create_pipeline_timed(&gci, &p);
+     if (r != VK_SUCCESS) {
+         VK_LOG("guest pipeline: vkCreateGraphicsPipelines failed (%d)\n", (int)r);
+         return VK_NULL_HANDLE;
+@@ -2865,12 +2883,13 @@
      o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = w; o->h = h;
      /* UNDEFINED -> GENERAL, then the guest's own bytes when the engine could
       * resolve them, else transparent black so the contents are defined. */
@@ -209,7 +295,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      if (seed && seed_row_bytes)
          vk_eng_upload(o->im.img, 0, 0, w, h, bpp, seed, seed_row_bytes);
      return hd;
-@@ -2891,12 +2898,13 @@
+@@ -2891,12 +2910,13 @@
      }
      o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = w; o->h = h;
      /* Far plane, for the reason the display depth starts there. */
@@ -225,7 +311,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      return hd;
  }
  
-@@ -3353,6 +3361,27 @@
+@@ -3353,6 +3373,27 @@
   * six-layer cube-compatible image, each face uploaded into its layer, sampled
   * through a CUBE view; the pipelines that sample one use the split set layout
   * (vk_eng_split_layout). */
@@ -253,7 +339,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
                                   u32 mips, u32 faces, u32 remap, u32 rsx_fmt)
  {
-@@ -3391,9 +3420,10 @@
+@@ -3391,9 +3432,10 @@
      o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
      o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
      /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
@@ -266,3 +352,12 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      return hd;
  fail:
      vk_destroy_image(&o->im);
+@@ -4333,7 +4375,7 @@
+         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+         .layout = layout, .renderPass = rp, .subpass = 0 };
+     VkPipeline made = VK_NULL_HANDLE;
+-    if (pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &made) != VK_SUCCESS) {
++    if (vk_create_pipeline_timed(&gci, &made) != VK_SUCCESS) {
+         VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
+         made = VK_NULL_HANDLE;
+     }
