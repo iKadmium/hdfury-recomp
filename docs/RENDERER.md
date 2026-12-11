@@ -261,6 +261,15 @@ Cost, desktop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
 12.4 ms, native world 11.6 / 11.5 ms. The walker's per-second split is in
 the `world ms/s` report line (textures, constants and recording lead).
 
+Odin (Balanced, headless, A-B-B-A, clocks equal at 2227/2246 MHz), engine
+/ native world / native world / engine: 56.0 / 59.6 / 59.3 / 57.6 fps; RSX
+work p50 12.1 / 9.9 / 9.4 / 12.2 ms, p99 23.9 / 15.0 / 15.0 / 17.8 ms; late
+frames in 30 s 116 / 6 / 15 / 66. First-use costs (`first use ms` report
+lines) per race: translation ~120 ms, SPIR-V ~17 ms, pipelines ~45 ms (the
+driver's shader cache warm), meshes ~170 ms, Edge records ~15 ms, textures
+~100 ms. The worst single one is the mesh arena (three 64 MB chunks) at the
+race's first world draw, ~55 ms: to move to track load.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass
