@@ -171,6 +171,10 @@ extern "C" void hdfury_resolve_rcs_done(void);
 extern "C" void hdfury_resolve_rs(uint32_t Rc);
 extern "C" void hdfury_resolve_stream(void);
 extern "C" void hdfury_resolve_material(uint32_t Rc, int after);
+extern "C" int hdfury_resolve_native(void);
+extern "C" void hdfury_resolve_output(uint32_t begin, uint32_t end);
+extern "C" uint32_t hdfury_resolve_mark(void);
+extern "C" void hdfury_resolve_game_ns(int op, uint64_t ns);   /* native_resolve.cpp: what the game's own calls cost */
 extern "C" uint32_t hdfury_resolve_stream_mark(int end);
 extern "C" int hdfury_gcm_put2(ppu_context* ctx, uint32_t gcm, uint32_t w0, uint32_t w1);   /* edge_submit.cpp */
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
@@ -236,10 +240,11 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
     if (!m && !shadow) return false;
     const uint32_t list = (uint32_t)ctx->gpr[4], R = (uint32_t)ctx->gpr[5];
     /* every opcode known, and the stream ends */
-    uint32_t i = 0, n = 0;
+    uint32_t i = 0, n = 0, last_draw = 0;
     for (;; n++) {
         const uint32_t op = rd32(list + 4 * i);
         if (op == 1) break;
+        if (op == 0x30) last_draw = i + 1;
         const int len = op_len(op);
         if (len < 0 || n > 20000) { g_nat_fallback++; return false; }
         i += 1 + (uint32_t)len;
@@ -257,6 +262,31 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         wr32(Rc + 0x154, sctx);
     }
     auto flags = [&](uint32_t set) { wr32(Rc + 4, rd32(Rc + 4) | set); };
+    /* HDFURY_RESOLVE=native (native_resolve.cpp): the material and render
+     * state a draw of this stream uses reach the walker from the game's data,
+     * so the game's commands for them go to the scratch buffer instead -- the
+     * game's code still runs (its own bookkeeping, the fragment program's
+     * copy), and what the resolver does not yet model is taken from there.
+     * Only before a draw: state written after the last one stays in the
+     * stream for whatever follows. */
+    const bool redirect = !shadow && hdfury_resolve_native();
+    auto timed = [&](void (*fn)(ppu_context*), int op) {
+        const auto t0 = std::chrono::steady_clock::now();
+        call_guest(ctx, fn, Rc, op == 0x30 ? 0 : 0);
+        if (!shadow) hdfury_resolve_game_ns(op, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    };
+    auto call_state = [&](void (*fn)(ppu_context*), uint32_t at) {
+        const int op = fn == func_003A5F58 ? 0x1C : 0x1D;
+        static const int only = getenv("HDFURY_RESOLVE_OPS") ? (int)strtol(getenv("HDFURY_RESOLVE_OPS"), nullptr, 16) : 0;   /* diagnostics: one opcode only */
+        const bool this_op = !only || (only == 0x1C) == (fn == func_003A5F58);
+        if (!redirect || at >= last_draw || !this_op) { timed(fn, op); return; }
+        const uint32_t real = rd32(Rc + 0x154);
+        wr32(sctx, sbuf); wr32(sctx + 4, sbuf + 0x1FFFC); wr32(sctx + 8, sbuf); wr32(sctx + 12, 0);
+        wr32(Rc + 0x154, sctx);
+        timed(fn, op);
+        wr32(Rc + 0x154, real);
+        hdfury_resolve_output(sbuf, rd32(sctx + 8));
+    };
     if (!shadow) { hdfury_framemap_rcs_begin(ctx); hdfury_resolve_stream(); }
     hdfury_native_capture_rcs(1);
     const uint32_t site_lr = (uint32_t)ctx->lr, seg_start = rd32(rd32(Rc + 0x154) + 8);
@@ -278,12 +308,14 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         case 0x2D: wr32(Rc + 0x14C, a); wr32(Rc + 0x150, b); break;
         case 0x2B: wr32(Rc + 4, a ? (rd32(Rc + 4) | 0x2000u) : (rd32(Rc + 4) & ~0x2000u)); break;
         case 0x1C: if (!shadow) hdfury_resolve_material(Rc, 0);
-                   call_guest(ctx, func_003A5F58, Rc, 0);
+                   call_state(func_003A5F58, i + 1);
                    if (!shadow) hdfury_resolve_material(Rc, 1);
                    break;
         case 0x1D: if (!shadow) hdfury_resolve_rs(Rc);
-                   call_guest(ctx, func_003A5EE8, Rc, 0); break;
+                   call_state(func_003A5EE8, i + 1); break;
         case 0x30: if (!shadow) { hdfury_framemap_rcs_draw(Rc, a); hdfury_resolve_rcs(Rc); }
+                   if (redirect)   /* the draw's state, where the game's commands for it would have been: before the Edge builder's */
+                       if (const uint32_t m = hdfury_resolve_mark()) hdfury_gcm_put2(ctx, rd32(Rc + 0x154), (1u << 18) | 0x0100u, m);
                    call_guest(ctx, func_003A6880, Rc, a);
                    if (!shadow) hdfury_resolve_rcs_done();
                    break;

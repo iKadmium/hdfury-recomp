@@ -445,6 +445,28 @@ difference at any draw. The differences left (917 draws) all follow one of the
 their commands. So the stream's commands carry nothing a draw reads that the
 game's data does not say.
 
+**Using it** (HDFURY_RESOLVE=native, opt-in): the game's code for 0x1C and
+0x1D still runs, for its own bookkeeping, but writes into a scratch buffer;
+a marker at each 0x30, before the Edge builder's words, gives the walker the
+resolved state (only values that differ from what it holds). The picture is
+the game's; no GPU errors. Two things are still taken from the game's output
+until they are native: the fragment program's address (a fresh copy a draw,
+the material's constants patched in) and the vertex inputs it disables. The
+marker has to come before the Edge builder's array setup: injected at the
+record's marker (after it), the disables overwrote the builder's slots and
+the track lost its detail layers.
+
+Not a win in this form. Per RCS draw (laptop): the game's calls cost 3.6 us
+(material) + 0.5 us (render state) on the PPU; resolving costs 0.9 us and
+reading the redirected output 0.8 us, both on top while the game's calls
+still run; the walker takes 55 words (8 registers, 2 constants, 0.43
+programs) instead of 174, but injecting costs 1.7 us, about what parsing the
+difference did. A-B-B-A (clocks 167/155/147/147%): 55.1 / 50.3 / 50.0 /
+51.9 fps. The gain is in replacing the game's calls: their side effects on
+the render context (technique, effect, inputs, flags), the vertex input
+disables and the fragment program's constants, native; and native draws
+reading the resolved state directly instead of through the walker.
+
 So the native renderer can take an RCS draw's whole state from these
 records: programs and inputs from E, constants and textures from the
 bindings, the fragment program from T, render state from the state record.

@@ -19,7 +19,13 @@
  * stream's end. What differs is state the stream's commands carry that the
  * resolver does not: before the commands can go, nothing a draw reads.
  *
- * Nothing draws from it yet.
+ * HDFURY_RESOLVE=native: the state is used. The game's code for opcodes 0x1C
+ * and 0x1D still runs, but writes into a scratch buffer (live_rcs.cpp); at
+ * each draw's marker the walker is given the resolved state instead -- only
+ * the values that differ from what it holds. Two things are still taken from
+ * the game's output rather than its data, until they are native too: the
+ * fragment program's address (the game patches the material's constants into
+ * a fresh copy each draw) and the vertex input formats it disables.
  */
 #include <algorithm>
 #include <atomic>
@@ -29,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +47,9 @@ extern "C" const rsx_dispatch* rsx_draw_engine_state(void);   /* patch 0040 */
 extern "C" uint64_t rsx_fp_structure_key(const uint8_t* ucode, uint32_t max_bytes, uint64_t seed);   /* patch 0038 */
 extern "C" uint32_t rsx_fp_program_size(const uint8_t* ucode, uint32_t max_bytes);
 extern "C" uint32_t cellGcmResolveLocated(int is_local, uint32_t offset);
+extern "C" void rsx_draw_engine_method(uint32_t method, uint32_t arg);
+extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
+extern "C" uint8_t g_gcm_method_dirty;
 
 namespace {
 uint32_t rd32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -51,6 +61,7 @@ using Regs = std::vector<std::pair<uint32_t, uint32_t>>;   /* (method, value), i
 
 /* What one draw's records say it sets. */
 struct Resolved {
+    uint32_t id = 0;                                /* the sequence number it was resolved under */
     bool valid = false;
     uint32_t technique = 0;
     struct Const { uint32_t reg, count, first; };   /* `count` vec4s at values[first..] */
@@ -61,20 +72,22 @@ struct Resolved {
     uint64_t fp_key = 0;                            /* the fragment program's structure (its constants aside) */
     bool fp_copied = false;                         /* the game copies it into a ring, constants patched in */
 };
-constexpr uint32_t kRing = 4096;
+constexpr uint32_t kRing = 16384;   /* divides 2^24: markers carry 24 bits of the id */
 Resolved g_res[kRing];
 std::atomic<uint32_t> g_next{1};
 thread_local uint32_t t_current;   /* the draw being submitted on this thread */
 thread_local bool t_vp_loaded;     /* an opcode 0x1C since the last draw loaded the effect */
 thread_local Regs t_rs;            /* what the last render-state write (opcode 0x1D) of this stream set */
+thread_local Regs t_cap;           /* native: what this stream's redirected output set that the resolver does not model */
 int g_mode = -1;
 
 int mode()
 {
     if (g_mode < 0) {
         const char* e = getenv("HDFURY_RESOLVE");
-        g_mode = e && !strcmp(e, "verify") ? 1 : e && !strcmp(e, "mirror") ? 2 : 0;
+        g_mode = e && !strcmp(e, "verify") ? 1 : e && !strcmp(e, "mirror") ? 2 : e && !strcmp(e, "native") ? 3 : 0;
         if (g_mode == 1) fprintf(stderr, "[resolve] verify: RCS draw state from the game's data, checked against the walker\n");
+        if (g_mode == 3) fprintf(stderr, "[resolve] native: RCS material and render state from the game's data, not its commands\n");
         if (g_mode == 2) fprintf(stderr, "[resolve] mirror: the walker's state at a stream's start plus the resolved state, against the walker\n");
     }
     return g_mode;
@@ -88,7 +101,10 @@ void add_consts(Resolved& r, uint32_t reg, uint32_t count, uint32_t data)
 
 void resolve(Resolved& r, uint32_t Rc)
 {
-    r = Resolved{};
+    r.valid = false; r.technique = 0;
+    r.consts.clear(); r.values.clear(); r.regs.clear();
+    r.vp_start = r.vp_count = r.vp_code = 0;
+    r.fp_key = 0; r.fp_copied = false;
     const uint32_t table = rd32(Rc + 0xC4), index = rd32(Rc + 0xCC);
     if (!ok_ea(table, 4 * (index + 1))) return;
     const uint32_t mat = rd32(table + 4 * index);
@@ -152,13 +168,14 @@ void resolve(Resolved& r, uint32_t Rc)
         const uint32_t H = F + rd16(F + 0x16);
         if (ok_ea(H, 0x14)) {
             const uint32_t size = rd32(H), code = H + rd32(H + 0x10);
-            if (size && size <= 0x8000 && ok_ea(code, size)) r.fp_key = rsx_fp_structure_key(vm_base + code, size, 0);
+            if (g_mode == 1 && size && size <= 0x8000 && ok_ea(code, size)) r.fp_key = rsx_fp_structure_key(vm_base + code, size, 0);
             r.regs.push_back({ 0x1D60, rd32(H + 8) });
             const uint32_t m4 = rd16(H + 4), m6 = rd16(H + 6);   /* bit 4 from +4, bit 0 from +6 */
             for (uint32_t i = 0; i < 10; i++) r.regs.push_back({ 0x0B40 + 4 * i, (m6 >> i & 1u) | (m4 >> i & 1u) << 4 });
         }
     }
     r.regs.insert(r.regs.end(), t_rs.begin(), t_rs.end());
+    r.regs.insert(r.regs.end(), t_cap.begin(), t_cap.end());
     r.valid = true;
 }
 
@@ -336,12 +353,147 @@ void mirror(const Resolved* r)
         fprintf(stderr, "[resolve]   at ends differ:%s\n", top(g_mreg_end, 40).c_str());
     }
 }
+/* ---- native: give the walker the resolved state ------------------------------- */
+struct NTally { unsigned long long draws = 0, lost = 0, invalid = 0, words = 0, regs = 0, vec4 = 0, vp = 0, out_words = 0, unknown = 0; };
+NTally g_nt;
+/* time spent here, ns: resolving (PPU threads), reading the redirected output (PPU), giving the walker the state */
+std::atomic<unsigned long long> g_ns_resolve{0}, g_ns_output{0};
+unsigned long long g_ns_inject;
+std::atomic<unsigned long long> g_ns_game[2], g_n_game[2];   /* opcodes 0x1C, 0x1D: the game's calls */
+inline uint64_t tick() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+std::map<uint32_t, unsigned long long> g_unknown;   /* redirected output the resolver does not account for, by method */
+std::atomic<unsigned long long> g_out_words{0}, g_unknown_n{0};
+std::mutex g_unknown_mu;
+
+void put(uint32_t m, uint32_t v)   /* as the walker would apply it from the stream */
+{
+    if (const uint8_t* bits = g_gcm_method_bits) g_gcm_method_dirty |= (uint8_t)(bits[(m >> 2) & 0x7FFu] & 0x7Fu);
+    rsx_draw_engine_method(m, v);
+    g_nt.words++;
+}
+bool all_writes() { static const bool a = getenv("HDFURY_RESOLVE_ALL") != nullptr; return a; }   /* diagnostics: every value, changed or not */
+void inject(const Resolved& r)
+{
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    if (r.vp_code) {
+        bool same = true;
+        for (uint32_t i = 0; i < 4 * r.vp_count && same; i++) same = w->vp[4 * r.vp_start + i] == rd32(r.vp_code + 4 * i);
+        if (!same || all_writes()) {
+            g_nt.vp++;
+            put(0x1E9C, r.vp_start);
+            for (uint32_t i = 0; i < 4 * r.vp_count; i++) put(0x0B80 + 4 * (i & 31), rd32(r.vp_code + 4 * i));
+        }
+    }
+    /* the last write of each constant and register wins: walked backwards,
+     * a stamp marks what a later write already decided */
+    static uint32_t cstamp[RSX_DSP_NUM_CONSTANTS], rstamp[0x800], gen;
+    if (++gen == 0) { memset(cstamp, 0, sizeof cstamp); memset(rstamp, 0, sizeof rstamp); gen = 1; }
+    for (size_t i = r.consts.size(); i-- > 0;) {
+        const auto& c = r.consts[i];
+        for (uint32_t k = c.count; k-- > 0;) {
+            const uint32_t reg = c.reg + k;
+            if (reg >= RSX_DSP_NUM_CONSTANTS || cstamp[reg] == gen) continue;
+            cstamp[reg] = gen;
+            const uint32_t* v = &r.values[c.first + 4 * k];
+            if (!all_writes() && !memcmp(w->constants[reg], v, 16)) continue;
+            g_nt.vec4++;
+            put(0x1EFC, reg);
+            for (int q = 0; q < 4; q++) put(0x1F00 + 4 * q, v[q]);
+        }
+    }
+    for (size_t i = r.regs.size(); i-- > 0;) {
+        const auto& [m, v] = r.regs[i];
+        if (rstamp[(m >> 2) & 0x7FF] == gen) continue;
+        rstamp[(m >> 2) & 0x7FF] = gen;
+        if (!all_writes() && rsx_dsp_reg(w, m) == v) continue;
+        g_nt.regs++;
+        put(m, v);
+    }
+}
 }  // namespace
+
+/* native_render.cpp, at a draw's marker (the walker's thread): the draw's
+ * state, before the walker reaches the draw. */
+extern "C" void hdfury_resolve_apply(uint32_t id)
+{
+    if (mode() != 3) return;
+    const Resolved& r = g_res[id % kRing];
+    g_nt.draws++;
+    if ((r.id & 0xFFFFFFu) != (id & 0xFFFFFFu)) g_nt.lost++;   /* overwritten: the walker is too far behind */
+    else if (!r.valid) g_nt.invalid++;
+    else { const uint64_t t0 = tick(); inject(r); g_ns_inject += tick() - t0; }
+    if (due()) {
+        const double d = (double)std::max(1ull, g_nt.draws);
+        fprintf(stderr, "[resolve] native: per draw, %.2f us resolving, %.2f us reading the game's output (PPU), %.2f us giving the walker its state\n",
+                g_ns_resolve.load() / d / 1000.0, g_ns_output.load() / d / 1000.0, g_ns_inject / d / 1000.0);
+        fprintf(stderr, "[resolve] native: the game's own calls, per draw: material (0x1C) %.2f us in %.2f calls, render state (0x1D) %.2f us in %.2f calls\n",
+                g_ns_game[0].load() / d / 1000.0, g_n_game[0].load() / d, g_ns_game[1].load() / d / 1000.0, g_n_game[1].load() / d);
+        std::string u;
+        {
+            std::lock_guard<std::mutex> lk(g_unknown_mu);
+            u = top(g_unknown, 16);
+        }
+        fprintf(stderr, "[resolve] native: %llu draws given their state (%llu lost, %llu not resolved): %.1f words a draw "
+                "(%.2f registers, %.2f constants, %.3f programs) instead of %.1f; output not accounted for: %llu words:%s\n",
+                g_nt.draws, g_nt.lost, g_nt.invalid, (double)g_nt.words / std::max(1ull, g_nt.draws), (double)g_nt.regs / std::max(1ull, g_nt.draws),
+                (double)g_nt.vec4 / std::max(1ull, g_nt.draws), (double)g_nt.vp / std::max(1ull, g_nt.draws),
+                (double)g_out_words.load() / std::max(1ull, g_nt.draws), g_unknown_n.load(), u.c_str());
+    }
+}
 
 /* ---- live_rcs.cpp (PPU, the stream's own thread) ------------------------------- */
 /* A stream starts: what an earlier one wrote is no guide (streams run in
  * another order than they are built). */
-extern "C" void hdfury_resolve_stream(void) { t_rs.clear(); t_vp_loaded = false; }
+extern "C" void hdfury_resolve_stream(void) { t_rs.clear(); t_cap.clear(); t_vp_loaded = false; }
+extern "C" int hdfury_native_on(void);   /* native_render.cpp: the markers need it */
+extern "C" int hdfury_resolve_native(void) { return mode() == 3 && hdfury_native_on(); }
+/* What a redirected call wrote (begin..end): the methods the resolver does
+ * not model yet are kept for the draw; anything else unexpected is counted. */
+extern "C" void hdfury_resolve_output(uint32_t begin, uint32_t end)
+{
+    auto known = [](uint32_t m) {
+        return m == 0x1EFC || (m >= 0x1F00 && m < 0x1F80) || m == 0x1E9C || (m >= 0x0B80 && m < 0x0C00) || m == 0x1EA0 || m == 0x1FF0 ||
+               m == 0x1FF4 || m == 0x1EF8 || (m >= 0x1A00 && m < 0x1C00) || (m >= 0x1840 && m < 0x1880) || (m >= 0x0B00 && m < 0x0B40) ||
+               (m >= 0x1D00 && m < 0x1D40) || m == 0x1D60 || (m >= 0x0B40 && m < 0x0B68) || m == 0x183C || m == 0x0A74 || m == 0x1D7C ||
+               m == 0x0310 || m == 0x0304 || m == 0x0314 || m == 0x0318 || m == 0x0308 || m == 0x030C || m == 0x0A70 || m == 0x0324 ||
+               m == 0x0370;
+    };
+    const uint64_t t0 = tick();
+    uint32_t words = 0;
+    for (uint32_t pc = begin; pc < end;) {
+        const uint32_t h = rd32(pc);
+        const uint32_t count = h >> 18 & 0x7FFu, method = h & 0xFFFCu;
+        const bool ni = (h & 0x40000000u) != 0;
+        if ((h & 0xA0000003u) || (h >> 13 & 7u)) { g_unknown_n++; break; }   /* a jump, a call, another subchannel: not expected */
+        for (uint32_t k = 0; k < count; k++) {
+            const uint32_t m = ni ? method : method + 4 * k, v = rd32(pc + 4 + 4 * k);
+            if (m == 0x08E4 || (m >= 0x1740 && m < 0x1780)) {
+                bool found = false;
+                for (auto& [cm, cv] : t_cap) if (cm == m) { cv = v; found = true; }
+                if (!found) t_cap.push_back({ m, v });
+            } else if (!known(m)) {
+                g_unknown_n++;
+                std::lock_guard<std::mutex> lk(g_unknown_mu);
+                g_unknown[m]++;
+            }
+        }
+        words += 1 + count;
+        pc += 4 + 4 * count;
+    }
+    g_out_words += words;
+    g_ns_output += tick() - t0;
+}
+extern "C" void hdfury_resolve_game_ns(int op, uint64_t ns)
+{
+    if (mode() != 3) return;
+    g_ns_game[op == 0x1D] += ns;
+    g_n_game[op == 0x1D]++;
+}
+/* live_rcs.cpp, at opcode 0x30 (native only): the marker that gives the walker the draw's state. */
+extern "C" uint32_t hdfury_resolve_mark(void)
+{
+    return mode() == 3 && t_current ? 0x52000000u | (t_current & 0xFFFFFFu) : 0;
+}
 /* Opcode 0x1C, around its call: did it load the effect (Rc+0xEC changed)? */
 extern "C" void hdfury_resolve_material(uint32_t Rc, int after)
 {
@@ -366,8 +518,13 @@ extern "C" void hdfury_resolve_rs(uint32_t Rc)
 extern "C" void hdfury_resolve_rcs(uint32_t Rc)
 {
     if (!mode()) { t_current = 0; return; }
-    const uint32_t id = g_next.fetch_add(1) % kRing;
-    resolve(g_res[id], Rc);
+    uint32_t id = g_next.fetch_add(1);
+    if (!(id & 0xFFFFFFu)) id = g_next.fetch_add(1);   /* a marker's 24 bits are never 0 */
+    Resolved& r = g_res[id % kRing];
+    r.id = id;
+    const uint64_t t0 = tick();
+    resolve(r, Rc);
+    g_ns_resolve += tick() - t0;
     t_current = id;
 }
 extern "C" void hdfury_resolve_rcs_done(void) { t_current = 0; }
@@ -385,7 +542,7 @@ extern "C" void hdfury_resolve_check(uint32_t id)
 {
     if (!mode()) return;
     if (g_mode == 2) { mirror(id ? &g_res[id % kRing] : nullptr); return; }
-    if (id) verify(g_res[id % kRing]);
+    if (g_mode == 1 && id) verify(g_res[id % kRing]);
 }
 /* At a stream marker. */
 extern "C" void hdfury_resolve_marker(uint32_t v)
