@@ -1,45 +1,64 @@
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
-@@ -1751,6 +1751,7 @@
+@@ -1751,6 +1751,8 @@
  void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
  /* A port's native draw (local patch; rsx_draw_engine.h). */
  int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
-+u32 (*volatile g_rsx_engine_scene_read)(u32 handle, u32 w, u32 h, u64 serial, const rsx_dsp_surface* sf);
++u32 (*volatile g_rsx_engine_scene_read)(u32 handle, u32 tw, u32 th, u32 w, u32 h, u64 serial,
++                                        const rsx_dsp_surface* sf);
  /* The walker's register file and transform program/constants, read-only,
   * for a port's checks of its own state tracking (local patch). Only
   * coherent on the walker's thread (the draw observer runs there). */
-@@ -3596,7 +3597,14 @@
+@@ -3596,7 +3598,14 @@
              continue;
          }
          if (sampled >= 0) {
 -            const u32 crop = eng_surface_crop(&g.surfaces[sampled], &t);   /* local patch */
-+            u32 crop = eng_surface_crop(&g.surfaces[sampled], &t);   /* local patch */
-+            if (g_rsx_engine_scene_read) {   /* local patch */
++            u32 crop = 0;   /* local patch */
++            if (g_rsx_engine_scene_read) {
++                const eng_surface* ss = &g.surfaces[sampled];
 +                rsx_dsp_surface ssf;
 +                rsx_dsp_get_surface(&g.rsx, &ssf);
-+                const u32 other = g_rsx_engine_scene_read(crop ? crop : g.surfaces[sampled].handle, t.width, t.height,
-+                                                          g.surfaces[sampled].color_serial, &ssf);
-+                if (other) crop = other;
++                crop = g_rsx_engine_scene_read(ss->handle, ss->w, ss->h, t.width, t.height, ss->color_serial, &ssf);
 +            }
++            if (!crop) crop = eng_surface_crop(&g.surfaces[sampled], &t);
              const u32 view = g.be->surface_view
                  ? g.be->surface_view(g.be->user, crop ? crop : g.surfaces[sampled].handle,
                                       t.remap & 0xFFFFu, t.format)
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -386,6 +386,10 @@
+@@ -386,6 +386,12 @@
      float depth_bounds[2];
  } rsx_engine_native_draw;
  extern int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
 +/* A port's hand in what a draw reads (local patch): the draw, into *sf, samples
-+ * a w x h render target through `handle`, last written at `serial`. The engine
-+ * target to sample instead (it stays the port's), or 0. Walker thread. */
-+extern u32 (*volatile g_rsx_engine_scene_read)(u32 handle, u32 w, u32 h, u64 serial, const rsx_dsp_surface* sf);
++ * the top-left w x h of render target `handle` (tw x th), last written at
++ * `serial`. The engine target to sample, whole, instead (it stays the port's),
++ * or 0. Walker thread. */
++extern u32 (*volatile g_rsx_engine_scene_read)(u32 handle, u32 tw, u32 th, u32 w, u32 h, u64 serial,
++                                               const rsx_dsp_surface* sf);
  
  /* The program pair the engine would build for the current state, generated
   * exactly as for a new pipeline (decompiled, then the state-dependent
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
-@@ -5848,6 +5848,22 @@
+@@ -3536,6 +3536,15 @@
+ 
+ static void vk_eng_snapshot_recycle(vk_eng_obj* o)
+ {
++    if (s_snap_pool_n == VK_SNAP_POOL && o->im.img) {
++        /* The oldest goes, and a port that caches its view is told (local
++         * patch): sizes that come and go would otherwise fill the pool with
++         * ones nothing asks for again. */
++        vk_native_dead(s_snap_pool[0].im.view);
++        vk_destroy_image(&s_snap_pool[0].im);
++        memmove(&s_snap_pool[0], &s_snap_pool[1], sizeof s_snap_pool[0] * (VK_SNAP_POOL - 1u));
++        s_snap_pool_n--;
++    }
+     if (s_snap_pool_n < VK_SNAP_POOL && o->im.img) {
+         s_snap_pool[s_snap_pool_n].im = o->im;
+         s_snap_pool[s_snap_pool_n].fmt = o->fmt;
+@@ -5848,6 +5857,22 @@
      return 0;
  }
  
