@@ -34,6 +34,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <thread>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -384,6 +385,19 @@ void report()
             g_declined.load() - g_not_depth_only - g_no_mesh, g_meshes.size(), g_mesh_bytes / 1048576.0);
 }
 
+/* The render pass left open between native draws on one target. */
+struct Open { bool on = false; uint32_t handle = 0; rsx_vk_native_ctx ctx{}; VkPipeline pipe = VK_NULL_HANDLE; };
+Open g_open;
+std::thread::id g_walker;
+unsigned long long g_passes;
+/* The backend's VK_NATIVE_CLOSE: before it records anything else. */
+void native_close()
+{
+    if (!g_open.on || std::this_thread::get_id() != g_walker) return;
+    g_vk.CmdEndRenderPass(g_open.ctx.cmd);
+    g_open.on = false;
+}
+
 /* Transform constant i, as the walker holds it (f32 bit patterns). */
 const float* vc(int i) { return (const float*)rsx_draw_engine_state()->constants[i]; }
 
@@ -394,6 +408,7 @@ int native_draw(const rsx_engine_native_draw* d)
     const uint32_t id = g_armed;
     g_armed = 0;
     g_offered++;
+    if (g_walker == std::thread::id()) g_walker = std::this_thread::get_id();
     report();
     const bool cmp = g_mode == 2;
     if (cmp && g_vk.ready && (g_cmp_view || !g_pending.empty())) {
@@ -407,8 +422,13 @@ int native_draw(const rsx_engine_native_draw* d)
     g_armed_draws++;
     if (d->sf->color_target != 0 || d->topology != RSX_TOPOLOGY_TRIANGLES) { g_declined++; g_not_depth_only++; return 0; }   /* depth-only passes */
     const Record r = g_rec[id & (kRecords - 1)];
+    /* Into the render pass still open on this target (no other recording since:
+     * the backend would have closed it), or a fresh one. */
+    static const bool merge = !(getenv("HDFURY_NATIVE_MERGE") && *getenv("HDFURY_NATIVE_MERGE") == '0');   /* 0: a pass per draw (A/B) */
+    const bool cont = merge && !cmp && g_open.on && g_open.handle == d->depth_handle;
     rsx_vk_native_ctx cx;
-    if (rsx_vk_native_begin(d->depth_handle, &cx)) { g_declined++; return 0; }
+    if (cont) cx = g_open.ctx;
+    else if (rsx_vk_native_begin(d->depth_handle, &cx)) { g_declined++; return 0; }   /* closes an open pass */
     const rsx_vk_native_ctx* c = &cx;
     if (!vk_init(c)) return 0;
     const Mesh* m = mesh_for(r);
@@ -465,10 +485,14 @@ int native_draw(const rsx_engine_native_draw* d)
     pc[16] = d->xf[0]; pc[17] = d->xf[1]; pc[18] = d->xf[2]; pc[19] = d->xf[3];   /* vp_posscale */
     pc[20] = d->xf[4]; pc[21] = d->xf[5]; pc[22] = d->xf[6]; pc[23] = d->xf[7];   /* vp_posoffset */
 
-    VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-    rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { c->depth_w, c->depth_h } };
-    g_vk.CmdBeginRenderPass(c->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    g_vk.CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    if (!cont) {
+        VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { c->depth_w, c->depth_h } };
+        g_vk.CmdBeginRenderPass(c->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        g_open.pipe = VK_NULL_HANDLE;
+        g_passes++;
+    }
+    if (pipe != g_open.pipe) g_vk.CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
     g_vk.CmdSetViewport(c->cmd, 0, 1, &vpt);
     VkRect2D sc{ { (int32_t)std::min(d->scissor[0], c->depth_w), (int32_t)std::min(d->scissor[1], c->depth_h) }, { 0, 0 } };
@@ -482,12 +506,16 @@ int native_draw(const rsx_engine_native_draw* d)
     g_vk.CmdBindVertexBuffers(c->cmd, 0, 1, &m->vb, &zero);
     g_vk.CmdBindIndexBuffer(c->cmd, m->ib, 0, VK_INDEX_TYPE_UINT16);
     g_vk.CmdDrawIndexed(c->cmd, m->nidx, 1, 0, 0, 0);
-    g_vk.CmdEndRenderPass(c->cmd);
-    rsx_vk_native_done();
+    if (cmp || !merge) {
+        g_vk.CmdEndRenderPass(c->cmd);
+    } else {   /* left open for the next native draw on this target; the backend closes it */
+        g_open.on = true; g_open.handle = d->depth_handle; g_open.ctx = cx; g_open.pipe = pipe;
+    }
+    rsx_vk_native_done();   /* may flush the batch, which closes the pass first */
     const unsigned long long n = ++g_native_draws;
     if (n % 20000 == 0)
-        fprintf(stderr, "[native] %llu shadow draws native, %llu declined; %zu meshes resident (%.1f MB)\n",
-                n, g_declined.load(), g_meshes.size(), g_mesh_bytes / 1048576.0);
+        fprintf(stderr, "[native] %llu shadow draws native in %llu render passes, %llu declined; %zu meshes resident (%.1f MB)\n",
+                n, g_passes, g_declined.load(), g_meshes.size(), g_mesh_bytes / 1048576.0);
     return cmp ? 0 : 1;   /* compare: the engine draws the real target too */
 }
 }  // namespace
@@ -501,6 +529,7 @@ extern "C" int hdfury_native_on(void)
             g_prev_mobs = g_gcm_method_observer;
             g_gcm_method_observer = on_method;
             g_rsx_engine_native = native_draw;
+            g_rsx_vk_native_close = native_close;
             fprintf(stderr, "[native] HDFURY_NATIVE=shadow: shadow-map draws rendered natively\n");
         }
     }
