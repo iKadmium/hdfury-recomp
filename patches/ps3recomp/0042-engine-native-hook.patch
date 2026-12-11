@@ -9,7 +9,59 @@
  /* The walker's register file and transform program/constants, read-only,
   * for a port's checks of its own state tracking (local patch). Only
   * coherent on the walker's thread (the draw observer runs there). */
-@@ -4083,6 +4085,71 @@
+@@ -2633,6 +2635,10 @@
+     s_dbz.mn = mn; s_dbz.mx = mx;
+ }
+ 
++/* Translate-only mode (rsx_draw_engine_translate, local patch): the program
++ * pair generated as for a new pipeline, nothing created or cached. */
++static struct { int on; u64 key; int fixed; u32 nconst, tex_used; } s_translate;
++
+ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+                             const rsx_be_render_state* rs,
+                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
+@@ -2760,16 +2766,18 @@
+     key = rsx_draw_engine_hash_render_state(rs, key);
+ 
+     u32 slot = eng_pipeline_slot(key);
+-    for (; g.pipeline_index[slot]; slot = (slot + 1u) & (ENG_PIPELINE_INDEX - 1u)) {
+-        const eng_pipeline* p = &g.pipelines[g.pipeline_index[slot] - 1u];
+-        if (p->key == key) {
+-            *out_fixed = p->fixed;
+-            *out_tex_used = p->tex_used;
+-            *out_fp_hash = p->fp_hash;
+-            return p->handle;
++    if (!s_translate.on) {   /* translate-only (rsx_draw_engine_translate): no cache, no pipeline */
++        for (; g.pipeline_index[slot]; slot = (slot + 1u) & (ENG_PIPELINE_INDEX - 1u)) {
++            const eng_pipeline* p = &g.pipelines[g.pipeline_index[slot] - 1u];
++            if (p->key == key) {
++                *out_fixed = p->fixed;
++                *out_tex_used = p->tex_used;
++                *out_fp_hash = p->fp_hash;
++                return p->handle;
++            }
+         }
++        if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
+     }
+-    if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
+ 
+     u32 handle = 0;
+     int vi = 1, fi = 1;
+@@ -2823,6 +2831,13 @@
+             }
+         }
+     }
++    if (s_translate.on) {
++        s_translate.key = key;
++        s_translate.fixed = fixed;
++        s_translate.nconst = nconst;
++        s_translate.tex_used = fixed ? 0xFFFFu : (eng_sampled_units(s_ps_hlsl) | dbz_bit);
++        return (vi > 0 && fi > 0) ? 1u : 0u;
++    }
+     if (vi > 0 && fi > 0)
+         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
+                                        layout, layout->stride, rt_fmt, rt_count);
+@@ -4083,6 +4098,71 @@
          if (!sc[2] || !sc[3]) return;
      }
  
@@ -81,9 +133,46 @@
      rsx_vertex_layout_plan layout;
      eng_vertex_layout(&layout);
      dc_fetch(&layout, rebuild, prim);
+@@ -4769,6 +4849,36 @@
+     return &g.rsx;
+ }
+ 
++int rsx_draw_engine_translate(rsx_engine_translation* out)
++{
++    memset(out, 0, sizeof *out);
++    if (!g.ready) return -1;
++    eng_vertex_layout(&out->layout);
++    rsx_draw_engine_decode_render_state(&g.rsx, &out->rs);
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE) out->rs.color_mask = 0;
++    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
++    out->rt_count = eng_current_target_set(targets);
++    if (!out->rt_count) return -1;
++    out->rt_fmt = eng_surface_format(sf.color_format);
++    int fixed = 1;
++    u32 tex_used = 0;
++    u64 fp_hash = 0;
++    s_translate.on = 1;
++    const u32 ok = eng_pipeline_get(&out->layout, &out->rs, out->rt_fmt, out->rt_count,
++                                    &fixed, &tex_used, &fp_hash);
++    s_translate.on = 0;
++    if (!ok) return -1;
++    out->vs_hlsl = s_vs_hlsl;
++    out->ps_hlsl = s_ps_hlsl;
++    out->key = s_translate.key;
++    out->fixed = s_translate.fixed;
++    out->fp_nconst = s_translate.nconst;
++    out->tex_used = s_translate.tex_used;
++    return 0;
++}
++
+ u32 rsx_draw_engine_readback_center(void)
+ {
+     if (!g.ready || !g.be->readback) return 0;
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -359,6 +359,25 @@
+@@ -359,6 +359,46 @@
  /* Register the backend the engine drives. Passing NULL unregisters it. */
  void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
  
@@ -105,6 +194,27 @@
 +    u32 depth_bits;                  /* 16 or 24: what bias_units counts in */
 +} rsx_engine_native_draw;
 +extern int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
++
++/* The program pair the engine would build for the current state, generated
++ * exactly as for a new pipeline (decompiled, then the state-dependent
++ * rewrites: MSAA position grid, texture-format masks, sRGB, alpha test, ...)
++ * but with nothing created or cached: for a port's own material system
++ * (local patch). The HLSL stays valid until the next call or engine
++ * pipeline; `key` is the engine's pipeline identity for this state. Walker
++ * thread. 0 on success. */
++typedef struct rsx_engine_translation {
++    const char* vs_hlsl;
++    const char* ps_hlsl;
++    u64 key;
++    int fixed;                       /* the built-in pair (no guest programs) */
++    u32 fp_nconst;                   /* fragment constants the program buffers */
++    u32 tex_used;                    /* texture units the pair samples */
++    rsx_vertex_layout_plan layout;   /* the input layout the vertex program reads */
++    rsx_be_render_state rs;
++    rsx_be_format rt_fmt;
++    u32 rt_count;
++} rsx_engine_translation;
++int rsx_draw_engine_translate(rsx_engine_translation* out);
 +
  /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
   * "dispatch" (or the backend asked for it by default) and a backend has been
