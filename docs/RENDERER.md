@@ -191,6 +191,33 @@ closed by the backend before it records anything else (VK_NATIVE_CLOSE in
 every recording function): little change on the RSX thread, less GPU
 work.
 
+## The world pass: the native material system (started 2026-12-11)
+
+Census (`HDFURY_NATIVE=census`): the main scene is ~410 draws a frame in
+194 material classes (67 vertex programs, 96 fragment programs), a long
+tail (top class 10%, top 16 about 54%), nearly all Edge draws, nearly all
+enabling six texture units. So a general material path, not hand-written
+shaders: the user chose to build the native material system (translation,
+textures, the Edge light term in the shader) before world draws go native.
+
+Translation (`HDFURY_NATIVE=materials`, patch 0042
+`rsx_draw_engine_translate`): the engine's translator -- decompilers plus
+the state-dependent rewrites -- is reused as a library, once per material,
+with nothing created on the engine side. A race: 1,167 material identities,
+every one translated and compiled to SPIR-V. Identity: the material at
+submission (R+0xC4/0xCC), the pass's targets, the segment's vertex layout
+and mode bit; under it the class still changed in 6.7% of re-checks
+(vertex-program variants, render state; never fragment programs or texture
+formats). Plan: identity at submission, a cheap per-draw check of the
+render-state registers and the active vertex program (an upload counter),
+variants per identity.
+
+Next pieces: native pipelines in the translator's binding layout (set 0:
+the two constant buffers, textures at 16+N, samplers at 48+N); textures
+decoded once from the game's texture records; resident multi-attribute
+meshes with the Edge light term computed in the vertex shader; then the
+first world draws, checked with compare mode on the colour target.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass
