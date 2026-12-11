@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -97,10 +98,10 @@ extern "C" volatile uint32_t g_gcm_begin_end_ea;
 extern "C" void (*volatile g_rsx_draw_observer)(const void* sf);
 extern "C" unsigned cellGcm_flip_request_count(void);
 namespace {
-struct Range { uint32_t lo, hi, site; };
+/* Registered command ranges: lo -> (hi, site). Command memory is reused
+ * frame after frame, so a new range replaces every older one it overlaps. */
 std::mutex g_rmu;
-Range g_ranges[1024];
-unsigned g_rnext;
+std::map<uint32_t, std::pair<uint32_t, uint32_t>> g_ranges;
 struct Surf {
     uint32_t color_format, depth_format, raster_type, clip_x, clip_y, clip_w, clip_h;
     uint32_t color_offset[4], color_pitch[4], color_location[4], color_target;
@@ -113,11 +114,10 @@ unsigned g_frame_flip = ~0u;
 uint32_t site_of(uint32_t ea)
 {
     std::lock_guard<std::mutex> l(g_rmu);
-    for (unsigned k = 0; k < 1024; k++) {
-        const Range& r = g_ranges[(g_rnext - 1 - k) & 1023];
-        if (r.hi && ea >= r.lo && ea < r.hi) return r.site;
-    }
-    return 0;
+    auto it = g_ranges.upper_bound(ea);
+    if (it == g_ranges.begin()) return 0;
+    --it;
+    return ea < it->second.first ? it->second.second : 0;
 }
 
 void on_draw(const void* p)
@@ -157,7 +157,13 @@ extern "C" void hdfury_framemap_rcs_range(uint32_t lo, uint32_t hi, uint32_t sit
 {
     if (!hdfury_framemap_on() || hi <= lo) return;
     std::lock_guard<std::mutex> l(g_rmu);
-    g_ranges[g_rnext++ & 1023] = { lo, hi, site };
+    auto it = g_ranges.lower_bound(lo);
+    if (it != g_ranges.begin()) {   /* one starting below lo may reach into it */
+        auto p = std::prev(it);
+        if (p->second.first > lo) it = p;
+    }
+    while (it != g_ranges.end() && it->first < hi) it = g_ranges.erase(it);
+    g_ranges[lo] = { hi, site };
 }
 
 /* live_rcs.cpp: a stream begins (ctx at the entry of 0x3A8190). */
@@ -194,11 +200,25 @@ extern "C" void hdfury_framemap_rcs_end(unsigned ops)
 }
 
 /* edge_submit.cpp: the Edge builder was called. */
-extern "C" void hdfury_framemap_edge_call(void)
+uint32_t gcm_cur(uint32_t c);
+namespace { thread_local uint32_t t_edge_before, t_edge_lr, t_edge_R; }
+/* edge_submit.cpp: the Edge builder (R in r3) begins (done 0) or returns
+ * (done 1). Called from the PPU, not an RCS stream, its commands go to R's
+ * gcm context (R+0x154): registered as its caller's, like the draw writers. */
+extern "C" void hdfury_framemap_edge_call(ppu_context* ctx, int done)
 {
     if (!hdfury_framemap_on() || t_in_rcs) return;
-    std::lock_guard<std::mutex> l(g_mu);
-    g_edge_outside++;
+    const uint32_t R = done ? t_edge_R : (uint32_t)ctx->gpr[3];
+    if (!done) {
+        t_edge_R = R;
+        t_edge_lr = (uint32_t)ctx->lr;
+        t_edge_before = R && R < 0xF0000000u ? gcm_cur(rd32(R + 0x154)) : 0;
+        std::lock_guard<std::mutex> l(g_mu);
+        g_edge_outside++;
+        return;
+    }
+    const uint32_t after = t_edge_before ? gcm_cur(rd32(R + 0x154)) : 0;
+    if (after > t_edge_before) hdfury_framemap_rcs_range(t_edge_before, after, t_edge_lr);
 }
 
 /* The game's own draw writers, owned here only to count them by caller
@@ -216,12 +236,26 @@ void count_call(uint32_t fn, ppu_context* ctx)
     g_direct_by[{ fn, (uint32_t)ctx->lr }]++;
 }
 }  // namespace
-#define FM_COUNT(ADDR)                                       \
-    void func_##ADDR##_lifted(ppu_context* ctx);             \
-    void (func_##ADDR)(ppu_context* ctx)                     \
-    {                                                        \
-        count_call(0x##ADDR##u, ctx);                        \
-        func_##ADDR##_lifted(ctx);                           \
+/* r3 is the gcm context (begin, end, current at +8): the commands the call
+ * wrote are [current before, current after), registered as the caller's. */
+uint32_t gcm_cur(uint32_t c)
+{
+    if (!c || c >= 0xF0000000u) return 0;
+    const uint32_t b = rd32(c), e = rd32(c + 4), cur = rd32(c + 8);
+    return b <= cur && cur <= e && e - b < (64u << 20) ? cur : 0;
+}
+#define FM_COUNT(ADDR)                                                           \
+    void func_##ADDR##_lifted(ppu_context* ctx);                                 \
+    void (func_##ADDR)(ppu_context* ctx)                                         \
+    {                                                                            \
+        if (!hdfury_framemap_on()) { func_##ADDR##_lifted(ctx); return; }        \
+        count_call(0x##ADDR##u, ctx);                                            \
+        const uint32_t c = (uint32_t)ctx->gpr[3], lr = (uint32_t)ctx->lr;        \
+        const uint32_t before = gcm_cur(c);                                      \
+        func_##ADDR##_lifted(ctx);                                               \
+        const uint32_t after = gcm_cur(c);                                       \
+        if (before && after > before && 0x##ADDR##u != 0x460D38u)                \
+            hdfury_framemap_rcs_range(before, after, lr);   /* draws only */      \
     }
 FM_COUNT(00460D38)
 FM_COUNT(00461124)

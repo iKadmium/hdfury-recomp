@@ -76,6 +76,18 @@ colour codes: 3 R5G6B5, 8 A8R8G8B8, 9 B8):
 | 9 | 1280x720 -> 640x360 -> 320x180 -> 160x90, ping-pong | 1-2 each | | post: bloom, auto-exposure average |
 | 10 | display buffer 1280x720 | 47 | PPU | composite and HUD |
 
+The PPU-side draws, attributed the same way (the draw writers and the Edge
+builder called outside RCS register the commands they wrote under their
+caller):
+
+| caller | via | draws into |
+|---|---|---|
+| 0x3A626C | Edge builder (PPU draw dispatch 0x3A620C) | the shadow maps; 195 of ~220 draws of the late main-scene pass (transparents, effects) |
+| 0x4514B0 | indexed draw (0x45147C) | the 640x360 pre-pass, the depth-only draws between the per-ship runs, the post chain's first steps, 44 of 45 draws on the display buffer (HUD) |
+| 0x3A66A0 | indexed draw (0x3A651C) | 18 draws of the late main-scene pass |
+| 0x3D49C | draw arrays | the 320x180 -> 160x90 ping-pong (exposure average) |
+| 0x39D2BC, 0x39C728 | begin/end | the 2x MSAA resolve to 1280x720; one HUD draw |
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass

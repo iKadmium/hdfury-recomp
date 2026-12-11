@@ -437,11 +437,9 @@ void hdfury_edge_submit_check(uint32_t hole, const uint32_t* w, unsigned n, cons
     if (words && tsame) g_v_same++;
 }
 
-extern "C" void hdfury_framemap_edge_call(void);   /* frame_map.cpp */
-void (func_003A6880)(ppu_context* ctx)
+namespace {
+void edge_submit(ppu_context* ctx)
 {
-    g_calls.fetch_add(1, std::memory_order_relaxed);
-    hdfury_framemap_edge_call();
     if (capture_call(ctx)) return;
     if (g_mode < 0) {
         const char* e = getenv("HDFURY_EDGE_SUBMIT");
@@ -460,4 +458,15 @@ void (func_003A6880)(ppu_context* ctx)
     long long l = last.load();
     if (now - l >= 5 && last.compare_exchange_strong(l, now))
         fprintf(stderr, "[edge-submit] native: %llu calls, %llu draws, %llu failed\n", g_native_calls.load(), g_native_jobs.load(), g_native_fail.load());
+}
+}  // namespace
+
+/* frame_map.cpp (HDFURY_FRAMEMAP): the call, and the commands it wrote. */
+extern "C" void hdfury_framemap_edge_call(ppu_context* ctx, int done);
+void (func_003A6880)(ppu_context* ctx)
+{
+    g_calls.fetch_add(1, std::memory_order_relaxed);
+    hdfury_framemap_edge_call(ctx, 0);
+    edge_submit(ctx);
+    hdfury_framemap_edge_call(ctx, 1);
 }
