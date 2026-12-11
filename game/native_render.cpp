@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * The native renderer (docs/RENDERER.md, "Design"), first pass: the shadow
+ * maps. HDFURY_NATIVE=shadow.
+ *
+ * How a draw becomes native:
+ *  - The Edge builder (edge_submit.cpp) writes, before each job's draw, a
+ *    marker -- NO_OPERATION (0x0100) with 'N' << 24 | record -- and files the
+ *    job's identity under that record: where its positions and indices are.
+ *  - The walker's method observer sees the marker with the walker's state
+ *    complete, and arms the record for the next draw.
+ *  - The backend, about to record that draw, calls us (patch 0041) with its
+ *    command buffer, the bound depth target, the vertex constants and the
+ *    viewport/scissor/depth bias the engine set. In a depth-only pass (no
+ *    colour target) we draw the job's resident mesh with our own pipeline,
+ *    and the backend skips its own recording; otherwise we decline.
+ *
+ * The meshes are read once: the job's big-endian positions and indices are
+ * converted into host buffers kept for the run, keyed by their addresses (the
+ * game's model data, which does not move). The shadow pass's vertex program
+ * is p = a * c[466] + c[467]; world = p.x c[256] + p.y c[257] + p.z c[258] +
+ * c[259]; clip = world.x c[260] + world.y c[261] + world.z c[262] + c[263]
+ * (rsx output position); here that is one 4x4 matrix built per draw on the
+ * CPU, then the engine's clip-space adjustment (vp_posscale/vp_posoffset).
+ */
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include <vulkan/vulkan.h>
+
+#include "ppu_recomp.h"
+#include "rsx_dispatch.h"
+#include "rsx_draw_engine.h"
+#include "rsx_shader_spirv.h"
+#include "rsx_vulkan_backend.h"
+
+extern uint8_t* vm_base;
+extern "C" uint32_t cellGcm_io_to_ea(uint32_t io);                                     /* patch 0040 */
+extern "C" const rsx_dispatch* rsx_draw_engine_state(void);                           /* patch 0040 */
+extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint32_t v); /* patch 0039 */
+
+namespace {
+uint32_t rd32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+uint16_t rd16(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint16_t)(p[0] << 8 | p[1]); }
+
+int g_mode = -1;   /* 0 off, 1 shadow */
+
+/* ---- records: a job's identity, filed by the Edge builder ---------------- */
+struct Record { uint32_t pos_ea, pos_fmt, idx_ea, nidx; };
+constexpr uint32_t kRecords = 1u << 16;
+Record g_rec[kRecords];
+std::atomic<uint32_t> g_rec_next{1};
+
+/* ---- the marker, seen by the walker -------------------------------------- */
+constexpr uint32_t kMarkerTag = 0x4E000000u;   /* 'N' */
+void (*g_prev_mobs)(uint32_t, uint32_t, uint32_t);
+uint32_t g_armed;   /* record for the next draw (walker thread) */
+void on_method(uint32_t ea, uint32_t m, uint32_t v)
+{
+    if (g_prev_mobs) g_prev_mobs(ea, m, v);
+    if ((m & 0x1FFFCu) == 0x0100u && (v & 0xFF000000u) == kMarkerTag) g_armed = v & 0xFFFFFFu;
+    else if ((m & 0x1FFFCu) == 0x1808u && v == 0) { /* the draw's end: the hook ran already */ }
+}
+
+/* ---- Vulkan -------------------------------------------------------------- */
+struct Vk {
+    bool ready = false, failed = false;
+    VkDevice dev = VK_NULL_HANDLE;
+    PFN_vkCreateShaderModule CreateShaderModule;
+    PFN_vkCreatePipelineLayout CreatePipelineLayout;
+    PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
+    PFN_vkCreateRenderPass CreateRenderPass;
+    PFN_vkCreateFramebuffer CreateFramebuffer;
+    PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
+    PFN_vkCmdEndRenderPass CmdEndRenderPass;
+    PFN_vkCmdBindPipeline CmdBindPipeline;
+    PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
+    PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
+    PFN_vkCmdPushConstants CmdPushConstants;
+    PFN_vkCmdDrawIndexed CmdDrawIndexed;
+    PFN_vkCmdSetViewport CmdSetViewport;
+    PFN_vkCmdSetScissor CmdSetScissor;
+    PFN_vkCmdSetDepthBias CmdSetDepthBias;
+    /* compare mode */
+    PFN_vkCreateImage CreateImage;
+    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
+    PFN_vkAllocateMemory AllocateMemory;
+    PFN_vkBindImageMemory BindImageMemory;
+    PFN_vkCreateImageView CreateImageView;
+    PFN_vkCmdCopyImage CmdCopyImage;
+    PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
+    PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+    VkPhysicalDeviceMemoryProperties memprops{};
+    VkShaderModule vs = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    std::map<VkFormat, VkRenderPass> passes;
+    std::map<VkImageView, VkFramebuffer> fbs;
+    std::map<uint64_t, VkPipeline> pipes;
+} g_vk;
+
+const char* kShadowVS =
+    "struct VSIn { float3 p : ATTR0; };\n"
+    /* a cbuffer: glslang ignores vk::push_constant on a plain struct variable */
+    "[[vk::push_constant]] cbuffer PC { float4 r0; float4 r1; float4 r2; float4 r3; float4 ps; float4 po; };\n"
+    "float4 main(VSIn i) : SV_Position {\n"
+    "    float4 a = float4(i.p, 1.0);\n"
+    "    float4 c = float4(dot(r0, a), dot(r1, a), dot(r2, a), dot(r3, a));\n"
+    "    return float4(c.xyz * ps.xyz + c.w * po.xyz, c.w);\n"
+    "}\n";
+
+bool vk_init(const rsx_vk_native_ctx* c)
+{
+    if (g_vk.ready || g_vk.failed) return g_vk.ready;
+    g_vk.failed = true;
+    auto gdpa = (PFN_vkGetDeviceProcAddr)c->get_instance_proc(c->instance, "vkGetDeviceProcAddr");
+    if (!gdpa) return false;
+    g_vk.dev = c->device;
+#define LOAD(n) g_vk.n = (PFN_vk##n)gdpa(c->device, "vk" #n); if (!g_vk.n) { fprintf(stderr, "[native] no vk" #n "\n"); return false; }
+    LOAD(CreateShaderModule) LOAD(CreatePipelineLayout) LOAD(CreateGraphicsPipelines) LOAD(CreateRenderPass)
+    LOAD(CreateFramebuffer) LOAD(CmdBeginRenderPass) LOAD(CmdEndRenderPass) LOAD(CmdBindPipeline)
+    LOAD(CmdBindVertexBuffers) LOAD(CmdBindIndexBuffer) LOAD(CmdPushConstants) LOAD(CmdDrawIndexed)
+    LOAD(CmdSetViewport) LOAD(CmdSetScissor) LOAD(CmdSetDepthBias)
+    LOAD(CreateImage) LOAD(GetImageMemoryRequirements) LOAD(AllocateMemory) LOAD(BindImageMemory)
+    LOAD(CreateImageView) LOAD(CmdCopyImage) LOAD(CmdCopyImageToBuffer) LOAD(CmdPipelineBarrier)
+#undef LOAD
+    if (auto gpmp = (PFN_vkGetPhysicalDeviceMemoryProperties)c->get_instance_proc(c->instance, "vkGetPhysicalDeviceMemoryProperties"))
+        gpmp(c->phys, &g_vk.memprops);
+    std::vector<uint32_t> spv(16384);
+    uint32_t n = 0;
+    char log[512] = "";
+    if (rsx_hlsl_to_spirv(kShadowVS, RSX_SHADER_STAGE_VERTEX, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log) != 0) {
+        fprintf(stderr, "[native] shadow vertex shader did not compile: %s\n", log);
+        return false;
+    }
+    if (const char* dump = getenv("HDFURY_NATIVE_SPV")) {   /* diagnostics: the compiled shader */
+        if (FILE* f = fopen(dump, "wb")) { fwrite(spv.data(), 4, n, f); fclose(f); }
+    }
+    VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    smi.codeSize = n * 4; smi.pCode = spv.data();
+    if (g_vk.CreateShaderModule(g_vk.dev, &smi, nullptr, &g_vk.vs) != VK_SUCCESS) return false;
+    VkPushConstantRange pcr{ VK_SHADER_STAGE_VERTEX_BIT, 0, 96 };
+    VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
+    if (g_vk.CreatePipelineLayout(g_vk.dev, &pli, nullptr, &g_vk.layout) != VK_SUCCESS) return false;
+    g_vk.failed = false; g_vk.ready = true;
+    fprintf(stderr, "[native] shadow maps: native\n");
+    return true;
+}
+
+VkRenderPass depth_pass(VkFormat f)
+{
+    auto it = g_vk.passes.find(f);
+    if (it != g_vk.passes.end()) return it->second;
+    VkAttachmentDescription a{};
+    a.format = f; a.samples = VK_SAMPLE_COUNT_1_BIT;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    a.initialLayout = VK_IMAGE_LAYOUT_GENERAL; a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference ref{ 0, VK_IMAGE_LAYOUT_GENERAL };
+    VkSubpassDescription sp{};
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.pDepthStencilAttachment = &ref;
+    VkRenderPassCreateInfo rpi{ VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    rpi.attachmentCount = 1; rpi.pAttachments = &a; rpi.subpassCount = 1; rpi.pSubpasses = &sp;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (g_vk.CreateRenderPass(g_vk.dev, &rpi, nullptr, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
+    g_vk.passes[f] = rp;
+    return rp;
+}
+
+VkFramebuffer framebuffer(VkRenderPass rp, VkImageView view, uint32_t w, uint32_t h)
+{
+    auto it = g_vk.fbs.find(view);
+    if (it != g_vk.fbs.end()) return it->second;
+    VkFramebufferCreateInfo fi{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fi.renderPass = rp; fi.attachmentCount = 1; fi.pAttachments = &view; fi.width = w; fi.height = h; fi.layers = 1;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (g_vk.CreateFramebuffer(g_vk.dev, &fi, nullptr, &fb) != VK_SUCCESS) fb = VK_NULL_HANDLE;
+    g_vk.fbs[view] = fb;
+    return fb;
+}
+
+VkPipeline pipeline(VkRenderPass rp, const rsx_be_render_state& rs)
+{
+    const VkCullModeFlags cull = !rs.cull_enable ? VK_CULL_MODE_NONE
+        : (rs.cull_face == 0x0404u || rs.cull_face == 0x0408u) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
+    const VkFrontFace front = rs.front_face == 0x0901u ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    const VkCompareOp cmp = (rs.depth_func >= 0x0200u && rs.depth_func <= 0x0206u) ? (VkCompareOp)(rs.depth_func - 0x0200u)
+                                                                                 : VK_COMPARE_OP_ALWAYS;
+    const bool test = rs.depth_test != 0, write = rs.depth_test && rs.depth_write;
+    const uint64_t key = (uint64_t)(uintptr_t)rp << 16 ^ (uint64_t)cull << 12 ^ (uint64_t)front << 10 ^
+                         (uint64_t)cmp << 4 ^ (uint64_t)test << 1 ^ (uint64_t)write;
+    auto it = g_vk.pipes.find(key);
+    if (it != g_vk.pipes.end()) return it->second;
+    VkPipelineShaderStageCreateInfo st{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+    st.stage = VK_SHADER_STAGE_VERTEX_BIT; st.module = g_vk.vs; st.pName = "main";
+    VkVertexInputBindingDescription vb{ 0, 12, VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputAttributeDescription va{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 };
+    VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &vb;
+    vi.vertexAttributeDescriptionCount = 1; vi.pVertexAttributeDescriptions = &va;
+    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vp.viewportCount = 1; vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo ras{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    ras.polygonMode = VK_POLYGON_MODE_FILL; ras.cullMode = cull; ras.frontFace = front;
+    ras.depthBiasEnable = VK_TRUE; ras.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    ds.depthTestEnable = test; ds.depthWriteEnable = write; ds.depthCompareOp = cmp;
+    VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    const VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS };
+    VkPipelineDynamicStateCreateInfo dy{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dy.dynamicStateCount = 3; dy.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gi{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    gi.stageCount = 1; gi.pStages = &st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia;
+    gi.pViewportState = &vp; gi.pRasterizationState = &ras; gi.pMultisampleState = &ms;
+    gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy;
+    gi.layout = g_vk.layout; gi.renderPass = rp;
+    VkPipeline p = VK_NULL_HANDLE;
+    if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    g_vk.pipes[key] = p;
+    return p;
+}
+
+/* ---- resident meshes ------------------------------------------------------- */
+struct Mesh { VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE; uint32_t nidx = 0; bool ok = false; };
+std::unordered_map<uint64_t, Mesh> g_meshes;
+unsigned long long g_mesh_bytes;
+
+const Mesh* mesh_for(const Record& r)
+{
+    const uint64_t key = (uint64_t)r.pos_ea << 32 | r.idx_ea;
+    auto it = g_meshes.find(key);
+    if (it != g_meshes.end()) return it->second.ok ? &it->second : nullptr;
+    Mesh& m = g_meshes[key];
+    const uint32_t type = r.pos_fmt & 0xF, size = (r.pos_fmt >> 4) & 0xF, stride = (r.pos_fmt >> 8) & 0xFF;
+    if (size < 3 || !stride || (type != 5 && type != 2) || !r.nidx) return nullptr;
+    uint32_t maxi = 0;
+    for (uint32_t i = 0; i < r.nidx; i++) { const uint32_t x = rd16(r.idx_ea + 2 * i); if (x > maxi) maxi = x; }
+    const uint32_t nv = maxi + 1;
+    VkDeviceMemory mem; void* p = nullptr;
+    if (rsx_vk_native_host_buffer((unsigned long long)nv * 12, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &m.vb, &mem, &p)) return nullptr;
+    float* v = (float*)p;
+    for (uint32_t i = 0; i < nv; i++) {
+        const uint32_t e = r.pos_ea + i * stride;
+        for (int k = 0; k < 3; k++) {
+            if (type == 5) v[3 * i + k] = (float)(int16_t)rd16(e + 2 * k);
+            else { const uint32_t u = rd32(e + 4 * k); float f; memcpy(&f, &u, 4); v[3 * i + k] = f; }
+        }
+    }
+    if (rsx_vk_native_host_buffer((unsigned long long)r.nidx * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &m.ib, &mem, &p)) return nullptr;
+    uint16_t* ix = (uint16_t*)p;
+    for (uint32_t i = 0; i < r.nidx; i++) ix[i] = rd16(r.idx_ea + 2 * i);
+    m.nidx = r.nidx; m.ok = true;
+    g_mesh_bytes += (unsigned long long)nv * 12 + r.nidx * 2;
+    return &m;
+}
+
+/* ---- compare mode (HDFURY_NATIVE=compare) -----------------------------------
+ * The engine keeps drawing into the real target; native draws go into a
+ * mirror image, which starts as a copy of the target at the pass's first
+ * native draw. When the pass moves to another target both are copied to
+ * host memory, and a few frames later (the GPU done with them) compared. */
+extern "C" unsigned cellGcm_flip_request_count(void);
+struct Mirror { VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+std::map<VkImageView, Mirror> g_mirrors;
+VkImageView g_cmp_view = VK_NULL_HANDLE;   /* the real target being compared now */
+VkImage g_cmp_img = VK_NULL_HANDLE;
+VkFormat g_cmp_fmt;
+uint32_t g_cmp_w, g_cmp_h, g_cmp_draws;
+struct Pending { void *a, *b; uint32_t w, h, draws; unsigned due; };
+std::vector<Pending> g_pending;
+std::chrono::steady_clock::time_point g_cmp_next;
+
+bool has_stencil(VkFormat f) { return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT; }
+
+void barrier_all(VkCommandBuffer cb)
+{
+    VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    g_vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+const Mirror* mirror_for(const rsx_vk_native_ctx* c)
+{
+    Mirror& m = g_mirrors[c->depth_view];
+    if (m.view) return &m;
+    VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ii.imageType = VK_IMAGE_TYPE_2D; ii.format = c->depth_format; ii.extent = { c->depth_w, c->depth_h, 1 };
+    ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (g_vk.CreateImage(g_vk.dev, &ii, nullptr, &m.img) != VK_SUCCESS) return nullptr;
+    VkMemoryRequirements req;
+    g_vk.GetImageMemoryRequirements(g_vk.dev, m.img, &req);
+    uint32_t type = ~0u;
+    for (uint32_t i = 0; i < g_vk.memprops.memoryTypeCount; i++)
+        if ((req.memoryTypeBits & (1u << i)) && (g_vk.memprops.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
+    if (type == ~0u) return nullptr;
+    VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = req.size; mai.memoryTypeIndex = type;
+    VkDeviceMemory mem;
+    if (g_vk.AllocateMemory(g_vk.dev, &mai, nullptr, &mem) != VK_SUCCESS || g_vk.BindImageMemory(g_vk.dev, m.img, mem, 0) != VK_SUCCESS) return nullptr;
+    VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vi.image = m.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = c->depth_format;
+    vi.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+    if (g_vk.CreateImageView(g_vk.dev, &vi, nullptr, &m.view) != VK_SUCCESS) { m.view = VK_NULL_HANDLE; return nullptr; }
+    VkImageMemoryBarrier ib{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; ib.image = m.img;
+    ib.subresourceRange = { (VkImageAspectFlags)(VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(c->depth_format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)), 0, 1, 0, 1 };
+    g_vk.CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+    return &m;
+}
+
+/* The compared pass has ended: both images to host memory. */
+void compare_end(VkCommandBuffer cb)
+{
+    const Mirror& m = g_mirrors[g_cmp_view];
+    void *pa = nullptr, *pb = nullptr;
+    VkBuffer ba, bb; VkDeviceMemory ma, mb;
+    const unsigned long long bytes = (unsigned long long)g_cmp_w * g_cmp_h * 4;
+    if (g_cmp_fmt == VK_FORMAT_D32_SFLOAT || g_cmp_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        if (!rsx_vk_native_host_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ba, &ma, &pa) &&
+            !rsx_vk_native_host_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &bb, &mb, &pb)) {
+            barrier_all(cb);
+            VkBufferImageCopy r{};
+            r.imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
+            r.imageExtent = { g_cmp_w, g_cmp_h, 1 };
+            g_vk.CmdCopyImageToBuffer(cb, g_cmp_img, VK_IMAGE_LAYOUT_GENERAL, ba, 1, &r);
+            g_vk.CmdCopyImageToBuffer(cb, m.img, VK_IMAGE_LAYOUT_GENERAL, bb, 1, &r);
+            barrier_all(cb);
+            g_pending.push_back({ pa, pb, g_cmp_w, g_cmp_h, g_cmp_draws, cellGcm_flip_request_count() + 6 });
+        }
+    }
+    g_cmp_view = VK_NULL_HANDLE;
+}
+
+void compare_check()
+{
+    const unsigned flip = cellGcm_flip_request_count();
+    for (size_t k = 0; k < g_pending.size();) {
+        Pending& p = g_pending[k];
+        if ((int)(flip - p.due) < 0) { k++; continue; }
+        const float* a = (const float*)p.a; const float* b = (const float*)p.b;
+        const size_t n = (size_t)p.w * p.h;
+        size_t d5 = 0, d3 = 0; double mx = 0;
+        for (size_t i = 0; i < n; i++) {
+            const double d = std::fabs((double)a[i] - b[i]);
+            if (d > 1e-5) d5++;
+            if (d > 1e-3) d3++;
+            if (d > mx) mx = d;
+        }
+        fprintf(stderr, "[native] compare %ux%u shadow map, %u native draws: max depth diff %.3g; texels off by >1e-5: %zu (%.3f%%), >1e-3: %zu\n",
+                p.w, p.h, p.draws, mx, d5, 100.0 * d5 / n, d3);
+        g_pending.erase(g_pending.begin() + k);   /* the buffers are leaked: diagnostic, a few a minute */
+    }
+}
+
+/* ---- the draw -------------------------------------------------------------- */
+std::atomic<unsigned long long> g_native_draws{0}, g_declined{0};
+unsigned long long g_offered, g_armed_draws, g_not_depth_only, g_no_mesh;
+void report()
+{
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) return;
+    last = now;
+    fprintf(stderr, "[native] draws offered %llu, with a record %llu: native %llu; declined: not depth-only %llu, "
+            "no mesh %llu, other %llu; %zu meshes resident (%.1f MB)\n",
+            g_offered, g_armed_draws, g_native_draws.load(), g_not_depth_only, g_no_mesh,
+            g_declined.load() - g_not_depth_only - g_no_mesh, g_meshes.size(), g_mesh_bytes / 1048576.0);
+}
+
+const float* vc(const rsx_vk_native_ctx* c, int i) { return (const float*)(c->vs_constants + 16 * i); }
+
+int native_draw(const rsx_vk_native_ctx* c)
+{
+    const uint32_t id = g_armed;
+    g_armed = 0;
+    g_offered++;
+    report();
+    const bool cmp = g_mode == 2;
+    if (cmp && g_vk.ready) {
+        compare_check();
+        if (g_cmp_view && c->depth_view != g_cmp_view) compare_end(c->cmd);
+    }
+    if (!id || !g_mode) return 0;
+    g_armed_draws++;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    if (rsx_dsp_reg(w, 0x0220) != 0 || c->topology != RSX_TOPOLOGY_TRIANGLES) { g_declined++; g_not_depth_only++; return 0; }   /* depth-only passes */
+    if (!vk_init(c)) return 0;
+    const Record r = g_rec[id & (kRecords - 1)];
+    const Mesh* m = mesh_for(r);
+    if (!m) { g_declined++; g_no_mesh++; return 0; }
+
+    /* Where to draw: the real target, or in compare mode its mirror (and the
+     * engine draws the real one as well). */
+    VkImageView target = c->depth_view;
+    if (cmp) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!g_cmp_view) {
+            if (now < g_cmp_next) return 0;
+            const Mirror* mi = mirror_for(c);
+            if (!mi) return 0;
+            barrier_all(c->cmd);
+            VkImageCopy ic{};
+            const VkImageAspectFlags asp = VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(c->depth_format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+            ic.srcSubresource = { asp, 0, 0, 1 }; ic.dstSubresource = { asp, 0, 0, 1 };
+            ic.extent = { c->depth_w, c->depth_h, 1 };
+            g_vk.CmdCopyImage(c->cmd, c->depth_image, VK_IMAGE_LAYOUT_GENERAL, mi->img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+            barrier_all(c->cmd);
+            g_cmp_view = c->depth_view; g_cmp_img = c->depth_image; g_cmp_fmt = c->depth_format;
+            g_cmp_w = c->depth_w; g_cmp_h = c->depth_h; g_cmp_draws = 0;
+            g_cmp_next = now + std::chrono::seconds(2);
+        } else if (g_cmp_view != c->depth_view) {
+            return 0;
+        }
+        target = g_mirrors[c->depth_view].view;
+        g_cmp_draws++;
+    }
+    rsx_be_render_state rs;
+    rsx_draw_engine_decode_render_state(w, &rs);
+    VkRenderPass rp = depth_pass(c->depth_format);
+    VkFramebuffer fb = rp ? framebuffer(rp, target, c->depth_w, c->depth_h) : VK_NULL_HANDLE;
+    VkPipeline pipe = rp ? pipeline(rp, rs) : VK_NULL_HANDLE;
+    if (!fb || !pipe) { g_declined++; return 0; }
+
+    /* clip = P (W (S a + o) + t) + c263, folded: M = P W S, last column P (W o + t) + c263 */
+    double S[3], o[3], W[3][4], P[4][4];
+    for (int k = 0; k < 3; k++) { S[k] = vc(c, 466)[k]; o[k] = vc(c, 467)[k]; }
+    for (int col = 0; col < 4; col++) for (int row = 0; row < 3; row++) W[row][col] = vc(c, 256 + col)[row];
+    for (int col = 0; col < 4; col++) for (int row = 0; row < 4; row++) P[row][col] = vc(c, 260 + col)[row];
+    double world_t[3];
+    for (int row = 0; row < 3; row++) world_t[row] = W[row][0] * o[0] + W[row][1] * o[1] + W[row][2] * o[2] + W[row][3];
+    float pc[24];
+    for (int row = 0; row < 4; row++) {
+        for (int k = 0; k < 3; k++) {
+            double s = 0;
+            for (int j = 0; j < 3; j++) s += P[row][j] * W[j][k];
+            pc[4 * row + k] = (float)(s * S[k]);
+        }
+        double t = P[row][3];
+        for (int j = 0; j < 3; j++) t += P[row][j] * world_t[j];
+        pc[4 * row + 3] = (float)t;
+    }
+    memcpy(pc + 16, vc(c, 512), 16);   /* vp_posscale */
+    memcpy(pc + 20, vc(c, 513), 16);   /* vp_posoffset */
+
+    VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { c->depth_w, c->depth_h } };
+    g_vk.CmdBeginRenderPass(c->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    g_vk.CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    g_vk.CmdSetViewport(c->cmd, 0, 1, &c->viewport);
+    VkRect2D sc = c->scissor;
+    if (sc.offset.x + sc.extent.width > c->depth_w) sc.extent.width = c->depth_w > (uint32_t)sc.offset.x ? c->depth_w - sc.offset.x : 0;
+    if (sc.offset.y + sc.extent.height > c->depth_h) sc.extent.height = c->depth_h > (uint32_t)sc.offset.y ? c->depth_h - sc.offset.y : 0;
+    g_vk.CmdSetScissor(c->cmd, 0, 1, &sc);
+    g_vk.CmdSetDepthBias(c->cmd, c->depth_bias[0], 0.0f, c->depth_bias[1]);
+    g_vk.CmdPushConstants(c->cmd, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 96, pc);
+    const VkDeviceSize zero = 0;
+    g_vk.CmdBindVertexBuffers(c->cmd, 0, 1, &m->vb, &zero);
+    g_vk.CmdBindIndexBuffer(c->cmd, m->ib, 0, VK_INDEX_TYPE_UINT16);
+    g_vk.CmdDrawIndexed(c->cmd, m->nidx, 1, 0, 0, 0);
+    g_vk.CmdEndRenderPass(c->cmd);
+    const unsigned long long n = ++g_native_draws;
+    if (n % 20000 == 0)
+        fprintf(stderr, "[native] %llu shadow draws native, %llu declined; %zu meshes resident (%.1f MB)\n",
+                n, g_declined.load(), g_meshes.size(), g_mesh_bytes / 1048576.0);
+    return cmp ? 0 : 1;   /* compare: the engine draws the real target too */
+}
+}  // namespace
+
+extern "C" int hdfury_native_on(void)
+{
+    if (g_mode < 0) {
+        const char* e = getenv("HDFURY_NATIVE");
+        g_mode = !e ? 0 : !strcmp(e, "shadow") ? 1 : !strcmp(e, "compare") ? 2 : 0;
+        if (g_mode) {
+            g_prev_mobs = g_gcm_method_observer;
+            g_gcm_method_observer = on_method;
+            g_rsx_vk_native_draw = native_draw;
+            fprintf(stderr, "[native] HDFURY_NATIVE=shadow: shadow-map draws rendered natively\n");
+        }
+    }
+    return g_mode;
+}
+
+/* edge_submit.cpp: a job's identity; returns the marker word to write before
+ * its draw (0: none). pos_io / idx_io are the RSX offsets the draw uses (main
+ * memory), pos_fmt the 0x1740 word of the position attribute. */
+extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx)
+{
+    if (!hdfury_native_on()) return 0;
+    const uint32_t id = g_rec_next.fetch_add(1) & 0xFFFFFFu;
+    if (!id) return 0;
+    Record& r = g_rec[id & (kRecords - 1)];
+    r.pos_ea = cellGcm_io_to_ea(pos_io); r.pos_fmt = pos_fmt; r.idx_ea = cellGcm_io_to_ea(idx_io); r.nidx = nidx;
+    if (!r.pos_ea || !r.idx_ea) return 0;
+    return kMarkerTag | id;
+}

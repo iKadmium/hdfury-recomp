@@ -41,6 +41,8 @@
 #include "edge_light.h"
 
 void func_003A6880_lifted(ppu_context* ctx);
+/* native_render.cpp: a job's identity; the marker word to write before its draw, or 0 */
+extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx);
 
 namespace {
 constexpr uint32_t kQueue[2] = { 0x00DBDD00u, 0x00DCDD00u };   /* EdgeGeom workload data */
@@ -318,6 +320,19 @@ void build_native(ppu_context* ctx, const Call& c)
         }
         hole_words(c, H, o);
         if (!o.n) { g_native_fail++; continue; }
+        {   /* native_render.cpp (HDFURY_NATIVE): the job's identity, and a marker before its draw */
+            uint32_t pos_io = 0, pos_fmt = 0;
+            for (unsigned b = 0; b < c.nbound; b++)
+                if (c.bound[b].slot == 0 && !c.bound[b].edge) pos_io = base + c.bound[b].off;
+            for (unsigned i = 0; i < c.nfmt; i++)
+                if (c.fmt_slot[i] == 0) pos_fmt = c.fmt_word[i];
+            const uint32_t mark = pos_io && pos_fmt ? hdfury_native_record(pos_io, pos_fmt, rd32(H + 0x74), rd16(H + 0xA)) : 0;
+            if (mark) {
+                const uint32_t q = reserve(ctx, c.gcm, 2);
+                if (!q) { g_native_fail++; return; }
+                wr32(q, (1u << 18) | 0x0100u); wr32(q + 4, mark);
+            }
+        }
         const uint32_t p = reserve(ctx, c.gcm, o.n);
         if (!p) { g_native_fail++; return; }
         for (unsigned i = 0; i < o.n; i++) wr32(p + 4 * i, o.w[i]);

@@ -161,6 +161,32 @@ taken over. The emulated path keeps every other pass and is the reference.
   and frame rate become settings of our own renderer; shaders compile at
   install, meshes and textures at load.
 
+## First native pass: the shadow maps (2026-12-11)
+
+`HDFURY_NATIVE=shadow` (game/native_render.cpp, backend hook patch 0041):
+the Edge builder files each job's identity (its positions' and indices'
+addresses) and writes a marker (NO_OPERATION, 'N' << 24 | record) before the
+job's draw; the walker's method observer arms the record; the backend, about
+to record that draw, calls the native renderer with its command buffer, the
+depth target, the vertex constants and the engine's viewport/scissor/depth
+bias. In a depth-only pass (no colour target) the native renderer draws the
+job's resident mesh (positions and indices converted once; ~490 meshes, 6 MB
+in a race) with its own depth-only pipeline: the shadow vertex program
+folded into one matrix per draw (dequantisation x world x light projection)
+plus the engine's clip-space adjustment, as push constants. The engine's own
+recording of the draw is skipped.
+
+`HDFURY_NATIVE=compare` draws natively into a mirror of the target and
+compares the two depth images after the pass: on the laptop (AMD) and the
+Odin 3 (Turnip), passes match except for a handful of edge texels (at most
+35 of 921,600; the folded matrix rounds differently).
+
+Performance is unchanged so far (Odin, A-B-B-A: RSX work p50 11.9/12.3 ms
+off, 11.8/11.7 on): only the backend's recording is replaced; the engine
+still does its per-draw work for these draws, and each native draw opens its
+own render pass. Next: native draws skip the engine's per-draw work, and a
+target run's draws share one render pass.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass

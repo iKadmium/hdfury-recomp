@@ -307,6 +307,7 @@ add_executable(hdfury
     frame_timeline.cpp
     frame_map.cpp
     native_capture.cpp
+    native_render.cpp
     linux_sampler.cpp
     jm_trace.cpp
     jm_native.cpp
@@ -406,6 +407,10 @@ set(_game_includes
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(hdfury PRIVATE ${_game_includes})
 target_include_directories(hdfury_lifted PRIVATE ${_game_includes})
+# The native renderer (native_render.cpp) records Vulkan commands itself.
+if(PS3RECOMP_VULKAN_INCLUDE_DIR)
+    target_include_directories(hdfury PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+endif()
 target_link_libraries(hdfury PRIVATE ps3recomp_runtime)
 set_target_properties(hdfury PROPERTIES LINKER_LANGUAGE CXX)
 if(WIN32)
