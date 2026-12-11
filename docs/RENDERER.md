@@ -338,6 +338,54 @@ fps; RSX work p50 8.8 / 8.6 / 8.8 / 8.7 ms (no change); GPU ~331 / 275 / 270 /
 a second: command parsing 210, world and shadow draws 157, the engine's part
 of these draws 70, recording them 32, the rest 30.
 
+## The command stream (2026-12-12)
+
+With every draw native, the RSX thread's largest cost is reading the PS3
+command stream: ~3.5 ms a frame on the Odin. `HDFURY_MCOUNT=1` counts it.
+A race at 1080p, per frame:
+
+| kind | words | already held that value |
+|---|---|---|
+| vertex constants | 36,000 | 81% |
+| vertex program upload | 32,000 | 44% |
+| vertex arrays | 20,000 | |
+| render state | 18,000 | 77% (with the arrays and textures) |
+| textures | 14,000 | |
+| draws | 11,000 | |
+| total | 134,000 | |
+
+Most of it is written, per draw, by a few of the game's functions: the
+native RCS interpreter (live_rcs.cpp) is a small state machine that calls
+back into the game for each draw: material state (0x3A5F58, setup 0x3A74C8),
+the parameter binder (0x5914E8, through the constant writers 0x460F88 and
+0x460E34), the vertex program loader (0x45ED7C) and the Edge builder. They
+emit a material's whole state every time, and the walker reads it all back
+(~26 ns a word).
+
+The plan, in order:
+
+1. Measure by producer: words and redundancy per producing function, and how
+   much of the redundancy is within one command segment (an RCS stream's
+   segment is built apart from the others and run later, so only what a
+   segment itself wrote before can be known to hold when it runs).
+2. Write less (owned producers, a step towards 3): skip what the same
+   segment already wrote: a program already loaded at that slot, constants
+   and registers with the same value, an unchanged material state. A check
+   mode puts every skipped write in the stream as a marked NOP, and the
+   walker confirms the register already held it when it got there.
+   Expected: most of the 134,000 words, on both the walker and the game
+   thread that writes them.
+3. Native submission (the goal): the native renderer takes a draw's state
+   from the game's data (the material record: programs, textures,
+   parameters, render state; clean RE from the lifted code) instead of from
+   registers the walker rebuilt, and RCS draws go to it as records with no
+   commands. The walker keeps whatever is left.
+4. A frame as a list of draw records can be drawn on a thread of its own and
+   at a rate of its own: the way to 120 Hz with interpolation.
+
+Not planned: speeding up the walker's per-word path. It would help, but it is
+the part steps 2 and 3 remove.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass
