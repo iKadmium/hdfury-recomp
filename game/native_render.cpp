@@ -55,6 +55,8 @@ extern "C" uint32_t cellGcm_io_to_ea(uint32_t io);                              
 extern "C" const rsx_dispatch* rsx_draw_engine_state(void);                           /* patch 0040 */
 extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint32_t v); /* patch 0039 */
 extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
+extern "C" uint32_t hdfury_resolve_current(void);         /* native_resolve.cpp */
+extern "C" void hdfury_resolve_check(uint32_t id);
 extern "C" uint8_t g_gcm_method_dirty;
 
 extern "C" int hdfury_native_on(void);
@@ -67,6 +69,7 @@ int g_mode = -1;   /* 0 off, 1 shadow */
 /* ---- records: a job's identity, filed by the Edge builder ---------------- */
 struct Record {
     uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant, term_slot;
+    uint32_t res;   /* native_resolve.cpp: what the game's data says about this draw (0: nothing) */
     /* the light term's inputs, as the CPU path takes them at submission (lit: present) */
     bool lit; uint32_t edge_ea, edge_stride, edge_nv, light_ea, light_n; bool world; float sc[3], of[3], M[12];
 };
@@ -2024,6 +2027,7 @@ int native_draw(const rsx_engine_native_draw* d)
     const uint32_t id = g_armed;
     g_armed = 0;
     take_method_flags();
+    if (id) hdfury_resolve_check(g_rec[id & (kRecords - 1)].res);
     census(d, id != 0);
     res_log(d);
     if (g_mode == 3) return 0;   /* census only */
@@ -2248,6 +2252,7 @@ extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint
     Record& r = g_rec[id & (kRecords - 1)];
     r.pos_ea = cellGcm_io_to_ea(pos_io); r.pos_fmt = pos_fmt; r.idx_ea = cellGcm_io_to_ea(idx_io); r.nidx = nidx;
     r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant; r.term_slot = term_slot; r.lit = false;
+    r.res = hdfury_resolve_current();
     if (!r.pos_ea || !r.idx_ea) return 0;
     return kMarkerTag | id;
 }

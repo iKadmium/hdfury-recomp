@@ -309,6 +309,7 @@ add_executable(hdfury
     frame_map.cpp
     native_capture.cpp
     native_render.cpp
+    native_resolve.cpp
     linux_sampler.cpp
     jm_trace.cpp
     jm_native.cpp

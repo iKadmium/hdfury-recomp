@@ -166,6 +166,8 @@ extern "C" void hdfury_framemap_rcs_draw(uint32_t Rc, uint32_t x);
 extern "C" void hdfury_framemap_rcs_end(unsigned ops);
 extern "C" void hdfury_framemap_rcs_range(uint32_t lo, uint32_t hi, uint32_t site);
 extern "C" void hdfury_native_capture_rcs(int in);   /* native_capture.cpp */
+extern "C" void hdfury_resolve_rcs(uint32_t Rc);      /* native_resolve.cpp */
+extern "C" void hdfury_resolve_rcs_done(void);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 namespace {
 constexpr uint32_t kScratch = 0x40000;   /* R copy, shadow context, palette; shadow buffer from 0x20000 */
@@ -271,8 +273,10 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         case 0x1C:
             call_guest(ctx, func_003A5F58, Rc, 0); break;
         case 0x1D: call_guest(ctx, func_003A5EE8, Rc, 0); break;
-        case 0x30: if (!shadow) hdfury_framemap_rcs_draw(Rc, a);
-                   call_guest(ctx, func_003A6880, Rc, a); break;
+        case 0x30: if (!shadow) { hdfury_framemap_rcs_draw(Rc, a); hdfury_resolve_rcs(Rc); }
+                   call_guest(ctx, func_003A6880, Rc, a);
+                   if (!shadow) hdfury_resolve_rcs_done();
+                   break;
         }
         g_nat_ops++;
         i += 1 + (uint32_t)op_len(op);
