@@ -214,7 +214,164 @@
      static int on = -1;
      if (on < 0) { const char* e = getenv("PS3RECOMP_VK_DEPTH_AS_COLOR"); on = !(e && e[0] == '0'); }
      if (on && rsx_fmt == 0x85u /* A8R8G8B8 */) { (void)user; return vk_eng_depth_as_argb8(depth, w, h); }
-@@ -4995,6 +5027,7 @@
+@@ -4230,6 +4262,9 @@
+     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
+ }
+ 
++static void vk_eng_fill_state(const rsx_be_render_state* rs, VkFormat cf, u32 rt_count,
++                              rsx_vk_native_pstate* o);
++
+ /* vi_raw: build with this vertex input instead of the float4 layout, and
+  * leave the per-topology cache to the caller. */
+ static VkPipeline vk_eng_variant_vi(vk_eng_pipe* P, u32 topo_idx,
+@@ -4265,11 +4300,49 @@
+     VkPipelineViewportStateCreateInfo vps = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1, .scissorCount = 1 };
++    rsx_vk_native_pstate S;
++    vk_eng_fill_state(rs, P->rt_fmt, P->rt_count, &S);
++    VkPipelineMultisampleStateCreateInfo ms = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
++    VkPipelineColorBlendStateCreateInfo cb = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++        .attachmentCount = P->rt_count, .pAttachments = S.cba };
++    VkPipelineDynamicStateCreateInfo dy = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++        .dynamicStateCount = S.ndyn, .pDynamicStates = S.dyn };
++    VkGraphicsPipelineCreateInfo gci = {
++        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++        .stageCount = 2, .pStages = st, .pVertexInputState = vi_raw ? vi_raw : &vi,
++        .pInputAssemblyState = &ia,
++        .pViewportState = &vps, .pRasterizationState = &S.ras, .pMultisampleState = &ms,
++        .pDepthStencilState = &S.ds, .pColorBlendState = &cb, .pDynamicState = &dy,
++        .layout = layout, .renderPass = rp, .subpass = 0 };
++    VkPipeline made = VK_NULL_HANDLE;
++    if (vk_create_pipeline_timed(&gci, &made) != VK_SUCCESS) {
++        VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
++        made = VK_NULL_HANDLE;
++    }
++    if (!vi_raw) P->variant[topo_idx] = made;
++    return made;
++}
++
++/* The fixed-function state of an engine pipeline (and a port's native one,
++ * rsx_vk_native_pipeline_state): rasterisation, depth/stencil, per-target
++ * blend and colour masks, and the dynamic states, from the decoded render
++ * state, for colour format cf and rt_count targets. */
++static void vk_eng_fill_state(const rsx_be_render_state* rs, VkFormat cf, u32 rt_count,
++                              rsx_vk_native_pstate* o)
++{
++    memset(o, 0, sizeof *o);
++    o->color_format = cf;
++    o->depth_format = s_vk.depth_format;
++    o->rt_count = rt_count;
+     /* CULL_FACE FRONT 0x0404 / BACK 0x0405 / FRONT_AND_BACK 0x0408 (front, as
+      * in D3D12 and Metal); FRONT_FACE CCW 0x0901 maps directly: both APIs
+      * judge winding on screen, and the Y flip in the vertex stage makes this
+      * screen the same one D3D's viewport produces. */
+-    VkPipelineRasterizationStateCreateInfo ras = {
++    o->ras = (VkPipelineRasterizationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .depthClampEnable = (rs->depth_clamp && s_vk.depth_clamp_ok) ? VK_TRUE : VK_FALSE,
+         .polygonMode = VK_POLYGON_MODE_FILL,
+@@ -4280,16 +4353,13 @@
+                                                  : VK_FRONT_FACE_CLOCKWISE,
+         .depthBiasEnable = VK_TRUE,   /* the values are dynamic (vk_eng_set_depth_bias) */
+         .lineWidth = 1.0f };
+-    VkPipelineMultisampleStateCreateInfo ms = {
+-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+-        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+     VkStencilOpState front = vk_gcm_stencil_face(rs->s_func, rs->s_fail, rs->s_zfail, rs->s_zpass,
+                                                  rs->s_func_mask, rs->s_write_mask);
+     VkStencilOpState back = rs->stencil_two_sided
+         ? vk_gcm_stencil_face(rs->bs_func, rs->bs_fail, rs->bs_zfail, rs->bs_zpass,
+                               rs->s_func_mask, rs->s_write_mask)
+         : front;
+-    VkPipelineDepthStencilStateCreateInfo ds = {
++    o->ds = (VkPipelineDepthStencilStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .depthTestEnable = rs->depth_test ? VK_TRUE : VK_FALSE,
+         .depthWriteEnable = (rs->depth_test && rs->depth_write) ? VK_TRUE : VK_FALSE,
+@@ -4321,11 +4391,10 @@
+     if ((rs->color_mask >> 24) & 0xFFu) wm |= VK_COLOR_COMPONENT_A_BIT;
+     static int mrt_mode = -1;
+     if (mrt_mode < 0) { const char* e = getenv("PS3RECOMP_VK_MRT_MASK"); mrt_mode = e ? atoi(e) : 1; }
+-    VkPipelineColorBlendAttachmentState cba[RSX_BE_MAX_COLOR_TARGETS];
+     /* A device without blending on a float target draws it unblended; that is
+      * reported once, never silently. */
+-    const int blendable = vk_eng_rt_blendable(P->rt_fmt);
+-    for (u32 r = 0; r < P->rt_count; r++) {
++    const int blendable = vk_eng_rt_blendable(cf);
++    for (u32 r = 0; r < rt_count; r++) {
+         VkColorComponentFlags twm = wm;
+         int tblend = rs->blend_enable != 0;
+         if (r > 0 && mrt_mode != 0 && s_vk.indep_blend_ok) {
+@@ -4343,11 +4412,11 @@
+             tblend = 0;
+             if (!(s_e2.warned & 256u)) {
+                 VK_LOG("engine: blending unsupported for colour format %d on this device; drawing unblended\n",
+-                       (int)P->rt_fmt);
++                       (int)cf);
+                 s_e2.warned |= 256u;
+             }
+         }
+-        cba[r] = (VkPipelineColorBlendAttachmentState){
++        o->cba[r] = (VkPipelineColorBlendAttachmentState){
+             .blendEnable = tblend ? VK_TRUE : VK_FALSE,
+             .srcColorBlendFactor = vk_gcm_blend_factor(rs->sf_rgb),
+             .dstColorBlendFactor = vk_gcm_blend_factor(rs->df_rgb),
+@@ -4357,30 +4426,25 @@
+             .alphaBlendOp = vk_gcm_blend_op(rs->eq_a),
+             .colorWriteMask = twm };
+     }
+-    VkPipelineColorBlendStateCreateInfo cb = {
+-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+-        .attachmentCount = P->rt_count, .pAttachments = cba };
+-    VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+-                              VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
+-                              VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+-                              VK_DYNAMIC_STATE_DEPTH_BOUNDS };
+-    VkPipelineDynamicStateCreateInfo dy = {
+-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+-        .dynamicStateCount = s_vk.depth_bounds_ok ? 6u : 5u, .pDynamicStates = dyn };
+-    VkGraphicsPipelineCreateInfo gci = {
+-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+-        .stageCount = 2, .pStages = st, .pVertexInputState = vi_raw ? vi_raw : &vi,
+-        .pInputAssemblyState = &ia,
+-        .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
+-        .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+-        .layout = layout, .renderPass = rp, .subpass = 0 };
+-    VkPipeline made = VK_NULL_HANDLE;
+-    if (vk_create_pipeline_timed(&gci, &made) != VK_SUCCESS) {
+-        VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
+-        made = VK_NULL_HANDLE;
+-    }
+-    if (!vi_raw) P->variant[topo_idx] = made;
+-    return made;
++    const VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
++                                    VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
++                                    VK_DYNAMIC_STATE_BLEND_CONSTANTS,
++                                    VK_DYNAMIC_STATE_DEPTH_BOUNDS };
++    memcpy(o->dyn, dyn, sizeof dyn);
++    o->ndyn = s_vk.depth_bounds_ok ? 6u : 5u;
++}
++
++/* For a port's native pipeline: the state an engine pipeline would have. */
++int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
++                                 rsx_vk_native_pstate* out)
++{
++    u32 bpp;
++    const VkFormat cf = vk_eng_format(fmt, &bpp);
++    if (vk_eng_rt_index(cf) < 0) return -1;
++    if (!rt_count) rt_count = 1;
++    if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
++    vk_eng_fill_state(rs, cf, rt_count, out);
++    return 0;
+ }
+ 
+ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+@@ -4995,6 +5059,7 @@
   * cleared to the far plane when (re)created. Key 0xFFFFFFFF in the cache. */
  static VkImageView vk_eng_scratch_depth(u32 w, u32 h)
  {
@@ -222,7 +379,7 @@
      if (s_e2.scratch_depth.view && s_e2.scratch_w >= w && s_e2.scratch_h >= h)
          return s_e2.scratch_depth.view;
      vk_eng_drop_framebuffers();
-@@ -5243,6 +5276,7 @@
+@@ -5243,6 +5308,7 @@
  static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
                          u32 rows, u32 row_bytes)
  {
@@ -230,7 +387,7 @@
      if (!vk_eb_active()) return -2;
      const VkDeviceSize bytes = (VkDeviceSize)tight * rows;
      if (!bytes || bytes > s_eb.sb_cap) return -2;
-@@ -5315,6 +5349,7 @@
+@@ -5315,6 +5381,7 @@
  /* Before the draw's render pass, in the open batch: its slot index, or -1. */
  static int vk_gp_begin(VkCommandBuffer cb, u32 pipe)
  {
@@ -238,7 +395,7 @@
      if (!vk_gp_on()) return -1;
      const u32 k = s_eb.cur;
      if (k >= 4u || s_gp.used[k] >= VK_GP_DRAWS) return -1;
-@@ -5326,6 +5361,7 @@
+@@ -5326,6 +5393,7 @@
  }
  static void vk_gp_end(VkCommandBuffer cb, int i)
  {
@@ -246,7 +403,7 @@
      if (i < 0) return;
      pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_gp.pool, s_eb.cur * 2u * VK_GP_DRAWS + 2u * (u32)i + 1u);
  }
-@@ -5402,6 +5438,7 @@
+@@ -5402,6 +5470,7 @@
  
  static void vk_eng_flush(void)
  {
@@ -254,7 +411,7 @@
      if (!s_eb_pending) return;
      s_eb_pending = 0;               /* first: the submit below must not re-enter */
      if (s_eb.on == 1 && s_eb.nslots > 1) {
-@@ -5579,6 +5616,7 @@
+@@ -5579,6 +5648,7 @@
   * or -1. */
  static int vk_zp_begin(VkCommandBuffer cb)
  {
@@ -262,7 +419,7 @@
      if (!s_zp.enabled || s_zp.on != 1) return -1;
      const u32 q = s_zp.next++ % VK_ZP_QUERIES;
      pvkCmdResetQueryPool(cb, s_zp.pool, q, 1);
-@@ -5611,6 +5649,7 @@
+@@ -5611,6 +5681,7 @@
  
  static int vk_arb_start(u32 surface, u32 location, u32 offset, u32 pitch)
  {
@@ -270,7 +427,7 @@
      vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
      if (!o || o->bpp != 4u || !vk_eb_active()) return 0;
      const u32 i = s_arb_next;
-@@ -5655,9 +5694,43 @@
+@@ -5655,9 +5726,43 @@
      VK_LOG("zpass: pixel counts measured\n");
  }
  
@@ -314,7 +471,7 @@
      vk_zp_setup();
      if (!s_e2.pipeline || !vertex_count) return raw ? 1 : 0;
      if (!raw && (!vertices || !stride)) return 0;
-@@ -5686,6 +5759,7 @@
+@@ -5686,6 +5791,7 @@
      if (!dview) return 0;
      const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
  
@@ -322,7 +479,7 @@
      VkPipeline pipe = raw ? vk_raw_variant(P, (u32)topology - 1u, raw)
                            : vk_eng_variant(P, (u32)topology - 1u);
      if (raw && !pipe) return 1;
-@@ -5938,6 +6012,7 @@
+@@ -5938,6 +6044,7 @@
   * -------------------------------------------------------------------------*/
  static int vk_init_all(u32 width, u32 height, const char* title)
  {
@@ -332,7 +489,7 @@
      s_vk.width  = width  ? width  : 1280;
 --- a/libs/video/rsx_vulkan_backend.h
 +++ b/libs/video/rsx_vulkan_backend.h
-@@ -123,6 +123,39 @@
+@@ -123,6 +123,56 @@
   * backend. */
  int  rsx_vulkan_backend_guest_programs(void);
  
@@ -364,6 +521,23 @@
 + * ends it here. May be called on other threads (present); act only on the
 + * walker's. */
 +extern void (*volatile g_rsx_vk_native_close)(void);
++/* The fixed-function state an engine pipeline would have for this render
++ * state, colour format and target count (rasterisation, depth/stencil,
++ * per-target blend and masks, dynamic states), with the backend's device
++ * fallbacks applied: for a port's own pipelines. 0 on success (-1: a colour
++ * format the backend does not render to). */
++#include "rsx_draw_engine.h"   /* rsx_be_render_state, rsx_be_format */
++typedef struct rsx_vk_native_pstate {
++    VkFormat color_format, depth_format;
++    u32 rt_count;
++    VkPipelineRasterizationStateCreateInfo ras;
++    VkPipelineDepthStencilStateCreateInfo ds;
++    VkPipelineColorBlendAttachmentState cba[RSX_BE_MAX_COLOR_TARGETS];
++    VkDynamicState dyn[6];
++    u32 ndyn;
++} rsx_vk_native_pstate;
++int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
++                                 rsx_vk_native_pstate* out);
 +/* A host-visible, mapped buffer from the backend's allocator. 0 on success. */
 +int rsx_vk_native_host_buffer(unsigned long long size, unsigned usage, VkBuffer* buf,
 +                              VkDeviceMemory* mem, void** ptr);

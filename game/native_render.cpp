@@ -67,13 +67,17 @@ std::atomic<uint32_t> g_rec_next{1};
 
 /* ---- the marker, seen by the walker -------------------------------------- */
 constexpr uint32_t kMarkerTag = 0x4E000000u;   /* 'N' */
+bool g_vp_dirty = true;   /* the active vertex program changed since its identity was taken */
 void (*g_prev_mobs)(uint32_t, uint32_t, uint32_t);
 uint32_t g_armed;   /* record for the next draw (walker thread) */
 void on_method(uint32_t ea, uint32_t m, uint32_t v)
 {
     if (g_prev_mobs) g_prev_mobs(ea, m, v);
     if ((m & 0x1FFFCu) == 0x0100u && (v & 0xFF000000u) == kMarkerTag) g_armed = v & 0xFFFFFFu;
-    else if ((m & 0x1FFFCu) == 0x1808u && v == 0) { /* the draw's end: the hook ran already */ }
+    {   /* the active vertex program changed: its identity is recomputed at the next draw */
+        const uint32_t mm = m & 0x1FFFCu;
+        if ((mm >= 0x0B80u && mm < 0x0C00u) || mm == 0x1E9Cu || mm == 0x1EA0u) g_vp_dirty = true;
+    }
 }
 
 /* ---- Vulkan -------------------------------------------------------------- */
@@ -461,7 +465,171 @@ void census(const rsx_engine_native_draw* d, bool edge)
  * compiled to SPIR-V; every 200th draw it is re-translated and the engine's
  * identity for the state compared, to catch a material whose class changes
  * under the same identity. Nothing is drawn natively yet. */
-struct Mat { uint64_t engine_key = 0, rs_hash = 0, layout = 0, vp = 0, fp = 0; uint32_t tex = 0; bool ok = false; unsigned long long uses = 0; };
+/* ---- native pipelines -------------------------------------------------------
+ * In the translator's binding layout (set 0): the two constant buffers, the
+ * textures from binding 16, the samplers from 48 -- as an array, or one
+ * binding per unit when the program declares cube or volume textures one by
+ * one. A render pass per (colour format, targets, depth format), loading and
+ * storing in place (GENERAL), so it draws into the engine's own targets. */
+struct NPipe { VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; bool split = false; };
+struct NVk {
+    bool ready = false;
+    PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
+    PFN_vkDestroyShaderModule DestroyShaderModule;
+    VkDescriptorSetLayout set_array = VK_NULL_HANDLE, set_split = VK_NULL_HANDLE;
+    VkPipelineLayout pl_array = VK_NULL_HANDLE, pl_split = VK_NULL_HANDLE;
+    std::map<std::tuple<int, uint32_t, int>, VkRenderPass> passes;   /* colour format, targets, depth format */
+} g_nvk;
+unsigned long long g_np_built, g_np_failed;
+
+bool nvk_init(const rsx_vk_native_ctx* c)
+{
+    if (g_nvk.ready) return true;
+    if (!vk_init(c)) return false;
+    auto gdpa = (PFN_vkGetDeviceProcAddr)c->get_instance_proc(c->instance, "vkGetDeviceProcAddr");
+    g_nvk.CreateDescriptorSetLayout = (PFN_vkCreateDescriptorSetLayout)gdpa(c->device, "vkCreateDescriptorSetLayout");
+    g_nvk.DestroyShaderModule = (PFN_vkDestroyShaderModule)gdpa(c->device, "vkDestroyShaderModule");
+    if (!g_nvk.CreateDescriptorSetLayout || !g_nvk.DestroyShaderModule) return false;
+    const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    {   /* textures as an array */
+        VkDescriptorSetLayoutBinding b[4] = {
+            { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr },
+            { 16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr } };
+        VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        li.bindingCount = 4; li.pBindings = b;
+        if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_nvk.set_array) != VK_SUCCESS) return false;
+    }
+    {   /* a binding per texture unit */
+        VkDescriptorSetLayoutBinding b[3 + 16];
+        b[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr };
+        b[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr };
+        b[2] = { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        for (uint32_t u = 0; u < 16; u++) b[3 + u] = { 16 + u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        li.bindingCount = 3 + 16; li.pBindings = b;
+        if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_nvk.set_split) != VK_SUCCESS) return false;
+    }
+    VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_nvk.set_array;
+    if (g_vk.CreatePipelineLayout(g_vk.dev, &pli, nullptr, &g_nvk.pl_array) != VK_SUCCESS) return false;
+    pli.pSetLayouts = &g_nvk.set_split;
+    if (g_vk.CreatePipelineLayout(g_vk.dev, &pli, nullptr, &g_nvk.pl_split) != VK_SUCCESS) return false;
+    g_nvk.ready = true;
+    return true;
+}
+
+VkRenderPass scene_pass(VkFormat cf, uint32_t n, VkFormat df)
+{
+    const auto key = std::make_tuple((int)cf, n, (int)df);
+    auto it = g_nvk.passes.find(key);
+    if (it != g_nvk.passes.end()) return it->second;
+    VkAttachmentDescription a[5]{};
+    VkAttachmentReference cr[4];
+    for (uint32_t i = 0; i <= n; i++) {
+        a[i].format = i < n ? cf : df; a[i].samples = VK_SAMPLE_COUNT_1_BIT;
+        a[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD; a[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a[i].initialLayout = a[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        if (i < n) cr[i] = { i, VK_IMAGE_LAYOUT_GENERAL };
+    }
+    VkAttachmentReference dr{ n, VK_IMAGE_LAYOUT_GENERAL };
+    VkSubpassDescription sp{};
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.colorAttachmentCount = n; sp.pColorAttachments = cr; sp.pDepthStencilAttachment = &dr;
+    VkRenderPassCreateInfo rpi{ VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    rpi.attachmentCount = n + 1; rpi.pAttachments = a; rpi.subpassCount = 1; rpi.pSubpasses = &sp;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (g_vk.CreateRenderPass(g_vk.dev, &rpi, nullptr, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
+    g_nvk.passes[key] = rp;
+    return rp;
+}
+
+VkShaderModule module_from(const char* hlsl, int stage)
+{
+    static std::vector<uint32_t> spv(1u << 18);
+    uint32_t n = 0;
+    char log[256] = "";
+    if (rsx_hlsl_to_spirv(hlsl, stage, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log) != 0) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    smi.codeSize = n * 4; smi.pCode = spv.data();
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (g_vk.CreateShaderModule(g_vk.dev, &smi, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+    return m;
+}
+
+/* A native pipeline for a translated material (triangle lists, the engine's
+ * float4 vertex layout: attribute s at s * 16). */
+NPipe build_pipeline(const rsx_engine_translation& t)
+{
+    NPipe np;
+    rsx_vk_native_pstate S;
+    if (rsx_vk_native_pipeline_state(&t.rs, t.rt_fmt, t.rt_count, &S) != 0) return np;
+    VkRenderPass rp = scene_pass(S.color_format, S.rt_count, S.depth_format);
+    if (!rp || t.layout.count > 16 || !t.layout.stride) return np;
+    VkShaderModule vs = module_from(t.vs_hlsl, RSX_SHADER_STAGE_VERTEX), fs = module_from(t.ps_hlsl, RSX_SHADER_STAGE_FRAGMENT);
+    if (!vs || !fs) {
+        if (vs) g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
+        if (fs) g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
+        return np;
+    }
+    np.split = strstr(t.ps_hlsl, "rsx_tex[16]") == nullptr && strstr(t.ps_hlsl, "rsx_tex[") == nullptr;
+    np.layout = np.split ? g_nvk.pl_split : g_nvk.pl_array;
+    VkPipelineShaderStageCreateInfo st[2]{};
+    st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
+    VkVertexInputBindingDescription vb{ 0, t.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputAttributeDescription va[16];
+    for (uint32_t s = 0; s < t.layout.count; s++) va[s] = { s, 0, VK_FORMAT_R32G32B32A32_SFLOAT, s * 16u };
+    VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &vb;
+    vi.vertexAttributeDescriptionCount = t.layout.count; vi.pVertexAttributeDescriptions = va;
+    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vps{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vps.viewportCount = 1; vps.scissorCount = 1;
+    VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cb.attachmentCount = S.rt_count; cb.pAttachments = S.cba;
+    VkPipelineDynamicStateCreateInfo dy{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dy.dynamicStateCount = S.ndyn; dy.pDynamicStates = S.dyn;
+    VkGraphicsPipelineCreateInfo gi{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia;
+    gi.pViewportState = &vps; gi.pRasterizationState = &S.ras; gi.pMultisampleState = &ms;
+    gi.pDepthStencilState = &S.ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy;
+    gi.layout = np.layout; gi.renderPass = rp;
+    if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &np.pipe) != VK_SUCCESS) np.pipe = VK_NULL_HANDLE;
+    g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
+    g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
+    return np;
+}
+
+/* The active vertex program's identity, recomputed only after the game has
+ * written program words (the method observer flags it). */
+
+uint64_t g_vp_hash;
+uint64_t active_vp()
+{
+    if (!g_vp_dirty) return g_vp_hash;
+    g_vp_dirty = false;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    const uint32_t start = rsx_dsp_vp_start(w);
+    uint64_t h = 1469598103934665603ull ^ start;
+    if (start < RSX_DSP_VP_INSTR) {
+        const uint32_t n = rsx_vp_program_size_instrs((const uint8_t*)(w->vp + start * 4), (RSX_DSP_VP_INSTR - start) * 16u);
+        for (uint32_t i = 0; i < n * 4; i++) h = (h ^ w->vp[start * 4 + i]) * 1099511628211ull;
+    }
+    return g_vp_hash = h;
+}
+
+struct Variant { uint64_t vp, rs; NPipe np; };
+struct Mat { uint64_t engine_key = 0, rs_hash = 0, layout = 0, vp = 0, fp = 0; uint32_t tex = 0; bool ok = false; unsigned long long uses = 0;
+             std::vector<Variant> variants; };
+unsigned long long g_var_hits, g_var_misses;
 std::unordered_map<uint64_t, Mat> g_mats;
 unsigned long long g_mat_ok, g_mat_fail_tr, g_mat_fail_spv, g_mat_rechecks, g_mat_changed;
 unsigned long long g_chg_layout, g_chg_rs, g_chg_vp, g_chg_fp, g_chg_tex, g_chg_other;
@@ -496,39 +664,22 @@ void material(const rsx_engine_native_draw* d, const Record& r)
                           (sf.zeta_offset | sf.zeta_location << 31);
     const uint64_t id = (((uint64_t)r.mat_table << 32 | r.mat_index) * 0x9E3779B97F4A7C15ull ^ pass) * 31u ^ r.variant;
     Mat& m = g_mats[id];
-    const bool first = m.uses++ == 0;
-    if (!first && m.uses % 200 != 0) return;
+    m.uses++;
+    /* the per-draw check: the active vertex program and the render state */
+    const uint64_t vp = active_vp(), rs = rsx_draw_engine_hash_render_state(d->rs, 1469598103934665603ull);
+    for (const Variant& v : m.variants)
+        if (v.vp == vp && v.rs == rs) { g_var_hits++; return; }
+    g_var_misses++;
+    if (!g_nvk.ready) {
+        rsx_vk_native_ctx c;
+        if (rsx_vk_native_begin(d->depth_handle, &c) != 0 || !nvk_init(&c)) return;
+    }
     rsx_engine_translation t;
-    if (rsx_draw_engine_translate(&t) != 0) { if (first) g_mat_fail_tr++; return; }
-    if (!first) {
-        g_mat_rechecks++;
-        if (t.key != m.engine_key) {
-            g_mat_changed++;
-            Mat now; class_parts(t, now);
-            if (now.layout != m.layout) g_chg_layout++;
-            else if (now.vp != m.vp) g_chg_vp++;
-            else if (now.fp != m.fp) g_chg_fp++;
-            else if (now.rs_hash != m.rs_hash) g_chg_rs++;
-            else if (now.tex != m.tex) g_chg_tex++;
-            else g_chg_other++;
-            const unsigned long long uses = m.uses;
-            m = now; m.engine_key = t.key; m.ok = true; m.uses = uses;   /* follow the new class */
-        }
-        return;
-    }
-    class_parts(t, m);
-    m.engine_key = t.key;
+    if (rsx_draw_engine_translate(&t) != 0) { g_mat_fail_tr++; return; }
     g_mat_engine_keys[t.key]++;
-    static std::vector<uint32_t> spv(1u << 18);
-    uint32_t n = 0;
-    char log[256] = "";
-    if (rsx_hlsl_to_spirv(t.vs_hlsl, RSX_SHADER_STAGE_VERTEX, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log) != 0 ||
-        rsx_hlsl_to_spirv(t.ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log) != 0) {
-        g_mat_fail_spv++;
-        return;
-    }
-    m.ok = true;
-    g_mat_ok++;
+    Variant v{ vp, rs, build_pipeline(t) };
+    if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
+    m.variants.push_back(v);
 }
 
 void material_report()
@@ -537,11 +688,9 @@ void material_report()
     const auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::seconds(10)) return;
     last = now;
-    fprintf(stderr, "[materials] %zu material identities (material x pass): %llu translated to SPIR-V, %llu not translated, "
-            "%llu not compiled; %zu distinct engine classes; re-checked %llu times, class changed under an identity %llu\n",
-            g_mats.size(), g_mat_ok, g_mat_fail_tr, g_mat_fail_spv, g_mat_engine_keys.size(), g_mat_rechecks, g_mat_changed);
-    fprintf(stderr, "[materials]   changes: vertex layout %llu, vertex program %llu, fragment program %llu, render state %llu, "
-            "texture formats %llu, other %llu\n", g_chg_layout, g_chg_vp, g_chg_fp, g_chg_rs, g_chg_tex, g_chg_other);
+    fprintf(stderr, "[materials] %zu identities; native pipelines built %llu, failed %llu, not translated %llu; "
+            "%zu engine classes; per-draw check: %llu hits, %llu misses\n",
+            g_mats.size(), g_np_built, g_np_failed, g_mat_fail_tr, g_mat_engine_keys.size(), g_var_hits, g_var_misses);
 }
 
 /* The render pass left open between native draws on one target. */
