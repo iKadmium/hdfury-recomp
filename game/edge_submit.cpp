@@ -43,7 +43,7 @@
 void func_003A6880_lifted(ppu_context* ctx);
 /* native_render.cpp: a job's identity; the marker word to write before its draw, or 0 */
 extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx,
-                                        uint32_t mat_table, uint32_t mat_index, uint32_t variant);
+                                        uint32_t mat_table, uint32_t mat_index, uint32_t variant, uint32_t term_slot);
 
 namespace {
 constexpr uint32_t kQueue[2] = { 0x00DBDD00u, 0x00DCDD00u };   /* EdgeGeom workload data */
@@ -313,6 +313,13 @@ uint32_t layout_variant(const Call& c)
     return h ^ (rd32(c.R + 4) & 0x2000u);
 }
 
+/* The vertex attribute Edge supplies (its per-vertex light term), 0xFF if none. */
+uint32_t term_slot(const Call& c)
+{
+    for (unsigned b = 0; b < c.nbound; b++) if (c.bound[b].edge) return c.bound[b].slot;
+    return 0xFFu;
+}
+
 void build_native(ppu_context* ctx, const Call& c)
 {
     for (unsigned i = 0; i < c.nfmt; i++) {
@@ -337,7 +344,7 @@ void build_native(ppu_context* ctx, const Call& c)
                 if (c.bound[b].slot == 0 && !c.bound[b].edge) pos_io = base + c.bound[b].off;
             for (unsigned i = 0; i < c.nfmt; i++)
                 if (c.fmt_slot[i] == 0) pos_fmt = c.fmt_word[i];
-            const uint32_t mark = pos_io && pos_fmt ? hdfury_native_record(pos_io, pos_fmt, rd32(H + 0x74), rd16(H + 0xA), rd32(c.R + 0xC4), rd32(c.R + 0xCC), layout_variant(c)) : 0;
+            const uint32_t mark = pos_io && pos_fmt ? hdfury_native_record(pos_io, pos_fmt, rd32(H + 0x74), rd16(H + 0xA), rd32(c.R + 0xC4), rd32(c.R + 0xCC), layout_variant(c), term_slot(c)) : 0;
             if (mark) {
                 const uint32_t q = reserve(ctx, c.gcm, 2);
                 if (!q) { g_native_fail++; return; }

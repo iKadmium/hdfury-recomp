@@ -61,7 +61,7 @@ uint16_t rd16(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint16_t)(
 int g_mode = -1;   /* 0 off, 1 shadow */
 
 /* ---- records: a job's identity, filed by the Edge builder ---------------- */
-struct Record { uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant; };
+struct Record { uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant, term_slot; };
 constexpr uint32_t kRecords = 1u << 16;
 Record g_rec[kRecords];
 std::atomic<uint32_t> g_rec_next{1};
@@ -627,7 +627,9 @@ uint64_t active_vp()
     return g_vp_hash = h;
 }
 
-struct Variant { uint64_t vp, rs; NPipe np; uint32_t tex_used; };
+struct Variant { uint64_t vp, rs; NPipe np; uint32_t tex_used; rsx_vertex_layout_plan layout; };
+struct WMesh;
+const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout);
 void resolve_textures(uint32_t tex_used);
 struct Mat { uint64_t engine_key = 0, rs_hash = 0, layout = 0, vp = 0, fp = 0; uint32_t tex = 0; bool ok = false; unsigned long long uses = 0;
              std::vector<Variant> variants; };
@@ -670,7 +672,7 @@ void material(const rsx_engine_native_draw* d, const Record& r)
     /* the per-draw check: the active vertex program and the render state */
     const uint64_t vp = active_vp(), rs = rsx_draw_engine_hash_render_state(d->rs, 1469598103934665603ull);
     for (const Variant& v : m.variants)
-        if (v.vp == vp && v.rs == rs) { g_var_hits++; resolve_textures(v.tex_used); return; }
+        if (v.vp == vp && v.rs == rs) { g_var_hits++; resolve_textures(v.tex_used); world_mesh(r, v.layout); return; }
     g_var_misses++;
     if (!g_nvk.ready) {
         rsx_vk_native_ctx c;
@@ -679,7 +681,8 @@ void material(const rsx_engine_native_draw* d, const Record& r)
     rsx_engine_translation t;
     if (rsx_draw_engine_translate(&t) != 0) { g_mat_fail_tr++; return; }
     g_mat_engine_keys[t.key]++;
-    Variant v{ vp, rs, build_pipeline(t), t.tex_used };
+    Variant v{ vp, rs, build_pipeline(t), t.tex_used, t.layout };
+    world_mesh(r, t.layout);
     resolve_textures(t.tex_used);
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
     m.variants.push_back(v);
@@ -765,6 +768,57 @@ void resolve_textures(uint32_t tex_used)
     (failed ? g_tex_draws_failed : surface ? g_tex_draws_surface : g_tex_draws_native)++;
 }
 
+/* ---- resident world meshes ---------------------------------------------------
+ * A job's vertices, fetched once into the translated programs' layout (the
+ * engine's compact float4 layout: slot s = attribute layout.attrs[s] at
+ * s * 16 bytes) by the vertex-fetch library the engine uses, from the
+ * walker's attribute registers at the job's first native-eligible draw;
+ * indices as u16. The Edge light-term attribute is left at zero: it changes
+ * every frame and is computed in the vertex shader (step 3b). Keyed by the
+ * job's data (positions, indices) and the layout. */
+struct WMesh { VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE; uint32_t nidx = 0, nv = 0; bool ok = false; };
+std::unordered_map<uint64_t, WMesh> g_wmeshes;
+unsigned long long g_wmesh_bytes, g_wmesh_fail;
+
+const uint8_t* fetch_ptr(void*, uint32_t location, uint32_t offset, uint32_t min_bytes)
+{
+    const uint32_t ea = cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset);
+    if (!ea || (uint64_t)ea + min_bytes > 0xF0000000ull) return nullptr;
+    return vm_base + ea;
+}
+
+const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
+{
+    const uint64_t key = ((uint64_t)r.pos_ea << 32 | r.idx_ea) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)layout.mask << 8 | layout.count);
+    auto it = g_wmeshes.find(key);
+    if (it != g_wmeshes.end()) return it->second.ok ? &it->second : nullptr;
+    WMesh& m = g_wmeshes[key];
+    if (!r.nidx || !layout.count || !layout.stride) { g_wmesh_fail++; return nullptr; }
+    uint32_t maxi = 0;
+    for (uint32_t i = 0; i < r.nidx; i++) maxi = std::max<uint32_t>(maxi, rd16(r.idx_ea + 2 * i));
+    const uint32_t nv = maxi + 1;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    std::vector<rsx_vertex_ref> refs(nv);
+    const uint32_t base = rsx_dsp_vertex_data_base_index(w);
+    for (uint32_t i = 0; i < nv; i++) refs[i] = { i, base };
+    static rsx_vertex_fetch_plan plan;
+    rsx_vertex_fetch_plan_init(&plan, w, &layout, fetch_ptr, nullptr);
+    rsx_vertex_fetch_plan_prepare(&plan, refs.data(), nv);
+    VkDeviceMemory mem; void* p = nullptr;
+    if (rsx_vk_native_host_buffer((unsigned long long)nv * layout.stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &m.vb, &mem, &p) ||
+        !rsx_vertex_fetch_many(&plan, refs.data(), nv, (uint8_t*)p)) { g_wmesh_fail++; return nullptr; }
+    if (r.term_slot < 16) {   /* the light term: computed in the shader, not stored */
+        const int s = layout.slot_by_attr[r.term_slot];
+        if (s >= 0) for (uint32_t i = 0; i < nv; i++) memset((uint8_t*)p + (size_t)i * layout.stride + 16u * s, 0, 16);
+    }
+    if (rsx_vk_native_host_buffer((unsigned long long)r.nidx * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &m.ib, &mem, &p)) { g_wmesh_fail++; return nullptr; }
+    uint16_t* ix = (uint16_t*)p;
+    for (uint32_t i = 0; i < r.nidx; i++) ix[i] = rd16(r.idx_ea + 2 * i);
+    m.nidx = r.nidx; m.nv = nv; m.ok = true;
+    g_wmesh_bytes += (unsigned long long)nv * layout.stride + r.nidx * 2;
+    return &m;
+}
+
 /* ---- HDFURY_NATIVE=materials also counts the textures the scene samples ----
  * Per enabled unit of each main-scene draw: (location, offset, format,
  * size, levels, cube, dimension); a texture whose address is a surface some
@@ -805,6 +859,7 @@ void texture_report()
             "texture native %llu, with a surface the engine resolved %llu, with a texture not resolved %llu\n",
             g_ntex.size(), g_ntex_bytes / 1048576.0, g_ntex_fail, g_ntex_volume,
             g_tex_draws_native, g_tex_draws_surface, g_tex_draws_failed);
+    fprintf(stderr, "[meshes] %zu resident world meshes (%.1f MB), %llu failed\n", g_wmeshes.size(), g_wmesh_bytes / 1048576.0, g_wmesh_fail);
 }
 
 void material_report()
@@ -982,14 +1037,14 @@ extern "C" int hdfury_native_on(void)
  * its draw (0: none). pos_io / idx_io are the RSX offsets the draw uses (main
  * memory), pos_fmt the 0x1740 word of the position attribute. */
 extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx,
-                                        uint32_t mat_table, uint32_t mat_index, uint32_t variant)
+                                        uint32_t mat_table, uint32_t mat_index, uint32_t variant, uint32_t term_slot)
 {
     if (!hdfury_native_on()) return 0;
     const uint32_t id = g_rec_next.fetch_add(1) & 0xFFFFFFu;
     if (!id) return 0;
     Record& r = g_rec[id & (kRecords - 1)];
     r.pos_ea = cellGcm_io_to_ea(pos_io); r.pos_fmt = pos_fmt; r.idx_ea = cellGcm_io_to_ea(idx_io); r.nidx = nidx;
-    r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant;
+    r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant; r.term_slot = term_slot;
     if (!r.pos_ea || !r.idx_ea) return 0;
     return kMarkerTag | id;
 }
