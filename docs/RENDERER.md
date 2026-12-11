@@ -181,11 +181,15 @@ compares the two depth images after the pass: on the laptop (AMD) and the
 Odin 3 (Turnip), passes match except for a handful of edge texels (at most
 35 of 921,600; the folded matrix rounds differently).
 
-Performance is unchanged so far (Odin, A-B-B-A: RSX work p50 11.9/12.3 ms
-off, 11.8/11.7 on): only the backend's recording is replaced; the engine
-still does its per-draw work for these draws, and each native draw opens its
-own render pass. Next: native draws skip the engine's per-draw work, and a
-target run's draws share one render pass.
+Then (patch 0042) the engine offers each draw to the port before it fetches
+geometry or looks up a pipeline, and a native draw keeps only the engine's
+bookkeeping: Odin A-B-B-A off/on/on/off 56.8 / 58.0 / 58.1 / 55.8 fps, RSX
+work p50 12.29 / 11.16 / 11.43 / 12.32 ms, late frames 86 / 35 / 39 / 110
+(later sessions measured smaller gaps; run-to-run spread is ~0.5 ms). And
+a target run's native draws share one render pass (~23 draws a pass),
+closed by the backend before it records anything else (VK_NATIVE_CLOSE in
+every recording function): little change on the RSX thread, less GPU
+work.
 
 ## Next
 
