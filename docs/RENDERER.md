@@ -241,7 +241,7 @@ variants per identity.
   mode the PPU no longer computes the term (`HDFURY_NATIVE_GPU_TERM=0`
   keeps it); worldcmp keeps the CPU's as the reference: 327 samples, 22 M
   touched pixels, 0.043% differ, at most 2/255 (GPU sqrt/pow at an
-  encoding step). A-B-B-A against the CPU term, desktop: RSX work 9.07 ->
+  encoding step). A-B-B-A against the CPU term, laptop: RSX work 9.07 ->
   8.57 ms, late frames 191 -> 171, game-thread slack 4.24 -> 4.69 ms
   (small next to the run-to-run drift of that sitting). Draws without the
   inputs fall back to the walker's attribute (none in a race).
@@ -257,7 +257,7 @@ sampled draw goes natively into mirrors of its targets while the engine
 draws the real ones. 342 samples, 20.5 M touched pixels: 0.036% differ,
 none by more than 1/255.
 
-Cost, desktop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
+Cost, laptop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
 12.4 ms, native world 11.6 / 11.5 ms. The walker's per-second split is in
 the `world ms/s` report line (textures, constants and recording lead).
 
@@ -269,6 +269,51 @@ lines) per race: translation ~120 ms, SPIR-V ~17 ms, pipelines ~45 ms (the
 driver's shader cache warm), meshes ~170 ms, Edge records ~15 ms, textures
 ~100 ms. The worst single one is the mesh arena (three 64 MB chunks) at the
 race's first world draw, ~55 ms: to move to track load.
+
+World mode also draws the shadow maps natively (`HDFURY_NATIVE_SHADOW=0`:
+the engine's), and the walker calls the method observer only for the four
+methods that need it (patch 0043; uploads set a flag). Odin, 720p, A-B-B-A
+without / with both: RSX work p50 9.9 / 8.5 / 8.5 / 9.7 ms, GPU ~338 / 247 /
+251 / 306 Mcycles a second.
+
+## 1080p (the default; `HDFURY_RESOLUTION=720`)
+
+A plain launch is now 1080p, full width, drawn natively with edges smoothed.
+`HDFURY_NATIVE=0` is the engine (on the laptop at 1080p: 39 fps against 52).
+
+The game follows the display mode the console reports. At 1080p it renders
+the scene without antialiasing, 1080 high and 1300 to 1920 wide, stretches it
+to 1920 and draws the HUD at full size. Fixed to get there:
+
+- The engine keeps a target at its largest size, so a narrower scene was
+  read back with the unused part: black at the right, and exposure thrown
+  off. It now samples a copy of the part drawn (patch 0044).
+- The exposure average is 240x135, over the 20,000-pixel limit for targets
+  written back to memory: exposure went to its maximum. Now 40,000.
+
+The width: the game narrows the scene when a flip does not finish within
+0.38 ms of the vblank (or the frame runs long). Ours land ~0.7 ms after, so
+it sits at 1300 whatever the load. dynres.cpp holds it at 1900-1920;
+`HDFURY_DYNRES=1` gives the game its own answer back.
+
+Edges (scene_aa.inc, patch 0045): the game does not antialias at 1080p. When
+a draw into the display buffer reads the scene, it gets a copy with the edges
+smoothed (a luma edge search, one full-screen pass), so every scene draw is
+covered and the HUD, drawn after, is not touched. `HDFURY_AA=0` turns it off.
+Real multisampling waits until the draws share render passes: the engine
+still uses one for each of its draws, and each would load and store every
+sample on a tile-based GPU.
+
+Odin, Balanced, clocks equal, fps / RSX work p50 / late frames in 30 s / GPU:
+
+| | engine | native |
+|---|---|---|
+| 1080p, 1300 wide | 55.5, 57.5 / 12.3, 11.8 ms / 122, 64 / ~475 Mcyc/s | 58.4, 59.2 / 8.5, 8.9 ms / 19, 10 / ~250 |
+| 1080p, 1920 wide | 55.6, 54.6 / 11.9, 12.1 ms / 122, 151 / ~500 | 58.4, 59.4 / 8.9, 8.5 ms / 16, 8 / ~277 |
+
+The GPU's maximum is 1,100 MHz. The first native run in a mode has long
+frames from pipeline creation (337 ms over the race, 41 ms worst, against
+57 ms and 1.5 ms once the driver's cache is warm).
 
 ## Next
 

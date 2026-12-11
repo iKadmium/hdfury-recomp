@@ -41,6 +41,7 @@ extern "C" unsigned cellGcm_flip_request_count(void);
 extern "C" volatile uint32_t g_gcm_begin_end_ea;                   /* patch 0039 */
 extern "C" void (*volatile g_rsx_draw_observer)(const void* sf);   /* patch 0039 */
 extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint32_t v);   /* patch 0039 */
+extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
 
 namespace {
 
@@ -297,6 +298,7 @@ extern "C" int hdfury_native_capture_on(void)
             g_prev_obs = g_rsx_draw_observer;
             g_rsx_draw_observer = on_walker_draw;
             g_prev_mobs = g_gcm_method_observer;
+            g_gcm_method_bits = nullptr;   /* every method */
             g_gcm_method_observer = on_walker_method;
             fprintf(stderr, "[native-capture] verify: PPU Edge draws captured at submission, checked against the walker\n");
         }

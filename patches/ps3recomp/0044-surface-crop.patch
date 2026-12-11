@@ -1,0 +1,140 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -124,6 +124,8 @@
+     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
+     int guest_dirty;        /* rendered since guest memory last got a copy   */
+     u32 last_use;           /* g.frames when last bound, sampled or presented */
++    u32 crop, crop_w, crop_h;        /* eng_surface_crop's copy (local patch) */
++    u64 crop_serial;
+ } eng_surface;
+ 
+ typedef struct {
+@@ -956,6 +958,7 @@
+     }
+     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
+     s->feedback_pass = 0;
++    if (s->crop) { g.be->texture_release(g.be->user, s->crop); s->crop = 0; }
+     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+     s->location = location; s->offset = offset;
+     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
+@@ -3456,6 +3459,29 @@
+            s->feedback_pass == g.pass_serial;
+ }
+ 
++/* A title that varies its render size draws a smaller clip into a target kept
++ * at the largest size used (eng_surface_get), then reads that part back as a
++ * texture of its own size, 0..1 across it: WipEout HD's 1080p scene. The
++ * copy of that part to sample, made again after the target is written; 0 to
++ * sample the target itself. (hdfury-recomp local patch.) */
++static u32 eng_surface_crop(eng_surface* s, const rsx_dsp_texture* t)
++{
++    if (!g.be->color_crop || !t->width || !t->height ||
++        (t->width == s->w && t->height == s->h) || t->width > s->w || t->height > s->h ||
++        !(t->format & RSX_TEX_FMT_LINEAR) || (t->format & RSX_TEX_FMT_UNNORM) ||
++        t->pitch != s->pitch || s->aa_grid != (1u | (1u << 8)) ||
++        t->cubemap || t->dimension == 3 || t->mipmaps > 1)
++        return 0;
++    if (s->crop && s->crop_w == t->width && s->crop_h == t->height && s->crop_serial == s->color_serial)
++        return s->crop;
++    const int same = s->crop && s->crop_w == t->width && s->crop_h == t->height;
++    const u32 c = g.be->color_crop(g.be->user, s->handle, t->width, t->height, same ? s->crop : 0u);
++    if (!c) return 0;
++    if (s->crop && s->crop != c) g.be->texture_release(g.be->user, s->crop);
++    s->crop = c; s->crop_w = t->width; s->crop_h = t->height; s->crop_serial = s->color_serial;
++    return c;
++}
++
+ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                               u32 current_zslot, u32 tex_used,
+                               u32 textures[RSX_BE_MAX_TEXTURES],
+@@ -3570,11 +3596,12 @@
+             continue;
+         }
+         if (sampled >= 0) {
++            const u32 crop = eng_surface_crop(&g.surfaces[sampled], &t);   /* local patch */
+             const u32 view = g.be->surface_view
+-                ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
++                ? g.be->surface_view(g.be->user, crop ? crop : g.surfaces[sampled].handle,
+                                      t.remap & 0xFFFFu, t.format)
+                 : 0;
+-            textures[u] = view ? view : g.surfaces[sampled].handle;
++            textures[u] = view ? view : crop ? crop : g.surfaces[sampled].handle;
+             continue;
+         }
+         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -301,6 +301,10 @@
+      * engine owns the returned handle and releases it with texture_release.
+      * 0 rejects the consuming draw; NULL retains the legacy guest-upload route. */
+     u32 (*color_snapshot)(void* user, u32 surface);
++    /* Optional (local patch): a copy of the target's top-left w x h, ordered
++     * as color_snapshot's is, into `into` (an earlier one of the same size and
++     * format: it is returned) or a fresh texture. Released the same way. */
++    u32 (*color_crop)(void* user, u32 surface, u32 w, u32 h, u32 into);
+ 
+     /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
+      * a volume of `depth` slices per level, each slice one upload of decoded
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3603,6 +3603,52 @@
+     return hd;
+ }
+ 
++/* color_crop (local patch): the top-left w x h of a target, as color_snapshot. */
++static u32 vk_eng_color_crop(void* user, u32 surface, u32 w, u32 h, u32 into)
++{
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first */
++    const vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!t || t->snapshot || !w || !h || w > t->w || h > t->h) return 0;
++    vk_eng_obj* o = into ? vk_eng_get(into, VK_ENG_COLOR) : NULL;
++    const int refill = o && o->snapshot && o->fmt == t->fmt && o->w == w && o->h == h;
++    u32 hd = refill ? into : vk_eng_alloc();
++    if (!hd) return 0;
++    int fresh = 0;
++    o = &s_eobj[hd];
++    if (!refill) {
++        fresh = 1;
++        for (u32 i = 0; i < s_snap_pool_n; i++)
++            if (s_snap_pool[i].fmt == t->fmt && s_snap_pool[i].w == w && s_snap_pool[i].h == h) {
++                o->im = s_snap_pool[i].im;
++                s_snap_pool[i] = s_snap_pool[--s_snap_pool_n];
++                fresh = 0;
++                break;
++            }
++        if (fresh && vk_create_image(&o->im, t->fmt, w, h,
++                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++                                     VK_IMAGE_ASPECT_COLOR_BIT)) {
++            vk_destroy_image(&o->im);
++            memset(o, 0, sizeof *o);
++            return 0;
++        }
++        o->kind = VK_ENG_COLOR; o->snapshot = 1;
++        o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h;
++    }
++    const int batch = vk_eb_active();
++    if (batch ? (!s_eb_pending && vk_begin()) : vk_begin()) { if (!refill) vk_eng_release(user, hd); return 0; }
++    if (batch) vk_cmd_after_everything(s_vk.cmd);
++    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL);
++    vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    VkImageCopy c = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                      .extent = { w, h, 1 } };
++    pvkCmdCopyImage(s_vk.cmd, t->im.img, VK_IMAGE_LAYOUT_GENERAL, o->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
++    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    if (batch) { vk_eb_recorded(); return hd; }
++    if (vk_submit_and_wait()) { if (!refill) vk_eng_release(user, hd); return 0; }
++    return hd;
++}
++
+ /* ---- E4: depth snapshots --------------------------------------------------
+  * A depth target read as a texture, which the engine asks for only after a
+  * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
+@@ -6048,6 +6094,7 @@
+     .depth_target_release = vk_eng_depth_target_release,
+     .depth_snapshot       = vk_eng_depth_snapshot,
+     .color_snapshot       = vk_eng_color_snapshot,
++    .color_crop           = vk_eng_color_crop,
+     .pipeline_create      = vk_eng_pipeline_create,
+     .pipeline_release     = vk_eng_pipeline_release,
+     .draw_raw             = vk_eng_draw_raw,

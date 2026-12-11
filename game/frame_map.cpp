@@ -32,6 +32,7 @@ extern uint8_t* vm_base;
 extern "C" unsigned rsx_draw_engine_guest_draws(void);
 extern "C" void (*volatile g_rsx_draw_observer)(const void* sf);   /* patch 0039 */
 extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint32_t v);   /* patch 0039 */
+extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
 
 namespace {
 std::mutex g_mu;
@@ -100,6 +101,7 @@ extern "C" int hdfury_framemap_on(void)
             const char* c = strchr(t, ',');
             g_tr_at = std::chrono::steady_clock::now() + std::chrono::seconds(c ? atoi(c + 1) : 30);
             g_tr_state = 1;
+            g_gcm_method_bits = nullptr;   /* every method */
             g_gcm_method_observer = on_method;
             fprintf(stderr, "[passtrace] armed for target %08X\n", g_tr_target);
         }

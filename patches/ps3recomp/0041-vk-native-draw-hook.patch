@@ -632,8 +632,8 @@
 +VkImageView rsx_vk_native_unbound_view(int cube);
 +/* How many engine image views the backend has destroyed so far, and the
 + * view destroyed i-th (a ring of the last 256): anything a port caches that
-+ * names one (descriptor sets, framebuffers) is stale. Destruction happens
-+ * with the GPU idle, so such objects may be freed then. */
++ * names one (descriptor sets, framebuffers) is stale. Batches in flight may
++ * still use such objects: let them finish before freeing any. */
 +u32 rsx_vk_native_generation(void);
 +VkImageView rsx_vk_native_dead_view(u32 i);
 +/* While the guest's pixel counter is on: a query (in *pool), reset in `cb`

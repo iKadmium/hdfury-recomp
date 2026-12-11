@@ -304,6 +304,7 @@ add_executable(hdfury
     ms_dsp_overlays.cpp
     ms_dsp_native.cpp
     ms_mixer_native.cpp
+    dynres.cpp
     frame_timeline.cpp
     frame_map.cpp
     native_capture.cpp
@@ -347,6 +348,7 @@ target_link_libraries(hdfury PRIVATE hdfury_lifted)
 # func_X_lifted; game code defines func_X and calls func_X_lifted for what it
 # does not handle. Only the defining chunks recompile when this list changes.
 set(HDFURY_PPU_OWNED
+    003AC430    # did the last flip keep up (dynres.cpp: HDFURY_DYNRES)
     003A6880    # Edge submission builder (edge_submit.cpp)
     003A8190    # draw list to the SPU (LiveRcsBlackBox) (live_rcs.cpp)
     0051C9E4    # the game's printf (autosave_probe.cpp, diagnostics)

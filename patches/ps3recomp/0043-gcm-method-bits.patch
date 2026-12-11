@@ -1,0 +1,29 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2438,6 +2438,12 @@
+ volatile u32 g_gcm_begin_end_ea;
+ /* And every 3D method, with its packet's guest address (NULL: none). */
+ void (*volatile g_gcm_method_observer)(u32 ea, u32 method, u32 value);
++/* An observer that cares about few methods gives a table (local patch): a byte
++ * per subchannel-0 method (method >> 2). Bit 7 calls the observer; the rest are
++ * OR'd into g_gcm_method_dirty, without a call, for it to read and clear on
++ * this thread. NULL: every method calls it. */
++const u8* volatile g_gcm_method_bits;
++u8 g_gcm_method_dirty;
+ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
+ {
+     if (m == 0x1808u) g_gcm_begin_end_ea = gcm_io2ea(s_fifo_getoff);
+@@ -3157,7 +3163,12 @@
+                 if (wdiag) { static int eng = -1;
+                   if (eng < 0) eng = rsx_draw_engine_enabled();
+                   { void (*obs)(u32, u32, u32) = g_gcm_method_observer;   /* local patch */
+-                    if (obs) obs(gcm_io2ea(s_fifo_getoff), (subch << 13) | m, vm_read32(dea)); }
++                    if (obs) {
++                        const u8* bits = g_gcm_method_bits;
++                        const u8 b = !bits ? 0x80u : subch ? 0u : bits[(m >> 2) & 0x7FFu];
++                        g_gcm_method_dirty |= (u8)(b & 0x7Fu);
++                        if (b & 0x80u) obs(gcm_io2ea(s_fifo_getoff), (subch << 13) | m, vm_read32(dea));
++                    } }
+                   if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
+ 
+                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
