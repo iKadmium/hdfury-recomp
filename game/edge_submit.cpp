@@ -463,10 +463,14 @@ void edge_submit(ppu_context* ctx)
 
 /* frame_map.cpp (HDFURY_FRAMEMAP): the call, and the commands it wrote. */
 extern "C" void hdfury_framemap_edge_call(ppu_context* ctx, int done);
+/* native_capture.cpp (HDFURY_NATIVE_CAPTURE): what the context holds now. */
+extern "C" void hdfury_native_capture_edge(uint32_t R);
 void (func_003A6880)(ppu_context* ctx)
 {
     g_calls.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t R = (uint32_t)ctx->gpr[3];
     hdfury_framemap_edge_call(ctx, 0);
     edge_submit(ctx);
     hdfury_framemap_edge_call(ctx, 1);
+    hdfury_native_capture_edge(R);
 }
