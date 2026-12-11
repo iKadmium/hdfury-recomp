@@ -386,6 +386,51 @@ The plan, in order:
 Not planned: speeding up the walker's per-word path. It would help, but it is
 the part steps 2 and 3 remove.
 
+### Where an RCS draw's state comes from (notes from the lifted code)
+
+Step 3 needs a draw's state from the game's data rather than from the
+registers the walker rebuilt. Read from the disassembly (clean RE: these are
+notes on what the code reads, not a translation of it). Rc is the render
+context the RCS interpreter keeps (live_rcs.cpp), flags its dirty word at
+Rc+4.
+
+- **Material**: op 0x13 sets the material table (Rc+0xC4) and op 0x1B its
+  index (Rc+0xCC); the material is `table[index]`. Ops 0x11/0x12 set a pass
+  key pair (Rc+0xD0, Rc+0xD4).
+- **Technique** (0x3A73F8): the material's technique list (material+0xC: a
+  count, then 64-byte techniques) searched for the one whose key pair matches
+  the pass; its index is kept in Rc+0xE0 (and Rc+0xE4 caches the last hit).
+- **Material state** (op 0x1C, 0x3A5F58 then 0x3A74C8), for technique T:
+  - T+0x20 an effect id; when it differs from the last one (Rc+0xEC), the
+    effect record E = T+0x10 is loaded: its vertex program record at
+    E + u16(E+0x16) (program and default constants), and its vertex inputs
+    (count u16(E+0xA), pairs (attribute id, slot) at E + u16(E+0x10)) into
+    Rc+0xF0..0x12C; inputs no longer used are disabled.
+  - The parameter binder (0x5914E8), over T's binding list (T+0x28, count
+    T+8): each binding is two u16. The first picks the table, the per-draw
+    matrix palette (top bits 11, Rc+0xD8) or the material's parameters
+    (material+0x34), and an index into it; entries are 32 bytes, a data
+    pointer at +0x18 and a count (or a texture object) at +0x1C. The second
+    is either a texture unit (top bit set: the texture object is loaded on
+    it) or a vertex constant register (the entry's count of vec4s, by
+    writers specialised for 1 and 4).
+  - The fragment program: T+0x14's record, as it is (0x591A70 patches its
+    constants in place), or, when Rc+4 bit 0x800, a copy in a ring with the
+    material's constants patched in (0x3B1BB8, 0x591738); set by 0x460D38.
+- **Render state** (op 0x1D, 0x3A5EE8 then 0x3A7D30): a record with a flag
+  word at +0x10 (depth test and write, blend on, alpha test, and more) and
+  fields: blend factors u16 at +0x14/+0x16, alpha function +0x18 and
+  reference +0x1C (a float, times 255).
+- **Palette**: ops 0x16/0x17/0x15 set entry a's data pointer and count
+  (palette + 32a + 24/28): the per-draw matrices.
+- **Draw**: op 0x30, the Edge builder (0x3A6880, already native).
+
+So the native renderer can take an RCS draw's whole state from these
+records: programs and inputs from E, constants and textures from the
+bindings, the fragment program from T, render state from the state record.
+Next: a resolver that does, checked draw by draw against the registers the
+walker rebuilds for the same draw, before any draw relies on it.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass
