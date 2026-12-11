@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <mutex>
 #include <unordered_map>
 #include <thread>
@@ -626,7 +627,8 @@ uint64_t active_vp()
     return g_vp_hash = h;
 }
 
-struct Variant { uint64_t vp, rs; NPipe np; };
+struct Variant { uint64_t vp, rs; NPipe np; uint32_t tex_used; };
+void resolve_textures(uint32_t tex_used);
 struct Mat { uint64_t engine_key = 0, rs_hash = 0, layout = 0, vp = 0, fp = 0; uint32_t tex = 0; bool ok = false; unsigned long long uses = 0;
              std::vector<Variant> variants; };
 unsigned long long g_var_hits, g_var_misses;
@@ -668,7 +670,7 @@ void material(const rsx_engine_native_draw* d, const Record& r)
     /* the per-draw check: the active vertex program and the render state */
     const uint64_t vp = active_vp(), rs = rsx_draw_engine_hash_render_state(d->rs, 1469598103934665603ull);
     for (const Variant& v : m.variants)
-        if (v.vp == vp && v.rs == rs) { g_var_hits++; return; }
+        if (v.vp == vp && v.rs == rs) { g_var_hits++; resolve_textures(v.tex_used); return; }
     g_var_misses++;
     if (!g_nvk.ready) {
         rsx_vk_native_ctx c;
@@ -677,9 +679,129 @@ void material(const rsx_engine_native_draw* d, const Record& r)
     rsx_engine_translation t;
     if (rsx_draw_engine_translate(&t) != 0) { g_mat_fail_tr++; return; }
     g_mat_engine_keys[t.key]++;
-    Variant v{ vp, rs, build_pipeline(t) };
+    Variant v{ vp, rs, build_pipeline(t), t.tex_used };
+    resolve_textures(t.tex_used);
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
     m.variants.push_back(v);
+}
+
+/* ---- native textures ---------------------------------------------------------
+ * A texture the scene samples is data the game loaded (decoded here once, by
+ * identity) or one of the engine's render targets (surface-backed: left to
+ * the engine for now). Decoding uses the texture library the engine uses
+ * (rsx_texture_mip_chain / rsx_texture_decode: block-compressed levels pass
+ * through as they are); the images come from the backend's texture_create /
+ * _upload, so native draws bind them like engine textures. Volumes are not
+ * handled yet. */
+struct TexKey {
+    uint32_t location, offset, format, wh, levels, pitch, cube, remap;
+    bool operator<(const TexKey& o) const {
+        return std::tie(location, offset, format, wh, levels, pitch, cube, remap) <
+               std::tie(o.location, o.offset, o.format, o.wh, o.levels, o.pitch, o.cube, o.remap); }
+};
+struct NTex { uint32_t handle = 0; bool ok = false; };
+std::map<TexKey, NTex> g_ntex;
+unsigned long long g_ntex_bytes, g_ntex_fail, g_ntex_volume;
+std::vector<uint8_t> g_staging;
+
+/* The native texture for unit u (handle; 0 if it cannot be made), or -1 if it
+ * is surface-backed. */
+long long native_texture(const rsx_dsp_texture& t)
+{
+    const uint32_t base = t.format & 0x9Fu;   /* LN/UN modifier bits off */
+    const bool compressed = base == 0x86u || base == 0x87u || base == 0x88u;   /* DXT1/23/45 */
+    if (!compressed && rsx_draw_engine_surface_at(t.location, t.offset)) return -1;
+    const uint32_t depth = (t.dimension == 3 && !t.cubemap) ? t.depth : 1u;
+    if (depth > 1) { g_ntex_volume++; return 0; }
+    const TexKey k{ t.location, t.offset, t.format, t.width << 16 | t.height, t.mipmaps, t.pitch, t.cubemap, t.remap & 0xFFFFu };
+    auto it = g_ntex.find(k);
+    if (it != g_ntex.end()) return it->second.ok ? it->second.handle : 0;
+    NTex& n = g_ntex[k];
+    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+    const uint32_t nlv = rsx_texture_mip_chain(t.format, t.width, t.height, t.mipmaps, t.pitch, lv);
+    if (!nlv || !lv[0].tl.face_bytes) { g_ntex_fail++; return 0; }
+    const uint32_t faces = t.cubemap ? 6u : 1u;
+    const uint32_t face_stride = t.cubemap ? rsx_texture_cube_face_stride(t.format, t.width, t.height, t.mipmaps, t.pitch) : 0u;
+    const uint32_t ea = cellGcmResolveLocated(t.location == RSX_LOCATION_LOCAL, t.offset);
+    if (!ea || ea >= 0xF0000000u) { g_ntex_fail++; return 0; }
+    const rsx_draw_backend* be = rsx_draw_engine_backend();
+    const uint32_t h = be->texture_create(be->user, rsx_draw_engine_texfmt(lv[0].tl.fmt), t.width, t.height, nlv, faces,
+                                          t.remap & 0xFFFFu, t.format);
+    if (!h) { g_ntex_fail++; return 0; }
+    for (uint32_t f = 0; f < faces; f++) {
+        const uint8_t* face = vm_base + ea + (size_t)f * face_stride;
+        for (uint32_t m = 0; m < nlv; m++) {
+            const rsx_tex_layout& tl = lv[m].tl;
+            g_staging.resize((size_t)tl.dst_row_bytes * tl.rows);
+            rsx_texture_decode(g_staging.data(), tl.dst_row_bytes, face + lv[m].offset, lv[m].w, lv[m].h, &tl,
+                               rsx_texture_argb_is_rgba());
+            be->texture_upload(be->user, h, f, m, lv[m].w, lv[m].h, g_staging.data(), tl.dst_row_bytes, tl.rows);
+            g_ntex_bytes += (unsigned long long)tl.dst_row_bytes * tl.rows;
+        }
+    }
+    n.handle = h; n.ok = true;
+    return h;
+}
+
+/* A main-scene draw's textures, natively: how many draws could bind every
+ * unit their program samples without the engine. */
+unsigned long long g_tex_draws_native, g_tex_draws_surface, g_tex_draws_failed;
+void resolve_textures(uint32_t tex_used)
+{
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    bool surface = false, failed = false;
+    for (uint32_t u = 0; u < 16; u++) {
+        if (!(tex_used >> u & 1u)) continue;
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(w, u, &t);
+        if (!t.enabled) continue;
+        const long long r = native_texture(t);
+        if (r < 0) surface = true;
+        else if (r == 0) failed = true;
+    }
+    (surface ? g_tex_draws_surface : failed ? g_tex_draws_failed : g_tex_draws_native)++;
+}
+
+/* ---- HDFURY_NATIVE=materials also counts the textures the scene samples ----
+ * Per enabled unit of each main-scene draw: (location, offset, format,
+ * size, levels, cube, dimension); a texture whose address is a surface some
+ * draw rendered into counts as surface-backed (it must come from the
+ * engine's image, not a one-time decode). */
+std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, unsigned long long> g_tex_seen;
+std::set<uint64_t> g_targets_seen;   /* location << 32 | offset of colour and depth targets */
+void texture_census(const rsx_engine_native_draw* d)
+{
+    const rsx_dsp_surface& sf = *d->sf;
+    for (int i = 0; i < 4; i++) if (sf.color_target) g_targets_seen.insert((uint64_t)sf.color_location[i] << 32 | sf.color_offset[i]);
+    g_targets_seen.insert((uint64_t)sf.zeta_location << 32 | sf.zeta_offset);
+    if (!sf.color_target || !sf.antialias) return;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    for (uint32_t u = 0; u < 16; u++) {
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(w, u, &t);
+        if (!t.enabled) continue;
+        g_tex_seen[{ t.location, t.offset, t.format, t.width << 16 | t.height, t.mipmaps << 8 | t.cubemap << 4 | t.dimension, 0 }]++;
+    }
+}
+void texture_report()
+{
+    std::map<uint32_t, int> fmts;
+    size_t surf = 0, local = 0;
+    unsigned long long uses = 0;
+    for (auto& [k, n] : g_tex_seen) {
+        fmts[std::get<2>(k) & 0x9Fu]++;   /* base format, LN/UN bits off */
+        if (g_targets_seen.count((uint64_t)std::get<0>(k) << 32 | std::get<1>(k))) surf++;
+        if (std::get<0>(k) == 0) local++;
+        uses += n;
+    }
+    fprintf(stderr, "[textures] %zu distinct textures sampled by the scene (%zu in local memory, %zu surface-backed), %llu binds; formats:",
+            g_tex_seen.size(), local, surf, uses);
+    for (auto& [f, n] : fmts) fprintf(stderr, " %02X:%d", f, n);
+    fputc('\n', stderr);
+    fprintf(stderr, "[textures] native: %zu textures decoded (%.1f MB), %llu failed, %llu volumes skipped; scene draws with every "
+            "texture native %llu, needing a surface %llu, with a failed texture %llu\n",
+            g_ntex.size(), g_ntex_bytes / 1048576.0, g_ntex_fail, g_ntex_volume,
+            g_tex_draws_native, g_tex_draws_surface, g_tex_draws_failed);
 }
 
 void material_report()
@@ -691,6 +813,7 @@ void material_report()
     fprintf(stderr, "[materials] %zu identities; native pipelines built %llu, failed %llu, not translated %llu; "
             "%zu engine classes; per-draw check: %llu hits, %llu misses\n",
             g_mats.size(), g_np_built, g_np_failed, g_mat_fail_tr, g_mat_engine_keys.size(), g_var_hits, g_var_misses);
+    texture_report();
 }
 
 /* The render pass left open between native draws on one target. */
@@ -719,6 +842,7 @@ int native_draw(const rsx_engine_native_draw* d)
     if (g_mode == 3) return 0;   /* census only */
     if (g_mode == 4) {           /* materials: translation coverage only */
         if (id) material(d, g_rec[id & (kRecords - 1)]);
+        texture_census(d);
         material_report();
         return 0;
     }

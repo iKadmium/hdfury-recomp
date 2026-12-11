@@ -379,7 +379,21 @@
      if (s_e2.scratch_depth.view && s_e2.scratch_w >= w && s_e2.scratch_h >= h)
          return s_e2.scratch_depth.view;
      vk_eng_drop_framebuffers();
-@@ -5243,6 +5308,7 @@
+@@ -5066,6 +5131,13 @@
+     return ((int)o->cube == want_cube) ? o->im.view : VK_NULL_HANDLE;
+ }
+ 
++static VkImageView vk_eng_dummy_cube_view(void);
++static VkImageView vk_eng_dummy_2d_view(void);
++/* For a port's native draws (local patch): what an engine draw binds. */
++VkImageView rsx_vk_native_texture_view(u32 handle, int cube) { return vk_eng_sample_view(handle, cube); }
++VkSampler rsx_vk_native_sampler(const rsx_be_sampler_desc* d) { return vk_eng_sampler(d); }
++VkImageView rsx_vk_native_unbound_view(int cube) { return cube ? vk_eng_dummy_cube_view() : vk_eng_dummy_2d_view(); }
++
+ /* What an engine draw samples on a unit with nothing bound: transparent
+  * black (0,0,0,0), the Metal backend's placeholder, as a 1x1 2D texture and
+  * a 1x1 cube, each made on first use. A material that reads a unit the title
+@@ -5243,6 +5315,7 @@
  static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
                          u32 rows, u32 row_bytes)
  {
@@ -387,7 +401,7 @@
      if (!vk_eb_active()) return -2;
      const VkDeviceSize bytes = (VkDeviceSize)tight * rows;
      if (!bytes || bytes > s_eb.sb_cap) return -2;
-@@ -5315,6 +5381,7 @@
+@@ -5315,6 +5388,7 @@
  /* Before the draw's render pass, in the open batch: its slot index, or -1. */
  static int vk_gp_begin(VkCommandBuffer cb, u32 pipe)
  {
@@ -395,7 +409,7 @@
      if (!vk_gp_on()) return -1;
      const u32 k = s_eb.cur;
      if (k >= 4u || s_gp.used[k] >= VK_GP_DRAWS) return -1;
-@@ -5326,6 +5393,7 @@
+@@ -5326,6 +5400,7 @@
  }
  static void vk_gp_end(VkCommandBuffer cb, int i)
  {
@@ -403,7 +417,7 @@
      if (i < 0) return;
      pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_gp.pool, s_eb.cur * 2u * VK_GP_DRAWS + 2u * (u32)i + 1u);
  }
-@@ -5402,6 +5470,7 @@
+@@ -5402,6 +5477,7 @@
  
  static void vk_eng_flush(void)
  {
@@ -411,7 +425,7 @@
      if (!s_eb_pending) return;
      s_eb_pending = 0;               /* first: the submit below must not re-enter */
      if (s_eb.on == 1 && s_eb.nslots > 1) {
-@@ -5579,6 +5648,7 @@
+@@ -5579,6 +5655,7 @@
   * or -1. */
  static int vk_zp_begin(VkCommandBuffer cb)
  {
@@ -419,7 +433,7 @@
      if (!s_zp.enabled || s_zp.on != 1) return -1;
      const u32 q = s_zp.next++ % VK_ZP_QUERIES;
      pvkCmdResetQueryPool(cb, s_zp.pool, q, 1);
-@@ -5611,6 +5681,7 @@
+@@ -5611,6 +5688,7 @@
  
  static int vk_arb_start(u32 surface, u32 location, u32 offset, u32 pitch)
  {
@@ -427,7 +441,7 @@
      vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
      if (!o || o->bpp != 4u || !vk_eb_active()) return 0;
      const u32 i = s_arb_next;
-@@ -5655,9 +5726,43 @@
+@@ -5655,9 +5733,43 @@
      VK_LOG("zpass: pixel counts measured\n");
  }
  
@@ -471,7 +485,7 @@
      vk_zp_setup();
      if (!s_e2.pipeline || !vertex_count) return raw ? 1 : 0;
      if (!raw && (!vertices || !stride)) return 0;
-@@ -5686,6 +5791,7 @@
+@@ -5686,6 +5798,7 @@
      if (!dview) return 0;
      const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
  
@@ -479,7 +493,7 @@
      VkPipeline pipe = raw ? vk_raw_variant(P, (u32)topology - 1u, raw)
                            : vk_eng_variant(P, (u32)topology - 1u);
      if (raw && !pipe) return 1;
-@@ -5938,6 +6044,7 @@
+@@ -5938,6 +6051,7 @@
   * -------------------------------------------------------------------------*/
  static int vk_init_all(u32 width, u32 height, const char* title)
  {
@@ -489,7 +503,7 @@
      s_vk.width  = width  ? width  : 1280;
 --- a/libs/video/rsx_vulkan_backend.h
 +++ b/libs/video/rsx_vulkan_backend.h
-@@ -123,6 +123,56 @@
+@@ -123,6 +123,63 @@
   * backend. */
  int  rsx_vulkan_backend_guest_programs(void);
  
@@ -538,6 +552,13 @@
 +} rsx_vk_native_pstate;
 +int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
 +                                 rsx_vk_native_pstate* out);
++/* Texture resources as an engine draw binds them: the view to sample a
++ * texture handle (texture_create's, or a surface view) through (NULL if it
++ * is not one, or its cube-ness differs), the sampler for a description, the
++ * placeholder for a unit with nothing bound. */
++VkImageView rsx_vk_native_texture_view(u32 handle, int cube);
++VkSampler rsx_vk_native_sampler(const rsx_be_sampler_desc* d);
++VkImageView rsx_vk_native_unbound_view(int cube);
 +/* A host-visible, mapped buffer from the backend's allocator. 0 on success. */
 +int rsx_vk_native_host_buffer(unsigned long long size, unsigned usage, VkBuffer* buf,
 +                              VkDeviceMemory* mem, void** ptr);

@@ -133,10 +133,30 @@
      rsx_vertex_layout_plan layout;
      eng_vertex_layout(&layout);
      dc_fetch(&layout, rebuild, prim);
-@@ -4769,6 +4849,36 @@
+@@ -4769,6 +4849,56 @@
      return &g.rsx;
  }
  
++/* For a port's own texture cache (local patch; rsx_draw_engine.h). */
++const rsx_draw_backend* rsx_draw_engine_backend(void) { return g.be; }
++rsx_be_format rsx_draw_engine_texfmt(rsx_texfmt f) { return eng_texfmt(f); }
++void rsx_draw_engine_sampler(u32 unit, rsx_be_sampler_desc* out)
++{
++    rsx_dsp_texture t;
++    eng_get_texture(unit, &t);
++    memset(out, 0, sizeof *out);
++    eng_decode_sampler(t.filter, t.wrap, t.control0, out);
++    out->border = eng_border_class(t.format, t.border_color);
++}
++int rsx_draw_engine_surface_at(u32 location, u32 offset)
++{
++    for (u32 i = 0; i < g.n_surfaces; i++)
++        if (g.surfaces[i].handle && g.surfaces[i].location == location && g.surfaces[i].offset == offset) return 1;
++    for (u32 i = 0; i < g.n_zdepths; i++)
++        if (g.zdepths[i].location == location && g.zdepths[i].offset == offset && g.zdepths[i].depth_serial) return 1;
++    return 0;
++}
++
 +int rsx_draw_engine_translate(rsx_engine_translation* out)
 +{
 +    memset(out, 0, sizeof *out);
@@ -172,7 +192,7 @@
      if (!g.ready || !g.be->readback) return 0;
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -359,6 +359,46 @@
+@@ -359,6 +359,57 @@
  /* Register the backend the engine drives. Passing NULL unregisters it. */
  void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
  
@@ -215,6 +235,17 @@
 +    u32 rt_count;
 +} rsx_engine_translation;
 +int rsx_draw_engine_translate(rsx_engine_translation* out);
++
++/* For a port's own texture cache (local patch). The backend the engine
++ * drives (its texture_create/_upload/_release make the port's images too);
++ * the backend format a decoded layout's host format maps to; texture unit
++ * `unit`'s sampler as the engine would describe it; and whether a colour
++ * surface or a written depth target sits at (location, offset) -- such a
++ * texture is the engine's render target, not data to decode. Walker thread. */
++const rsx_draw_backend* rsx_draw_engine_backend(void);
++rsx_be_format rsx_draw_engine_texfmt(rsx_texfmt f);
++void rsx_draw_engine_sampler(u32 unit, rsx_be_sampler_desc* out);
++int rsx_draw_engine_surface_at(u32 location, u32 offset);
 +
  /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
   * "dispatch" (or the backend asked for it by default) and a backend has been
