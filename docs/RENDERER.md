@@ -425,6 +425,26 @@ Rc+4.
   (palette + 32a + 24/28): the per-draw matrices.
 - **Draw**: op 0x30, the Edge builder (0x3A6880, already native).
 
+- **What they set**, register by register (native_resolve.cpp has the
+  rules): the vertex program record also carries its input and output masks
+  (0x1FF0/0x1FF4), 0x1EF8 and its own constants (loaded only when the effect
+  changes); the fragment program header its shader control word (0x1D60) and
+  two masks that make the texture-coordinate controls (0x0B40..); the render
+  state record, with the render context's flags, sets depth test and write,
+  blend, alpha test, factors, function and reference, colour masks
+  (0x324/0x370) and 0x1D7C, with a masked case where the context turns a
+  material's blending and alpha test off.
+
+Checked two ways (HDFURY_RESOLVE): **verify**, every register, constant and
+program word the resolver says a draw sets against the walker at that draw;
+**mirror**, the walker's whole state at a stream's start (a marker) plus the
+resolved state, against the walker's whole state at every draw. In a 60 s
+race, 1.23 M draws: in every stream whose draws all have records, no
+difference at any draw. The differences left (917 draws) all follow one of the
+321 draws the Edge builder gives no record (0.03%): those streams would keep
+their commands. So the stream's commands carry nothing a draw reads that the
+game's data does not say.
+
 So the native renderer can take an RCS draw's whole state from these
 records: programs and inputs from E, constants and textures from the
 bindings, the fragment program from T, render state from the state record.

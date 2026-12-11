@@ -170,6 +170,9 @@ extern "C" void hdfury_resolve_rcs(uint32_t Rc);      /* native_resolve.cpp */
 extern "C" void hdfury_resolve_rcs_done(void);
 extern "C" void hdfury_resolve_rs(uint32_t Rc);
 extern "C" void hdfury_resolve_stream(void);
+extern "C" void hdfury_resolve_material(uint32_t Rc, int after);
+extern "C" uint32_t hdfury_resolve_stream_mark(int end);
+extern "C" int hdfury_gcm_put2(ppu_context* ctx, uint32_t gcm, uint32_t w0, uint32_t w1);   /* edge_submit.cpp */
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 namespace {
 constexpr uint32_t kScratch = 0x40000;   /* R copy, shadow context, palette; shadow buffer from 0x20000 */
@@ -257,6 +260,8 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
     if (!shadow) { hdfury_framemap_rcs_begin(ctx); hdfury_resolve_stream(); }
     hdfury_native_capture_rcs(1);
     const uint32_t site_lr = (uint32_t)ctx->lr, seg_start = rd32(rd32(Rc + 0x154) + 8);
+    if (!shadow)   /* native_resolve.cpp (HDFURY_RESOLVE=mirror): where the stream starts, for the walker */
+        if (const uint32_t m = hdfury_resolve_stream_mark(0)) hdfury_gcm_put2(ctx, rd32(Rc + 0x154), (1u << 18) | 0x0100u, m);
     i = 0;
     for (;;) {
         const uint32_t op = rd32(list + 4 * i);
@@ -272,8 +277,10 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         case 0x1B: if (rd32(Rc + 0xCC) != a) flags(0x1F0000); wr32(Rc + 0xCC, a); break;
         case 0x2D: wr32(Rc + 0x14C, a); wr32(Rc + 0x150, b); break;
         case 0x2B: wr32(Rc + 4, a ? (rd32(Rc + 4) | 0x2000u) : (rd32(Rc + 4) & ~0x2000u)); break;
-        case 0x1C:
-            call_guest(ctx, func_003A5F58, Rc, 0); break;
+        case 0x1C: if (!shadow) hdfury_resolve_material(Rc, 0);
+                   call_guest(ctx, func_003A5F58, Rc, 0);
+                   if (!shadow) hdfury_resolve_material(Rc, 1);
+                   break;
         case 0x1D: if (!shadow) hdfury_resolve_rs(Rc);
                    call_guest(ctx, func_003A5EE8, Rc, 0); break;
         case 0x30: if (!shadow) { hdfury_framemap_rcs_draw(Rc, a); hdfury_resolve_rcs(Rc); }
@@ -286,6 +293,8 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
     }
     hdfury_native_capture_rcs(0);
     if (!shadow) hdfury_framemap_rcs_end(n);
+    if (!shadow)   /* ... and where it ends */
+        if (const uint32_t m = hdfury_resolve_stream_mark(1)) hdfury_gcm_put2(ctx, rd32(Rc + 0x154), (1u << 18) | 0x0100u, m);
     if (!put_ret(ctx, rd32(Rc + 0x154))) g_nat_fail++;
     if (!shadow) {   /* where the stream's commands went (a segment switch mid-stream: to its end) */
         const uint32_t g = rd32(Rc + 0x154);

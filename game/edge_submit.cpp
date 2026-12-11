@@ -308,6 +308,16 @@ uint32_t reserve(ppu_context* ctx, uint32_t gcm, uint32_t n)
 }
 
 std::atomic<unsigned long long> g_native_calls{0}, g_native_jobs{0}, g_native_fail{0};
+}  // namespace
+/* live_rcs.cpp: two words into the game's command stream (0: no room). */
+extern "C" int hdfury_gcm_put2(ppu_context* ctx, uint32_t gcm, uint32_t w0, uint32_t w1)
+{
+    const uint32_t p = reserve(ctx, gcm, 2);
+    if (!p) return 0;
+    wr32(p, w0); wr32(p + 4, w1);
+    return 1;
+}
+namespace {
 
 /* The part of a draw's class the segment decides (native_render.cpp): its
  * vertex attribute formats, and the renderer's mode bit 0x2000 (RCS op 2B). */

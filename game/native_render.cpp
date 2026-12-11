@@ -57,6 +57,7 @@ extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint3
 extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
 extern "C" uint32_t hdfury_resolve_current(void);         /* native_resolve.cpp */
 extern "C" void hdfury_resolve_check(uint32_t id);
+extern "C" void hdfury_resolve_marker(uint32_t v);
 extern "C" uint8_t g_gcm_method_dirty;
 
 extern "C" int hdfury_native_on(void);
@@ -94,6 +95,7 @@ void on_method(uint32_t ea, uint32_t m, uint32_t v)
 {
     if (g_prev_mobs) g_prev_mobs(ea, m, v);
     if ((m & 0x1FFFCu) == 0x0100u && (v & 0xFF000000u) == kMarkerTag) g_armed = v & 0xFFFFFFu;
+    if ((m & 0x1FFFCu) == 0x0100u && ((v >> 24) == 0x53u || (v >> 24) == 0x45u)) hdfury_resolve_marker(v);   /* a stream's ends */
     {   /* the active vertex program changed: its identity is recomputed at the next draw */
         const uint32_t mm = m & 0x1FFFCu;
         if ((mm >= 0x0B80u && mm < 0x0C00u) || mm == 0x1E9Cu || mm == 0x1EA0u) g_vp_dirty = true;
@@ -2027,7 +2029,7 @@ int native_draw(const rsx_engine_native_draw* d)
     const uint32_t id = g_armed;
     g_armed = 0;
     take_method_flags();
-    if (id) hdfury_resolve_check(g_rec[id & (kRecords - 1)].res);
+    hdfury_resolve_check(id ? g_rec[id & (kRecords - 1)].res : 0);
     census(d, id != 0);
     res_log(d);
     if (g_mode == 3) return 0;   /* census only */
