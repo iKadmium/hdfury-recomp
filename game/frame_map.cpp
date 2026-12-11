@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -30,6 +31,7 @@
 extern uint8_t* vm_base;
 extern "C" unsigned rsx_draw_engine_guest_draws(void);
 extern "C" void (*volatile g_rsx_draw_observer)(const void* sf);   /* patch 0039 */
+extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint32_t v);   /* patch 0039 */
 
 namespace {
 std::mutex g_mu;
@@ -50,6 +52,11 @@ std::chrono::steady_clock::time_point g_t0;
 
 void report_passes_locked();
 void on_draw(const void* p);
+void on_method(uint32_t ea, uint32_t m, uint32_t v);
+void trace_draw(uint32_t color, uint32_t zeta);
+extern uint32_t g_tr_target;
+extern int g_tr_state;
+extern std::chrono::steady_clock::time_point g_tr_at;
 uint32_t rd32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 /* A 64-bit stack slot's low word (the game's addresses are 32-bit). */
 uint32_t rd64lo(uint32_t ea) { return ea && ea < 0xF0000000u ? rd32(ea + 4) : 0; }
@@ -69,7 +76,8 @@ void report_locked()
     for (auto& [f, n] : g_direct) {
         fprintf(stderr, "[framemap] %08X (%s): %.0f/s; from", f,
                 f == 0x460D38u ? "set fragment program" : f == 0x461238u ? "indexed draw" :
-                f == 0x4613D0u ? "draw arrays" : "begin/end draw", n / secs);
+                f == 0x4613D0u ? "draw arrays" : f == 0x461124u || f == 0x46119Cu ? "begin/end draw" :
+                "vertex constants", n / secs);
         for (auto& [k, m] : g_direct_by) if (k.first == f && m / secs >= 1) fprintf(stderr, " %08X:%.0f", k.second, m / secs);
         fputc('\n', stderr);
     }
@@ -87,6 +95,14 @@ extern "C" int hdfury_framemap_on(void)
     if (g_on < 0) {
         g_on = getenv("HDFURY_FRAMEMAP") ? 1 : 0;
         if (g_on) { g_t0 = std::chrono::steady_clock::now(); g_rsx_draw_observer = on_draw; fprintf(stderr, "[framemap] on\n"); }
+        if (const char* t = getenv("HDFURY_PASSTRACE")) {
+            g_tr_target = (uint32_t)strtoul(t, nullptr, 16) & 0x7FFFFFFFu;
+            const char* c = strchr(t, ',');
+            g_tr_at = std::chrono::steady_clock::now() + std::chrono::seconds(c ? atoi(c + 1) : 30);
+            g_tr_state = 1;
+            g_gcm_method_observer = on_method;
+            fprintf(stderr, "[passtrace] armed for target %08X\n", g_tr_target);
+        }
     }
     return g_on;
 }
@@ -144,6 +160,51 @@ void on_draw(const void* p)
     }
     g_frame.back().draws++;
     g_frame.back().by_site[site]++;
+    trace_draw(color, zeta);
+}
+
+/* ---- HDFURY_PASSTRACE=<surface offset hex>[,<delay s>] ---------------------
+ * Once, after <delay> s (default 30), one frame's 3D methods around the
+ * draws into that target (colour or depth offset as the pass list prints
+ * it, without the location bit): from 150 methods before its first draw to
+ * its last, each with the caller of the game function that wrote it (0: a
+ * write the frame map does not attribute). Through the walker's method
+ * observer (patch 0039). */
+struct Meth { uint32_t ea, m, v; };
+std::vector<Meth> g_tr;              /* this frame's methods */
+size_t g_tr_first = SIZE_MAX, g_tr_last = 0;
+unsigned g_tr_flip = ~0u;
+uint32_t g_tr_target;
+int g_tr_state = -1;                 /* -1 unread, 0 off/done, 1 armed */
+std::chrono::steady_clock::time_point g_tr_at;
+
+void trace_frame_end()
+{
+    if (g_tr_first != SIZE_MAX) {
+        const size_t a = g_tr_first > 150 ? g_tr_first - 150 : 0;
+        fprintf(stderr, "[passtrace] target %08X: methods %zu..%zu of the frame\n", g_tr_target, a, g_tr_last);
+        for (size_t i = a; i <= g_tr_last && i < g_tr.size(); i++)
+            fprintf(stderr, "[passtrace] %08X  %04X = %08X  by %08X\n", g_tr[i].ea, g_tr[i].m, g_tr[i].v, site_of(g_tr[i].ea));
+        g_tr_state = 0;
+    }
+    g_tr.clear(); g_tr_first = SIZE_MAX; g_tr_last = 0;
+}
+
+void on_method(uint32_t ea, uint32_t m, uint32_t v)
+{
+    if (g_tr_state != 1 || std::chrono::steady_clock::now() < g_tr_at) return;
+    const unsigned flip = cellGcm_flip_request_count();
+    if (flip != g_tr_flip) { trace_frame_end(); g_tr_flip = flip; if (g_tr_state != 1) return; }
+    if (g_tr.size() < 400000) g_tr.push_back({ ea, m, v });
+}
+
+void trace_draw(uint32_t color, uint32_t zeta)
+{
+    if (g_tr_state != 1 || g_tr.empty()) return;
+    if ((color & 0x7FFFFFFFu) == g_tr_target || (zeta & 0x7FFFFFFFu) == g_tr_target) {
+        if (g_tr_first == SIZE_MAX) g_tr_first = g_tr.size() - 1;
+        g_tr_last = g_tr.size() - 1;
+    }
 }
 
 void report_passes_locked()
@@ -161,12 +222,22 @@ extern "C" void hdfury_framemap_rcs_range(uint32_t lo, uint32_t hi, uint32_t sit
 {
     if (!hdfury_framemap_on() || hi <= lo) return;
     std::lock_guard<std::mutex> l(g_rmu);
+    /* Older ranges overlapping [lo, hi) keep what lies outside it: a writer
+     * called inside an RCS stream splits the stream's range, which stays
+     * the stream's around it. */
     auto it = g_ranges.lower_bound(lo);
-    if (it != g_ranges.begin()) {   /* one starting below lo may reach into it */
+    if (it != g_ranges.begin()) {
         auto p = std::prev(it);
         if (p->second.first > lo) it = p;
     }
-    while (it != g_ranges.end() && it->first < hi) it = g_ranges.erase(it);
+    std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t>>> keep;
+    while (it != g_ranges.end() && it->first < hi) {
+        const uint32_t olo = it->first, ohi = it->second.first, osite = it->second.second;
+        if (olo < lo) keep.push_back({ olo, { lo, osite } });
+        if (ohi > hi) keep.push_back({ hi, { ohi, osite } });
+        it = g_ranges.erase(it);
+    }
+    for (auto& k : keep) g_ranges[k.first] = k.second;
     g_ranges[lo] = { hi, site };
 }
 
@@ -258,8 +329,8 @@ uint32_t gcm_cur(uint32_t c)
         const uint32_t before = gcm_cur(c);                                      \
         func_##ADDR##_lifted(ctx);                                               \
         const uint32_t after = gcm_cur(c);                                       \
-        if (before && after > before && 0x##ADDR##u != 0x460D38u)                \
-            hdfury_framemap_rcs_range(before, after, lr);   /* draws only */      \
+        if (before && after > before && after - before < 0x4000u)                                            \
+            hdfury_framemap_rcs_range(before, after, lr);                        \
     }
 /* ---- shaders: how many distinct programs the game binds ------------------
  * 0x45ED7C loads a vertex program (r4 load slot, r5 instruction count,
@@ -286,6 +357,11 @@ void (func_0045ED7C)(ppu_context* ctx)
             std::lock_guard<std::mutex> l(g_mu);
             g_vps.insert(h);
         }
+        const uint32_t c = (uint32_t)ctx->gpr[3], lr = (uint32_t)ctx->lr, before = gcm_cur(c);
+        func_0045ED7C_lifted(ctx);
+        const uint32_t after = gcm_cur(c);
+        if (before && after > before && after - before < 0x4000u) hdfury_framemap_rcs_range(before, after, lr);
+        return;
     }
     func_0045ED7C_lifted(ctx);
 }
@@ -306,9 +382,19 @@ void (func_00460D38)(ppu_context* ctx)
                 g_pairs.insert({ t_vp, k });
             }
         }
+        const uint32_t c = (uint32_t)ctx->gpr[3], lr = (uint32_t)ctx->lr, before = gcm_cur(c);
+        func_00460D38_lifted(ctx);
+        const uint32_t after = gcm_cur(c);
+        if (before && after > before && after - before < 0x4000u) hdfury_framemap_rcs_range(before, after, lr);
+        return;
     }
     func_00460D38_lifted(ctx);
 }
+/* vertex-program constant writers (method 0x1EFC), counted and attributed */
+FM_COUNT(0045E838)
+FM_COUNT(0045EBDC)
+FM_COUNT(00460E34)
+FM_COUNT(00460F88)
 FM_COUNT(00461124)
 FM_COUNT(0046119C)
 FM_COUNT(00461238)
