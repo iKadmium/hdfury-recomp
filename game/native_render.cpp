@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
+#include <string>
 #include <mutex>
 #include <unordered_map>
 #include <thread>
@@ -60,16 +62,27 @@ uint16_t rd16(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint16_t)(
 int g_mode = -1;   /* 0 off, 1 shadow */
 
 /* ---- records: a job's identity, filed by the Edge builder ---------------- */
-struct Record { uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant; };
+struct Record {
+    uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant, term_slot;
+    /* the light term's inputs, as the CPU path takes them at submission (lit: present) */
+    bool lit; uint32_t edge_ea, edge_stride, edge_nv, light_ea, light_n; bool world; float sc[3], of[3], M[12];
+};
 constexpr uint32_t kRecords = 1u << 16;
 Record g_rec[kRecords];
+uint64_t clk_ns() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+/* first-use costs (cumulative ns, count, worst single): translation, HLSL to SPIR-V, pipeline creation */
+struct Cost { uint64_t ns = 0, n = 0, worst = 0; void add(uint64_t d) { ns += d; n++; worst = std::max(worst, d); } };
+Cost g_c_tr, g_c_spv, g_c_pipe, g_c_mesh, g_c_edge, g_c_tex, g_c_draw;
+bool gpu_term_on() { static const bool on = !(getenv("HDFURY_NATIVE_GPU_TERM") && *getenv("HDFURY_NATIVE_GPU_TERM") == '0'); return on; }
 std::atomic<uint32_t> g_rec_next{1};
 
 /* ---- the marker, seen by the walker -------------------------------------- */
 constexpr uint32_t kMarkerTag = 0x4E000000u;   /* 'N' */
 bool g_vp_dirty = true;   /* the active vertex program changed since its identity was taken */
+bool g_vc_dirty = true;   /* transform constants written since the native VPConst block was built */
 void (*g_prev_mobs)(uint32_t, uint32_t, uint32_t);
 uint32_t g_armed;   /* record for the next draw (walker thread) */
+void native_close();
 void on_method(uint32_t ea, uint32_t m, uint32_t v)
 {
     if (g_prev_mobs) g_prev_mobs(ea, m, v);
@@ -77,6 +90,13 @@ void on_method(uint32_t ea, uint32_t m, uint32_t v)
     {   /* the active vertex program changed: its identity is recomputed at the next draw */
         const uint32_t mm = m & 0x1FFFCu;
         if ((mm >= 0x0B80u && mm < 0x0C00u) || mm == 0x1E9Cu || mm == 0x1EA0u) g_vp_dirty = true;
+        /* The pixel counter (about one enable span and two cleared reports a
+         * frame, around ~140 scene draws): a native pass carries one query
+         * for the whole pass, so it ends before the counter is enabled,
+         * cleared or reported. */
+        if (mm == 0x17CCu || mm == 0x17C8u || mm == 0x1800u) native_close();
+        /* transform constants (load slot, data) and point state: the VPConst block changes */
+        if ((mm >= 0x1EFCu && mm < 0x1F80u) || mm == 0x1EE0u || mm == 0x1FF4u) g_vc_dirty = true;
     }
 }
 
@@ -471,11 +491,28 @@ void census(const rsx_engine_native_draw* d, bool edge)
  * binding per unit when the program declares cube or volume textures one by
  * one. A render pass per (colour format, targets, depth format), loading and
  * storing in place (GENERAL), so it draws into the engine's own targets. */
-struct NPipe { VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; bool split = false; };
+struct NPipe {
+    VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; bool split = false;
+    uint32_t cube = 0;      /* TextureCube units (the backend's rule: these need the split layout) */
+    int term_s = -1;        /* the light term's input location (binding 1), -1 if the program has none */
+    bool dbounds = false;   /* depth bounds is a dynamic state of this pipeline */
+    bool gpu_term = false;  /* the light term computed in the vertex shader (binding 1: Edge's records) */
+};
 struct NVk {
     bool ready = false;
     PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
     PFN_vkDestroyShaderModule DestroyShaderModule;
+    PFN_vkCreateDescriptorPool CreateDescriptorPool;
+    PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
+    PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
+    PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
+    PFN_vkCmdSetStencilReference CmdSetStencilReference;
+    PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
+    PFN_vkCmdSetDepthBounds CmdSetDepthBounds;
+    PFN_vkCmdBeginQuery CmdBeginQuery;
+    PFN_vkCmdEndQuery CmdEndQuery;
+    PFN_vkFreeDescriptorSets FreeDescriptorSets;
+    PFN_vkDestroyFramebuffer DestroyFramebuffer;
     VkDescriptorSetLayout set_array = VK_NULL_HANDLE, set_split = VK_NULL_HANDLE;
     VkPipelineLayout pl_array = VK_NULL_HANDLE, pl_split = VK_NULL_HANDLE;
     std::map<std::tuple<int, uint32_t, int>, VkRenderPass> passes;   /* colour format, targets, depth format */
@@ -490,25 +527,33 @@ bool nvk_init(const rsx_vk_native_ctx* c)
     g_nvk.CreateDescriptorSetLayout = (PFN_vkCreateDescriptorSetLayout)gdpa(c->device, "vkCreateDescriptorSetLayout");
     g_nvk.DestroyShaderModule = (PFN_vkDestroyShaderModule)gdpa(c->device, "vkDestroyShaderModule");
     if (!g_nvk.CreateDescriptorSetLayout || !g_nvk.DestroyShaderModule) return false;
+#define NLOAD(n) g_nvk.n = (PFN_vk##n)gdpa(c->device, "vk" #n); if (!g_nvk.n) return false;
+    NLOAD(CreateDescriptorPool) NLOAD(AllocateDescriptorSets) NLOAD(UpdateDescriptorSets) NLOAD(CmdBindDescriptorSets)
+    NLOAD(CmdSetStencilReference) NLOAD(CmdSetBlendConstants) NLOAD(CmdSetDepthBounds) NLOAD(CmdBeginQuery) NLOAD(CmdEndQuery) NLOAD(FreeDescriptorSets) NLOAD(DestroyFramebuffer)
+#undef NLOAD
+    /* the constant buffers are dynamic: one set serves every draw with the same
+     * textures, each draw's constants at their own ring offsets */
     const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     {   /* textures as an array */
-        VkDescriptorSetLayoutBinding b[4] = {
-            { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr },
-            { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr },
+        VkDescriptorSetLayoutBinding b[5] = {
+            { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr },
             { 16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-            { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr } };
+            { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr } };   /* the light block */
         VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        li.bindingCount = 4; li.pBindings = b;
+        li.bindingCount = 5; li.pBindings = b;
         if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_nvk.set_array) != VK_SUCCESS) return false;
     }
     {   /* a binding per texture unit */
-        VkDescriptorSetLayoutBinding b[3 + 16];
-        b[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr };
-        b[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both, nullptr };
+        VkDescriptorSetLayoutBinding b[4 + 16];
+        b[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr };
+        b[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr };
         b[2] = { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
-        for (uint32_t u = 0; u < 16; u++) b[3 + u] = { 16 + u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        b[3] = { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };   /* the light block */
+        for (uint32_t u = 0; u < 16; u++) b[4 + u] = { 16 + u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
         VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        li.bindingCount = 3 + 16; li.pBindings = b;
+        li.bindingCount = 4 + 16; li.pBindings = b;
         if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_nvk.set_split) != VK_SUCCESS) return false;
     }
     VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -552,7 +597,10 @@ VkShaderModule module_from(const char* hlsl, int stage)
     static std::vector<uint32_t> spv(1u << 18);
     uint32_t n = 0;
     char log[256] = "";
-    if (rsx_hlsl_to_spirv(hlsl, stage, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log) != 0) return VK_NULL_HANDLE;
+    const uint64_t t0 = clk_ns();
+    const int rc = rsx_hlsl_to_spirv(hlsl, stage, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log);
+    g_c_spv.add(clk_ns() - t0);
+    if (rc != 0) return VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smi.codeSize = n * 4; smi.pCode = spv.data();
     VkShaderModule m = VK_NULL_HANDLE;
@@ -560,16 +608,93 @@ VkShaderModule module_from(const char* hlsl, int stage)
     return m;
 }
 
+/* Edge's per-vertex point-light term in the vertex shader (the formula of
+ * game/edge_inventory.cpp's hdfury_edge_light, reconstructed from the job
+ * module), encoded as the CPU encodes it -- shared exponent, rgb in bytes,
+ * a = exponent + 2, ff ff ff 00 when unlit -- and read as the program reads
+ * its attribute (unsigned bytes / 255). The light block is binding 2. */
+const char* kEdgeTermHLSL =
+    "[[vk::binding(2, 0)]] cbuffer EdgeL { float4 el_m[3]; float4 el_info; float4 el_l[128]; };\n"
+    "float4 edge_term(float4 P0, float4 N0) {\n"
+    "    float3 P = P0.xyz, N = N0.xyz;\n"
+    "    if (el_info.x != 0.0) {\n"
+    "        float3 o, n;\n"
+    "        [unroll] for (int r = 0; r < 3; r++) {\n"
+    "            o[r] = el_m[r].x * P.x + el_m[r].y * P.y + el_m[r].z * P.z + el_m[r].w;\n"
+    "            n[r] = el_m[r].x * N.x + el_m[r].y * N.y + el_m[r].z * N.z;\n"
+    "        }\n"
+    "        float l2 = n.x * n.x + n.y * n.y + n.z * n.z;\n"
+    "        float k = l2 > 0.0 ? 1.0 / sqrt(l2) : 0.0;\n"
+    "        P = o; N = n * k;\n"
+    "    }\n"
+    "    float3 acc = float3(0.0, 0.0, 0.0);\n"
+    "    int nl = (int)el_info.y;\n"
+    "    for (int i = 0; i < nl; i++) {\n"
+    "        float4 L = el_l[2 * i], C = el_l[2 * i + 1];\n"
+    "        float dx = L.x - P.x, dy = L.y - P.y, dz = L.z - P.z;\n"
+    "        float d2 = dx * dx + dy * dy + dz * dz;\n"
+    "        if (!(d2 > 0.0)) continue;\n"
+    "        float d = sqrt(d2);\n"
+    "        float att = 1.0 - C.w * d;\n"
+    "        if (att <= 0.0) continue;\n"
+    "        float ndl;\n"
+    "        if (L.w == 1.0) {\n"
+    "            ndl = (N.x * dx + N.y * dy + N.z * dz) / d;\n"
+    "        } else {\n"
+    "            float dw = L.w - 1.0, w2 = dw * dw;\n"
+    "            float sx = dx * dx, sy = dy * dy, sz = dz * dz;\n"
+    "            ndl = N.x * dx / sqrt(sx + sy + sz) + N.y * dy / sqrt(sy + sz + w2) + N.z * dz / sqrt(sz + w2 + sx);\n"
+    "            att = pow(att, L.w);\n"
+    "        }\n"
+    "        if (ndl <= 0.0) continue;\n"
+    "        acc += C.xyz * (ndl * att);\n"
+    "    }\n"
+    "    float m = max(acc.x, max(acc.y, acc.z));\n"
+    "    if (!(m > 1e-10)) return float4(1.0, 1.0, 1.0, 0.0);\n"
+    "    uint e = (asuint(m) >> 23) & 0xFFu;\n"
+    "    float s = asfloat((261u - e) << 23);\n"   /* 256 * 2^(126 - e), exactly */
+    "    float3 v = acc * s + 0.5;\n"
+    "    float3 b = float3(v.x >= 255.0 ? 255.0 : (v.x <= 0.0 ? 0.0 : floor(v.x)),\n"
+    "                      v.y >= 255.0 ? 255.0 : (v.y <= 0.0 ? 0.0 : floor(v.y)),\n"
+    "                      v.z >= 255.0 ? 255.0 : (v.z <= 0.0 ? 0.0 : floor(v.z)));\n"
+    "    return float4(b, (float)min(e + 2u, 255u)) / 255.0;\n"
+    "}\n";
+
+/* The translated vertex program with its light-term attribute T computed:
+ * two inputs appended (Edge's position and normal: the next locations), and
+ * `v[T]=input.aT;` reading edge_term instead. Empty if the program does not
+ * read it that way. */
+std::string with_edge_term(const char* vs, uint32_t T)
+{
+    std::string s(vs);
+    const size_t a = s.find("struct VSInput {\n");
+    if (a == std::string::npos) return {};
+    const size_t b = s.find("};\n", a);
+    if (b == std::string::npos) return {};
+    s.insert(b, "    float4 e_p:EDGEP;\n    float4 e_n:EDGEN;\n");
+    const std::string from = "v[" + std::to_string(T) + "]=input.a" + std::to_string(T) + ";";
+    const size_t p = s.find(from);
+    if (p == std::string::npos) return {};
+    s.replace(p, from.size(), "v[" + std::to_string(T) + "]=edge_term(input.e_p, input.e_n);");
+    const size_t mp = s.find("VSOutput main(");
+    if (mp == std::string::npos) return {};
+    s.insert(mp, kEdgeTermHLSL);
+    return s;
+}
+
 /* A native pipeline for a translated material (triangle lists, the engine's
  * float4 vertex layout: attribute s at s * 16). */
-NPipe build_pipeline(const rsx_engine_translation& t)
+NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool gpu)
 {
     NPipe np;
     rsx_vk_native_pstate S;
     if (rsx_vk_native_pipeline_state(&t.rs, t.rt_fmt, t.rt_count, &S) != 0) return np;
     VkRenderPass rp = scene_pass(S.color_format, S.rt_count, S.depth_format);
     if (!rp || t.layout.count > 16 || !t.layout.stride) return np;
-    VkShaderModule vs = module_from(t.vs_hlsl, RSX_SHADER_STAGE_VERTEX), fs = module_from(t.ps_hlsl, RSX_SHADER_STAGE_FRAGMENT);
+    std::string vsrc;
+    if (gpu && term_attr < 16 && t.layout.slot_by_attr[term_attr] >= 0) vsrc = with_edge_term(t.vs_hlsl, term_attr);
+    np.gpu_term = !vsrc.empty();
+    VkShaderModule vs = module_from(np.gpu_term ? vsrc.c_str() : t.vs_hlsl, RSX_SHADER_STAGE_VERTEX), fs = module_from(t.ps_hlsl, RSX_SHADER_STAGE_FRAGMENT);
     if (!vs || !fs) {
         if (vs) g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
         if (fs) g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
@@ -577,16 +702,35 @@ NPipe build_pipeline(const rsx_engine_translation& t)
     }
     np.split = strstr(t.ps_hlsl, "rsx_tex[16]") == nullptr && strstr(t.ps_hlsl, "rsx_tex[") == nullptr;
     np.layout = np.split ? g_nvk.pl_split : g_nvk.pl_array;
+    for (uint32_t u = 0; u < 16; u++) {
+        char decl[40];
+        snprintf(decl, sizeof decl, "TextureCube rsx_tex%u ", u);
+        if (strstr(t.ps_hlsl, decl)) np.cube |= 1u << u;
+    }
+    for (uint32_t i = 0; i < S.ndyn; i++) if (S.dyn[i] == VK_DYNAMIC_STATE_DEPTH_BOUNDS) np.dbounds = true;
+    np.term_s = term_attr < 16 ? t.layout.slot_by_attr[term_attr] : -1;
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
-    VkVertexInputBindingDescription vb{ 0, t.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription va[16];
-    for (uint32_t s = 0; s < t.layout.count; s++) va[s] = { s, 0, VK_FORMAT_R32G32B32A32_SFLOAT, s * 16u };
+    /* binding 0: the resident mesh; binding 1: the light term, per draw */
+    /* (with the term in the shader: binding 1 is Edge's decoded records, read
+     * at the two locations after the program's own; the term attribute itself
+     * reads the mesh, where it is zero, and is ignored) */
+    VkVertexInputBindingDescription vb[2] = { { 0, t.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX },
+                                              { 1, np.gpu_term ? 32u : 4u, VK_VERTEX_INPUT_RATE_VERTEX } };
+    VkVertexInputAttributeDescription va[18];
+    uint32_t nva = 0;
+    for (uint32_t s = 0; s < t.layout.count; s++)
+        va[nva++] = (int)s == np.term_s && !np.gpu_term ? VkVertexInputAttributeDescription{ s, 1, VK_FORMAT_R8G8B8A8_UNORM, 0 }
+                                                       : VkVertexInputAttributeDescription{ s, 0, VK_FORMAT_R32G32B32A32_SFLOAT, s * 16u };
+    if (np.gpu_term) {
+        va[nva++] = { (uint32_t)t.layout.count, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 };
+        va[nva++] = { (uint32_t)t.layout.count + 1u, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16 };
+    }
     VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &vb;
-    vi.vertexAttributeDescriptionCount = t.layout.count; vi.pVertexAttributeDescriptions = va;
+    vi.vertexBindingDescriptionCount = np.term_s >= 0 ? 2 : 1; vi.pVertexBindingDescriptions = vb;
+    vi.vertexAttributeDescriptionCount = nva; vi.pVertexAttributeDescriptions = va;
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo vps{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
@@ -602,7 +746,9 @@ NPipe build_pipeline(const rsx_engine_translation& t)
     gi.pViewportState = &vps; gi.pRasterizationState = &S.ras; gi.pMultisampleState = &ms;
     gi.pDepthStencilState = &S.ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy;
     gi.layout = np.layout; gi.renderPass = rp;
-    if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &np.pipe) != VK_SUCCESS) np.pipe = VK_NULL_HANDLE;
+    { const uint64_t t0 = clk_ns();
+      if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &np.pipe) != VK_SUCCESS) np.pipe = VK_NULL_HANDLE;
+      g_c_pipe.add(clk_ns() - t0); }
     g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
     g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
     return np;
@@ -626,7 +772,10 @@ uint64_t active_vp()
     return g_vp_hash = h;
 }
 
-struct Variant { uint64_t vp, rs; NPipe np; };
+struct Variant { uint64_t vp, rs; NPipe np; uint32_t tex_used; rsx_vertex_layout_plan layout; uint32_t term; };
+struct WMesh;
+const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout);
+void resolve_textures(uint32_t tex_used);
 struct Mat { uint64_t engine_key = 0, rs_hash = 0, layout = 0, vp = 0, fp = 0; uint32_t tex = 0; bool ok = false; unsigned long long uses = 0;
              std::vector<Variant> variants; };
 unsigned long long g_var_hits, g_var_misses;
@@ -656,10 +805,13 @@ void class_parts(const rsx_engine_translation& t, Mat& m)
 }
 std::map<uint64_t, int> g_mat_engine_keys;
 
-void material(const rsx_engine_native_draw* d, const Record& r)
+/* The draw's material variant (its native pipeline, built on first use), or
+ * nullptr. In materials mode, also the texture and mesh coverage counts. */
+const Variant* material(const rsx_engine_native_draw* d, const Record& r)
 {
     const rsx_dsp_surface& sf = *d->sf;
-    if (sf.color_target == 0) return;
+    if (sf.color_target == 0) return nullptr;
+    const bool count = g_mode == 4;
     const uint64_t pass = (uint64_t)(sf.color_offset[0] | sf.color_location[0] << 31) << 32 |
                           (sf.zeta_offset | sf.zeta_location << 31);
     const uint64_t id = (((uint64_t)r.mat_table << 32 | r.mat_index) * 0x9E3779B97F4A7C15ull ^ pass) * 31u ^ r.variant;
@@ -667,19 +819,368 @@ void material(const rsx_engine_native_draw* d, const Record& r)
     m.uses++;
     /* the per-draw check: the active vertex program and the render state */
     const uint64_t vp = active_vp(), rs = rsx_draw_engine_hash_render_state(d->rs, 1469598103934665603ull);
+    /* the term in the shader: world draws whose job brought its inputs */
+    const bool gpu = (g_mode == 5 || g_mode == 6) && gpu_term_on() && r.lit && r.term_slot < 16;
+    const uint32_t tkey = r.term_slot | (gpu ? 0x100u : 0u);
     for (const Variant& v : m.variants)
-        if (v.vp == vp && v.rs == rs) { g_var_hits++; return; }
+        if (v.vp == vp && v.rs == rs && v.term == tkey) {
+            g_var_hits++;
+            if (count) { resolve_textures(v.tex_used); world_mesh(r, v.layout); }
+            return v.np.pipe ? &v : nullptr;
+        }
     g_var_misses++;
     if (!g_nvk.ready) {
         rsx_vk_native_ctx c;
-        if (rsx_vk_native_begin(d->depth_handle, &c) != 0 || !nvk_init(&c)) return;
+        if (rsx_vk_native_begin(d->depth_handle, &c) != 0 || !nvk_init(&c)) return nullptr;
     }
     rsx_engine_translation t;
-    if (rsx_draw_engine_translate(&t) != 0) { g_mat_fail_tr++; return; }
+    { const uint64_t t0 = clk_ns();
+      const int tr = rsx_draw_engine_translate(&t);
+      g_c_tr.add(clk_ns() - t0);
+      if (tr != 0) { g_mat_fail_tr++; return nullptr; } }
     g_mat_engine_keys[t.key]++;
-    Variant v{ vp, rs, build_pipeline(t) };
+    Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey };
+    if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
     m.variants.push_back(v);
+    return m.variants.back().np.pipe ? &m.variants.back() : nullptr;
+}
+
+/* ---- native textures ---------------------------------------------------------
+ * A texture the scene samples is data the game loaded (decoded here once, by
+ * identity) or one of the engine's render targets (surface-backed: left to
+ * the engine for now). Decoding uses the texture library the engine uses
+ * (rsx_texture_mip_chain / rsx_texture_decode: block-compressed levels pass
+ * through as they are); the images come from the backend's texture_create /
+ * _upload, so native draws bind them like engine textures. Volumes are not
+ * handled yet. */
+struct TexKey {
+    uint32_t location, offset, format, wh, levels, pitch, cube, remap;
+    bool operator<(const TexKey& o) const {
+        return std::tie(location, offset, format, wh, levels, pitch, cube, remap) <
+               std::tie(o.location, o.offset, o.format, o.wh, o.levels, o.pitch, o.cube, o.remap); }
+};
+struct NTex { uint32_t handle = 0; bool ok = false; uint32_t ea = 0, len = 0; uint64_t epoch = 0, hash = 0; unsigned checked = 0; };
+std::map<TexKey, NTex> g_ntex;
+unsigned long long g_ntex_bytes, g_ntex_fail, g_ntex_volume;
+std::vector<uint8_t> g_staging;
+
+/* The native texture for unit u (handle; 0 if it cannot be made), or -1 if it
+ * is surface-backed. */
+uint64_t now_ns() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+uint64_t g_mk_mesh_ns, g_mk_tex_ns, g_tsec[6];
+#define TICK(i) do { const uint64_t tn_ = now_ns(); g_tsec[i] += tn_ - tq; tq = tn_; } while (0)
+/* Decoded by the engine's own upload (detiled; cubes and volumes too), and
+ * kept current as the engine keeps its own: the guest range is write-watched
+ * (hashed if the watch refuses it), checked once a frame while in use, and a
+ * written texture is decoded again into the same image -- the upload is in
+ * command order, so draws before it still see the old contents. */
+extern "C" uint64_t vm_watch(uint32_t ea, uint32_t len);
+extern "C" int vm_clean_since(uint32_t ea, uint32_t len, uint64_t epoch);
+uint64_t range_hash(uint32_t ea, uint32_t len)
+{
+    const uint8_t* p = vm_base + ea;
+    uint64_t h = 1469598103934665603ull;
+    uint32_t i = 0;
+    for (; i + 8 <= len; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 1099511628211ull; }
+    for (; i < len; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+unsigned long long g_ntex_refresh, g_ntex_unwatched, g_ntex_rehash;
+long long native_texture(const rsx_dsp_texture& t)
+{
+    const uint32_t base = t.format & 0x9Fu;   /* LN/UN modifier bits off */
+    const bool compressed = base == 0x86u || base == 0x87u || base == 0x88u;   /* DXT1/23/45 */
+    if (!compressed && rsx_draw_engine_surface_at(t.location, t.offset)) return -1;
+    const uint32_t depth = (t.dimension == 3 && !t.cubemap) ? t.depth : 1u;
+    const TexKey k{ t.location, t.offset, t.format, t.width << 16 | t.height, t.mipmaps, t.pitch, t.cubemap | depth << 1,
+                    t.remap & 0xFFFFu };
+    const unsigned frame = cellGcm_flip_request_count();
+    auto it = g_ntex.find(k);
+    if (it != g_ntex.end()) {
+        NTex& n = it->second;
+        if (!n.ok) return 0;
+        if (n.checked != frame) {   /* once a frame: written since? */
+            n.checked = frame;
+            if (!(n.epoch && vm_clean_since(n.ea, n.len, n.epoch))) {
+                /* a write to its pages (or no watch): re-armed before the bytes are
+                 * read, decoded again only if they changed (a page is shared) */
+                n.epoch = vm_watch(n.ea, n.len);
+                const uint64_t h = range_hash(n.ea, n.len);
+                if (h != n.hash) {
+                    n.hash = h;
+                    rsx_draw_engine_texture_upload(t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
+                                                   (int)t.cubemap, t.remap & 0xFFFFu, depth, n.handle);
+                    g_ntex_refresh++;
+                } else {
+                    g_ntex_rehash++;
+                }
+            }
+        }
+        return n.handle;
+    }
+    struct T { uint64_t t = now_ns(); ~T() { const uint64_t d = now_ns() - t; g_mk_tex_ns += d; g_c_tex.add(d); } } timer;
+    NTex& n = g_ntex[k];
+    if (!rsx_draw_engine_texture_range(t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
+                                       (int)t.cubemap, depth, &n.ea, &n.len)) { g_ntex_fail++; return 0; }
+    n.epoch = vm_watch(n.ea, n.len);
+    n.hash = range_hash(n.ea, n.len);
+    if (!n.epoch) g_ntex_unwatched++;
+    n.checked = frame;
+    n.handle = rsx_draw_engine_texture_upload(t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
+                                              (int)t.cubemap, t.remap & 0xFFFFu, depth, 0);
+    if (!n.handle) { g_ntex_fail++; return 0; }
+    g_ntex_bytes += n.len;
+    n.ok = true;
+    return n.handle;
+}
+
+/* A main-scene draw's textures, natively: how many draws could bind every
+ * unit their program samples without the engine. */
+unsigned long long g_tex_draws_native, g_tex_draws_surface, g_tex_draws_failed;
+void resolve_textures(uint32_t tex_used)
+{
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    bool failed = false;
+    uint32_t surf = 0;
+    for (uint32_t u = 0; u < 16; u++) {
+        if (!(tex_used >> u & 1u)) continue;
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(w, u, &t);
+        if (!t.enabled) continue;
+        const long long r = native_texture(t);
+        if (r < 0) surf |= 1u << u;   /* the engine's render target: its own resolution, this draw */
+        else if (r == 0) failed = true;
+    }
+    uint32_t h[16];
+    const bool surface = surf != 0;
+    if (surface && !rsx_draw_engine_texture_units(surf, h, nullptr)) failed = true;
+    (failed ? g_tex_draws_failed : surface ? g_tex_draws_surface : g_tex_draws_native)++;
+}
+
+/* ---- resident world meshes ---------------------------------------------------
+ * A job's vertices, fetched once into the translated programs' layout (the
+ * engine's compact float4 layout: slot s = attribute layout.attrs[s] at
+ * s * 16 bytes) by the vertex-fetch library the engine uses, from the
+ * walker's attribute registers at the job's first native-eligible draw;
+ * indices as u16. The Edge light-term attribute is left at zero: it changes
+ * every frame and is computed in the vertex shader (step 3b). Keyed by the
+ * job's data (positions, indices) and the layout. */
+struct WMesh {
+    VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE; uint64_t vo = 0, io = 0; uint32_t nidx = 0, nv = 0; bool ok = false;
+    /* the light term's inputs: Edge's records decoded (position, normal: float4 each), their box */
+    VkBuffer eb = VK_NULL_HANDLE; uint64_t eo = 0; uint32_t edge_ea = 0; bool edge_ok = false, edge_tried = false;
+    float lo[3], hi[3];
+};
+std::unordered_map<uint64_t, WMesh> g_wmeshes;
+unsigned long long g_wmesh_bytes, g_wmesh_fail;
+
+const uint8_t* fetch_ptr(void*, uint32_t location, uint32_t offset, uint32_t min_bytes)
+{
+    const uint32_t ea = cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset);
+    if (!ea || (uint64_t)ea + min_bytes > 0xF0000000ull) return nullptr;
+    return vm_base + ea;
+}
+
+/* Resident mesh memory: 64 MB host-visible chunks, bump-allocated (meshes
+ * stay for the session), so a mesh costs no allocation of its own. */
+struct Chunk { VkBuffer buf = VK_NULL_HANDLE; uint8_t* p = nullptr; uint64_t used = 0; };
+std::vector<Chunk> g_chunks;
+constexpr uint64_t kChunk = 64ull << 20;
+bool arena_alloc(uint64_t n, VkBuffer* buf, uint64_t* off, uint8_t** p)
+{
+    n = (n + 255) & ~255ull;
+    if (n > kChunk) return false;
+    /* a race needs ~3 chunks: made together at first use (the start of the
+     * race), not one by one as the track comes into view */
+    static size_t cur = 0;
+    auto grow = [] {
+        Chunk c; VkDeviceMemory mem; void* q = nullptr;
+        if (rsx_vk_native_host_buffer(kChunk, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &c.buf, &mem, &q))
+            return false;
+        c.p = (uint8_t*)q;
+        g_chunks.push_back(c);
+        return true;
+    };
+    if (g_chunks.empty()) for (int i = 0; i < 3; i++) if (!grow()) break;
+    if (g_chunks.empty()) return false;
+    while (g_chunks[cur].used + n > kChunk) {
+        if (cur + 1 == g_chunks.size() && !grow()) return false;
+        cur++;
+    }
+    Chunk& c = g_chunks[cur];
+    *buf = c.buf; *off = c.used; *p = c.p + c.used;
+    c.used += n;
+    return true;
+}
+
+const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
+{
+    const uint64_t key = ((uint64_t)r.pos_ea << 32 | r.idx_ea) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)layout.mask << 8 | layout.count);
+    auto it = g_wmeshes.find(key);
+    if (it != g_wmeshes.end()) return it->second.ok ? &it->second : nullptr;
+    struct T { uint64_t t = now_ns(); ~T() { const uint64_t d = now_ns() - t; g_mk_mesh_ns += d; g_c_mesh.add(d); } } timer;
+    WMesh& m = g_wmeshes[key];
+    if (!r.nidx || !layout.count || !layout.stride) { g_wmesh_fail++; return nullptr; }
+    uint32_t maxi = 0;
+    for (uint32_t i = 0; i < r.nidx; i++) maxi = std::max<uint32_t>(maxi, rd16(r.idx_ea + 2 * i));
+    const uint32_t nv = maxi + 1;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    std::vector<rsx_vertex_ref> refs(nv);
+    const uint32_t base = rsx_dsp_vertex_data_base_index(w);
+    for (uint32_t i = 0; i < nv; i++) refs[i] = { i, base };
+    static rsx_vertex_fetch_plan plan;
+    rsx_vertex_fetch_plan_init(&plan, w, &layout, fetch_ptr, nullptr);
+    rsx_vertex_fetch_plan_prepare(&plan, refs.data(), nv);
+    uint8_t* p = nullptr;
+    if (!arena_alloc((uint64_t)nv * layout.stride, &m.vb, &m.vo, &p) ||
+        !rsx_vertex_fetch_many(&plan, refs.data(), nv, p)) { g_wmesh_fail++; return nullptr; }
+    if (r.term_slot < 16) {   /* the light term: computed in the shader, not stored */
+        const int s = layout.slot_by_attr[r.term_slot];
+        if (s >= 0) for (uint32_t i = 0; i < nv; i++) memset((uint8_t*)p + (size_t)i * layout.stride + 16u * s, 0, 16);
+    }
+    if (!arena_alloc((uint64_t)r.nidx * 2, &m.ib, &m.io, &p)) { g_wmesh_fail++; return nullptr; }
+    uint16_t* ix = (uint16_t*)p;
+    for (uint32_t i = 0; i < r.nidx; i++) ix[i] = rd16(r.idx_ea + 2 * i);
+    m.nidx = r.nidx; m.nv = nv; m.ok = true;
+    g_wmesh_bytes += (unsigned long long)nv * layout.stride + r.nidx * 2;
+    return &m;
+}
+
+/* A job's Edge records (int16 position at +0, packed x11y11z10 normal at +6,
+ * big-endian), decoded once as the CPU path decodes them: position = int16 *
+ * scale + offset, the normal by the PS3's snorm rule. The vertex shader
+ * lights them (edge_term). Vertex i of the draw is record i. */
+inline float snorm_ps3(uint32_t c, int bits)
+{
+    int v = (int)c; if (v & (1 << (bits - 1))) v -= 1 << bits;
+    return (2.0f * (float)v + 1.0f) / (float)((1 << bits) - 1);
+}
+unsigned long long g_edge_built, g_edge_fail, g_edge_moved;
+bool edge_data(WMesh& m, const Record& r)
+{
+    if (m.edge_tried) {
+        if (m.edge_ok && m.edge_ea != r.edge_ea) { g_edge_moved++; return false; }   /* not the records it was built from */
+        return m.edge_ok;
+    }
+    m.edge_tried = true;
+    struct T { uint64_t t = clk_ns(); ~T() { g_c_edge.add(clk_ns() - t); } } timer;
+    if (!r.lit || r.edge_stride < 10 || r.edge_nv < m.nv || !r.edge_ea || r.edge_ea >= 0xF0000000u) { g_edge_fail++; return false; }
+    uint8_t* p = nullptr;
+    if (!arena_alloc((uint64_t)m.nv * 32, &m.eb, &m.eo, &p)) { g_edge_fail++; return false; }
+    /* built in local values and written once a vertex: the buffer is
+     * device-visible host memory, uncached on some devices (a read back from
+     * it cost ~1 ms a mesh on the Odin) */
+    float* o = (float*)p;
+    float lo[3] = { 3e38f, 3e38f, 3e38f }, hi[3] = { -3e38f, -3e38f, -3e38f };
+    for (uint32_t i = 0; i < m.nv; i++) {
+        const uint8_t* v = vm_base + r.edge_ea + (size_t)r.edge_stride * i;
+        float rec[8];
+        for (int a = 0; a < 3; a++) {
+            const int16_t q = (int16_t)(v[2 * a] << 8 | v[2 * a + 1]);
+            rec[a] = (float)q * r.sc[a] + r.of[a];
+            lo[a] = std::min(lo[a], rec[a]); hi[a] = std::max(hi[a], rec[a]);
+        }
+        rec[3] = 1.0f;
+        const uint32_t w = (uint32_t)v[6] << 24 | (uint32_t)v[7] << 16 | (uint32_t)v[8] << 8 | v[9];
+        rec[4] = snorm_ps3(w & 0x7FF, 11); rec[5] = snorm_ps3((w >> 11) & 0x7FF, 11); rec[6] = snorm_ps3(w >> 22, 10);
+        rec[7] = 0.0f;
+        memcpy(o + 8 * i, rec, sizeof rec);
+    }
+    memcpy(m.lo, lo, sizeof lo); memcpy(m.hi, hi, sizeof hi);
+    m.edge_ea = r.edge_ea;
+    m.edge_ok = true;
+    g_edge_built++;
+    return true;
+}
+
+/* The draw's light block (binding 2): the instance matrix rows, (world, count),
+ * then per light (x, y, z, p), (r, g, b, 1/R) -- the lights whose sphere
+ * reaches the mesh's box (in world space when world: the box's corners
+ * transformed), as the CPU path keeps those reaching its vertices' box. */
+constexpr uint32_t kLightRange = (4 + 2 * 64) * 16;
+float be_f(uint32_t ea) { const uint8_t* q = vm_base + ea; uint32_t u = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; float f; memcpy(&f, &u, 4); return f; }
+uint32_t light_block(const WMesh& m, const Record& r, float* blk)   /* bytes; blk holds 4 * 4 + 64 * 8 floats */
+{
+    float lo[3], hi[3];
+    if (r.world) {
+        for (int a = 0; a < 3; a++) { lo[a] = 3e38f; hi[a] = -3e38f; }
+        for (int c = 0; c < 8; c++) {
+            const float P[3] = { c & 1 ? m.hi[0] : m.lo[0], c & 2 ? m.hi[1] : m.lo[1], c & 4 ? m.hi[2] : m.lo[2] };
+            for (int a = 0; a < 3; a++) {
+                const float* M = r.M + 4 * a;
+                const float x = M[0] * P[0] + M[1] * P[1] + M[2] * P[2] + M[3];
+                lo[a] = std::min(lo[a], x); hi[a] = std::max(hi[a], x);
+            }
+        }
+    } else {
+        memcpy(lo, m.lo, sizeof lo); memcpy(hi, m.hi, sizeof hi);
+    }
+    memcpy(blk, r.M, 12 * sizeof(float));
+    uint32_t nl = 0;
+    if (r.light_ea && r.light_n && r.light_n <= 64 && r.light_ea < 0x40000000u) {
+        for (uint32_t k = 0; k < r.light_n; k++) {
+            const uint32_t e = r.light_ea + 32 * k;
+            float l[8];
+            for (int j = 0; j < 8; j++) l[j] = be_f(e + 4 * j);
+            const float R = l[7];
+            if (!(R > 0)) continue;
+            float d2 = 0;
+            for (int a = 0; a < 3; a++) {
+                const float q = fabsf(l[a] - (lo[a] + hi[a]) * 0.5f) - (hi[a] - lo[a]) * 0.5f;
+                if (q > 0) d2 += q * q;
+            }
+            if (d2 > R * R) continue;
+            l[7] = 1.0f / R;
+            memcpy(blk + 16 + 8 * nl, l, sizeof l);
+            nl++;
+        }
+    }
+    blk[12] = r.world ? 1.0f : 0.0f; blk[13] = (float)nl; blk[14] = blk[15] = 0.0f;
+    return (16 + 8 * nl) * 4;
+}
+
+/* ---- HDFURY_NATIVE=materials also counts the textures the scene samples ----
+ * Per enabled unit of each main-scene draw: (location, offset, format,
+ * size, levels, cube, dimension); a texture whose address is a surface some
+ * draw rendered into counts as surface-backed (it must come from the
+ * engine's image, not a one-time decode). */
+std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, unsigned long long> g_tex_seen;
+std::set<uint64_t> g_targets_seen;   /* location << 32 | offset of colour and depth targets */
+void texture_census(const rsx_engine_native_draw* d)
+{
+    const rsx_dsp_surface& sf = *d->sf;
+    for (int i = 0; i < 4; i++) if (sf.color_target) g_targets_seen.insert((uint64_t)sf.color_location[i] << 32 | sf.color_offset[i]);
+    g_targets_seen.insert((uint64_t)sf.zeta_location << 32 | sf.zeta_offset);
+    if (!sf.color_target || !sf.antialias) return;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    for (uint32_t u = 0; u < 16; u++) {
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(w, u, &t);
+        if (!t.enabled) continue;
+        g_tex_seen[{ t.location, t.offset, t.format, t.width << 16 | t.height, t.mipmaps << 8 | t.cubemap << 4 | t.dimension, 0 }]++;
+    }
+}
+void texture_report()
+{
+    std::map<uint32_t, int> fmts;
+    size_t surf = 0, local = 0;
+    unsigned long long uses = 0;
+    for (auto& [k, n] : g_tex_seen) {
+        fmts[std::get<2>(k) & 0x9Fu]++;   /* base format, LN/UN bits off */
+        if (g_targets_seen.count((uint64_t)std::get<0>(k) << 32 | std::get<1>(k))) surf++;
+        if (std::get<0>(k) == 0) local++;
+        uses += n;
+    }
+    fprintf(stderr, "[textures] %zu distinct textures sampled by the scene (%zu in local memory, %zu surface-backed), %llu binds; formats:",
+            g_tex_seen.size(), local, surf, uses);
+    for (auto& [f, n] : fmts) fprintf(stderr, " %02X:%d", f, n);
+    fputc('\n', stderr);
+    fprintf(stderr, "[textures] native: %zu textures decoded (%.1f MB), %llu failed, %llu volumes skipped; scene draws with every "
+            "texture native %llu, with a surface the engine resolved %llu, with a texture not resolved %llu\n",
+            g_ntex.size(), g_ntex_bytes / 1048576.0, g_ntex_fail, g_ntex_volume,
+            g_tex_draws_native, g_tex_draws_surface, g_tex_draws_failed);
+    fprintf(stderr, "[meshes] %zu resident world meshes (%.1f MB), %llu failed\n", g_wmeshes.size(), g_wmesh_bytes / 1048576.0, g_wmesh_fail);
 }
 
 void material_report()
@@ -691,10 +1192,12 @@ void material_report()
     fprintf(stderr, "[materials] %zu identities; native pipelines built %llu, failed %llu, not translated %llu; "
             "%zu engine classes; per-draw check: %llu hits, %llu misses\n",
             g_mats.size(), g_np_built, g_np_failed, g_mat_fail_tr, g_mat_engine_keys.size(), g_var_hits, g_var_misses);
+    texture_report();
 }
 
 /* The render pass left open between native draws on one target. */
-struct Open { bool on = false; uint32_t handle = 0; rsx_vk_native_ctx ctx{}; VkPipeline pipe = VK_NULL_HANDLE; };
+struct Open { bool on = false; uint32_t handle = 0; rsx_vk_native_ctx ctx{}; VkPipeline pipe = VK_NULL_HANDLE;
+              bool world = false; uint32_t colors[4]{}, ncol = 0; int zq = -1; VkQueryPool qpool = VK_NULL_HANDLE; };
 Open g_open;
 std::thread::id g_walker;
 unsigned long long g_passes;
@@ -702,8 +1205,551 @@ unsigned long long g_passes;
 void native_close()
 {
     if (!g_open.on || std::this_thread::get_id() != g_walker) return;
+    if (g_open.zq >= 0) g_nvk.CmdEndQuery(g_open.ctx.cmd, g_open.qpool, (uint32_t)g_open.zq);
+    g_open.zq = -1;
     g_vk.CmdEndRenderPass(g_open.ctx.cmd);
     g_open.on = false;
+}
+
+/* ---- native world draws (HDFURY_NATIVE=world) -------------------------------
+ * A main-scene Edge job drawn natively, into the engine's own targets: its
+ * material variant's pipeline, its resident mesh, its textures (native, or a
+ * render target the engine resolved), the constants the engine would bind
+ * (rsx_draw_engine_constants), and the light term the CPU computed this
+ * frame, fetched per draw from the walker's attribute by the engine's vertex
+ * library. Everything is resolved before recording, since resolving a render
+ * target may record a copy (which ends an open pass). */
+constexpr uint64_t kRing = 64ull << 20, kFpRange = 16384, kUboAlign = 256;
+struct Ring { VkBuffer buf = VK_NULL_HANDLE; uint8_t* p = nullptr; uint64_t head = 0, lap = 0; bool failed = false; } g_ring;
+/* Space in the per-draw ring (constants, light terms). The backend waits on
+ * each submission, and a frame uses a few MB: the ring is far larger. */
+bool ring_alloc(uint64_t n, uint64_t align, uint64_t* off)
+{
+    if (!g_ring.buf) {
+        if (g_ring.failed) return false;
+        VkDeviceMemory mem; void* p = nullptr;
+        if (rsx_vk_native_host_buffer(kRing, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                      &g_ring.buf, &mem, &p)) { g_ring.failed = true; return false; }
+        g_ring.p = (uint8_t*)p;
+    }
+    uint64_t o = (g_ring.head + align - 1) & ~(align - 1);
+    if (o + n + kFpRange > kRing) { o = 0; g_ring.lap++; }   /* every binding's range stays inside the buffer */
+    g_ring.head = o + n;
+    *off = o;
+    return true;
+}
+
+unsigned long long g_world_draws, g_world_passes, g_wd_no_var, g_wd_state, g_wd_tex, g_wd_mesh, g_wd_const, g_wd_targets, g_wd_term_slow, g_wd_term_cpu;
+uint32_t g_gen_seen;
+unsigned long long g_gen_changes;
+/* Descriptor sets and framebuffers, each with the views it names: when the
+ * backend destroys a view (rsx_vk_native_dead_view, the GPU idle), the ones
+ * naming it are freed. */
+struct SetE { VkDescriptorSet set; VkDescriptorPool pool; VkImageView v[16]; unsigned used; };
+struct FbE { VkFramebuffer fb; VkImageView v[5]; uint32_t n; };
+std::unordered_map<uint64_t, SetE> g_sets;
+std::unordered_map<uint64_t, FbE> g_wfbs;
+std::vector<VkDescriptorPool> g_pools;
+VkSampler g_default_sampler;
+unsigned long long g_sets_freed, g_fbs_freed;
+SetE* g_last_entry;      /* the entry the last lookup found */
+unsigned g_sets_epoch;   /* changes when entries are erased (the last-set shortcut is stale) */
+/* Sets unused for a few frames (the views the engine recycles for feedback
+ * copies make new combinations): freed. The backend waits on each
+ * submission, so none is still in flight. */
+void age_sets()
+{
+    const unsigned frame = cellGcm_flip_request_count();
+    for (auto it = g_sets.begin(); it != g_sets.end();) {
+        if ((int)(frame - it->second.used) > 8) {
+            g_nvk.FreeDescriptorSets(g_vk.dev, it->second.pool, 1, &it->second.set);
+            g_sets_freed++;
+            it = g_sets.erase(it);
+        } else ++it;
+    }
+    g_last_entry = nullptr;
+    g_sets_epoch++;
+}
+
+void drop_view(VkImageView dead, bool all)
+{
+    g_last_entry = nullptr;
+    g_sets_epoch++;
+    for (auto it = g_sets.begin(); it != g_sets.end();) {
+        const SetE& e = it->second;
+        if (all || std::find(e.v, e.v + 16, dead) != e.v + 16) {
+            g_nvk.FreeDescriptorSets(g_vk.dev, e.pool, 1, &e.set);
+            g_sets_freed++;
+            it = g_sets.erase(it);
+        } else ++it;
+    }
+    for (auto it = g_wfbs.begin(); it != g_wfbs.end();) {
+        const FbE& e = it->second;
+        if (all || std::find(e.v, e.v + e.n, dead) != e.v + e.n) {
+            if (e.fb) g_nvk.DestroyFramebuffer(g_vk.dev, e.fb, nullptr);
+            g_fbs_freed++;
+            it = g_wfbs.erase(it);
+        } else ++it;
+    }
+}
+
+/* The set for these views and samplers (dynamic constant buffers). */
+VkDescriptorSet descriptor_set(const NPipe& np, const VkImageView* v, const VkSampler* s)
+{
+    uint64_t h = 1469598103934665603ull ^ (np.split ? 1u : 0u);
+    for (int u = 0; u < 16; u++) {
+        h = (h ^ (uint64_t)(uintptr_t)v[u]) * 1099511628211ull;
+        h = (h ^ (uint64_t)(uintptr_t)s[u]) * 1099511628211ull;
+    }
+    auto it = g_sets.find(h);
+    if (it != g_sets.end()) { it->second.used = cellGcm_flip_request_count(); g_last_entry = &it->second; return it->second.set; }
+    VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = np.split ? &g_nvk.set_split : &g_nvk.set_array;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    ai.descriptorPool = g_pools.empty() ? VK_NULL_HANDLE : g_pools.back();
+    if (!ai.descriptorPool || g_nvk.AllocateDescriptorSets(g_vk.dev, &ai, &set) != VK_SUCCESS) {
+        VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3 * 1024 },
+                                       { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16 * 1024 },
+                                       { VK_DESCRIPTOR_TYPE_SAMPLER, 16 * 1024 } };
+        VkDescriptorPoolCreateInfo pi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        pi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        pi.maxSets = 1024; pi.poolSizeCount = 3; pi.pPoolSizes = ps;
+        VkDescriptorPool pool;
+        if (g_nvk.CreateDescriptorPool(g_vk.dev, &pi, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+        g_pools.push_back(pool);
+        ai.descriptorPool = pool;
+        if (g_nvk.AllocateDescriptorSets(g_vk.dev, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    VkDescriptorBufferInfo bi[3] = { { g_ring.buf, 0, RSX_ENGINE_VP_CB_BYTES }, { g_ring.buf, 0, kFpRange }, { g_ring.buf, 0, kLightRange } };
+    VkDescriptorImageInfo ii[16], si[16];
+    for (int u = 0; u < 16; u++) {
+        ii[u] = { VK_NULL_HANDLE, v[u], VK_IMAGE_LAYOUT_GENERAL };
+        si[u] = { s[u], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+    }
+    VkWriteDescriptorSet w[4 + 16];
+    uint32_t n = 0;
+    auto write = [&](uint32_t binding, uint32_t count, VkDescriptorType ty) -> VkWriteDescriptorSet& {
+        VkWriteDescriptorSet& x = w[n++];
+        x = VkWriteDescriptorSet{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        x.dstSet = set; x.dstBinding = binding; x.descriptorCount = count; x.descriptorType = ty;
+        return x;
+    };
+    write(0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC).pBufferInfo = &bi[0];
+    write(1, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC).pBufferInfo = &bi[1];
+    write(2, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC).pBufferInfo = &bi[2];
+    write(48, 16, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = si;
+    if (np.split) for (uint32_t u = 0; u < 16; u++) write(16 + u, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &ii[u];
+    else write(16, 16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = ii;
+    g_nvk.UpdateDescriptorSets(g_vk.dev, n, w, 0, nullptr);
+    SetE& e = g_sets[h];
+    e.set = set; e.pool = ai.descriptorPool; e.used = cellGcm_flip_request_count();
+    g_last_entry = &e;
+    memcpy(e.v, v, sizeof e.v);
+    return set;
+}
+
+VkFramebuffer world_framebuffer(VkRenderPass rp, const rsx_vk_native_ctx& c, uint32_t w, uint32_t h)
+{
+    uint64_t k = 1469598103934665603ull ^ (uint64_t)(uintptr_t)rp;
+    for (uint32_t i = 0; i < c.n_color; i++) k = (k ^ (uint64_t)(uintptr_t)c.color_view[i]) * 1099511628211ull;
+    k = ((k ^ (uint64_t)(uintptr_t)c.depth_view) * 1099511628211ull ^ ((uint64_t)w << 32 | h)) * 1099511628211ull;
+    auto it = g_wfbs.find(k);
+    if (it != g_wfbs.end()) return it->second.fb;
+    FbE e{};
+    for (uint32_t i = 0; i < c.n_color; i++) e.v[i] = c.color_view[i];
+    e.v[c.n_color] = c.depth_view;
+    e.n = c.n_color + 1;
+    VkFramebufferCreateInfo fi{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fi.renderPass = rp; fi.attachmentCount = e.n; fi.pAttachments = e.v; fi.width = w; fi.height = h; fi.layers = 1;
+    if (g_vk.CreateFramebuffer(g_vk.dev, &fi, nullptr, &e.fb) != VK_SUCCESS) e.fb = VK_NULL_HANDLE;
+    g_wfbs[k] = e;
+    return e.fb;
+}
+
+/* ---- HDFURY_NATIVE=worldcmp: one world draw at a time, native vs engine ------
+ * Every half second a draw is sampled: its colour and depth targets are
+ * copied into mirrors (and the colour, as it was, to host memory), the native
+ * draw goes into the mirrors, and the engine draws the real targets as usual.
+ * At the next hook call the engine's result and the native one go to host
+ * memory, compared a few frames later: of the pixels the draw changed, how
+ * many differ and by how much. */
+struct Img { VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+std::map<std::tuple<int, uint32_t, uint32_t>, Img> g_wc_imgs;   /* by format and size */
+const Img* scratch_image(VkCommandBuffer cb, VkFormat f, uint32_t w, uint32_t h, bool depth)
+{
+    Img& m = g_wc_imgs[std::make_tuple((int)f, w, h)];
+    if (m.view) return &m;
+    VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ii.imageType = VK_IMAGE_TYPE_2D; ii.format = f; ii.extent = { w, h, 1 };
+    ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (g_vk.CreateImage(g_vk.dev, &ii, nullptr, &m.img) != VK_SUCCESS) return nullptr;
+    VkMemoryRequirements req;
+    g_vk.GetImageMemoryRequirements(g_vk.dev, m.img, &req);
+    uint32_t type = ~0u;
+    for (uint32_t i = 0; i < g_vk.memprops.memoryTypeCount; i++)
+        if ((req.memoryTypeBits & (1u << i)) && (g_vk.memprops.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
+    if (type == ~0u) return nullptr;
+    VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = req.size; mai.memoryTypeIndex = type;
+    VkDeviceMemory mem;
+    if (g_vk.AllocateMemory(g_vk.dev, &mai, nullptr, &mem) != VK_SUCCESS || g_vk.BindImageMemory(g_vk.dev, m.img, mem, 0) != VK_SUCCESS) return nullptr;
+    const VkImageAspectFlags asp = depth ? (VkImageAspectFlags)(VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(f) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0))
+                                         : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vi.image = m.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = f;
+    vi.subresourceRange = { asp, 0, 1, 0, 1 };
+    if (g_vk.CreateImageView(g_vk.dev, &vi, nullptr, &m.view) != VK_SUCCESS) { m.view = VK_NULL_HANDLE; return nullptr; }
+    VkImageMemoryBarrier ib{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; ib.image = m.img;
+    ib.subresourceRange = { asp, 0, 1, 0, 1 };
+    g_vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+    return &m;
+}
+
+bool is_rgba8(VkFormat f)
+{
+    return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+struct WcPend { void *before = nullptr, *eng = nullptr, *nat = nullptr; uint32_t w = 0, h = 0; unsigned due = 0; uint64_t mat = 0; char info[160] = ""; };
+char g_wc_info[160];
+WcPend g_wc_cur;            /* sampled: waiting for the engine's draw */
+VkImage g_wc_real = VK_NULL_HANDLE, g_wc_mirror = VK_NULL_HANDLE;
+std::vector<WcPend> g_wc_pending;
+std::chrono::steady_clock::time_point g_wc_next;
+unsigned long long g_wc_samples, g_wc_skipped;
+double g_wc_sum_bad;        /* over samples: fraction of touched pixels off by > 2/255 */
+
+void* host_copy(VkCommandBuffer cb, VkImage img, uint32_t w, uint32_t h)
+{
+    void* p = nullptr; VkBuffer b; VkDeviceMemory mem;
+    if (rsx_vk_native_host_buffer((unsigned long long)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &b, &mem, &p)) return nullptr;
+    VkBufferImageCopy r{};
+    r.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    r.imageExtent = { w, h, 1 };
+    g_vk.CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &r);
+    return p;   /* leaked: diagnostic, two a second */
+}
+
+/* Before the sampled native draw: the mirrors, as the targets are now; fbx
+ * names them instead. */
+bool world_compare_begin(const rsx_vk_native_ctx& cx, rsx_vk_native_ctx& fbx)
+{
+    if (cx.n_color != 1 || !is_rgba8(cx.color_format) || cx.w != cx.depth_w || cx.h != cx.depth_h) { g_wc_skipped++; return false; }
+    VkCommandBuffer cb = cx.cmd;
+    const Img* mc = scratch_image(cb, cx.color_format, cx.w, cx.h, false);
+    const Img* md = scratch_image(cb, cx.depth_format, cx.depth_w, cx.depth_h, true);
+    if (!mc || !md) { g_wc_skipped++; return false; }
+    barrier_all(cb);
+    VkImageCopy ic{};
+    ic.srcSubresource = ic.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    ic.extent = { cx.w, cx.h, 1 };
+    g_vk.CmdCopyImage(cb, cx.color_image[0], VK_IMAGE_LAYOUT_GENERAL, mc->img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+    const VkImageAspectFlags dasp = VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(cx.depth_format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    ic.srcSubresource = ic.dstSubresource = { dasp, 0, 0, 1 };
+    g_vk.CmdCopyImage(cb, cx.depth_image, VK_IMAGE_LAYOUT_GENERAL, md->img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+    g_wc_cur = WcPend{};
+    g_wc_cur.before = host_copy(cb, cx.color_image[0], cx.w, cx.h);
+    barrier_all(cb);
+    if (!g_wc_cur.before) { g_wc_skipped++; return false; }
+    g_wc_cur.w = cx.w; g_wc_cur.h = cx.h;
+    memcpy(g_wc_cur.info, g_wc_info, sizeof g_wc_info);
+    g_wc_real = cx.color_image[0]; g_wc_mirror = mc->img;
+    fbx.color_view[0] = mc->view; fbx.depth_view = md->view;
+    g_wc_samples++;
+    return true;
+}
+
+/* The next hook call: the engine has drawn the sampled draw. */
+void world_compare_after(uint32_t depth_handle)
+{
+    if (!g_wc_cur.before) return;
+    rsx_vk_native_ctx c;
+    if (rsx_vk_native_begin(depth_handle, &c)) return;
+    barrier_all(c.cmd);
+    g_wc_cur.eng = host_copy(c.cmd, g_wc_real, g_wc_cur.w, g_wc_cur.h);
+    g_wc_cur.nat = host_copy(c.cmd, g_wc_mirror, g_wc_cur.w, g_wc_cur.h);
+    barrier_all(c.cmd);
+    rsx_vk_native_done();
+    if (g_wc_cur.eng && g_wc_cur.nat) {
+        g_wc_cur.due = cellGcm_flip_request_count() + 6;
+        g_wc_pending.push_back(g_wc_cur);
+    }
+    g_wc_cur = WcPend{};
+}
+
+void world_compare_check()
+{
+    const unsigned flip = cellGcm_flip_request_count();
+    for (size_t k = 0; k < g_wc_pending.size();) {
+        WcPend& p = g_wc_pending[k];
+        if ((int)(flip - p.due) < 0) { k++; continue; }
+        const uint8_t *b = (const uint8_t*)p.before, *e = (const uint8_t*)p.eng, *n = (const uint8_t*)p.nat;
+        size_t touched = 0, touched_nat = 0, d0 = 0, d2 = 0, d8 = 0; int mx = 0;
+        for (size_t i = 0; i < (size_t)p.w * p.h; i++) {
+            const bool te = memcmp(b + 4 * i, e + 4 * i, 4) != 0, tn = memcmp(b + 4 * i, n + 4 * i, 4) != 0;
+            touched += te; touched_nat += tn;
+            if (!te && !tn) continue;
+            int dm = 0;
+            for (int c = 0; c < 4; c++) dm = std::max(dm, std::abs((int)e[4 * i + c] - (int)n[4 * i + c]));
+            d0 += dm > 0; d2 += dm > 2; d8 += dm > 8; mx = std::max(mx, dm);
+        }
+        const double frac = touched ? (double)d2 / touched : 0.0;
+        g_wc_sum_bad += frac;
+        fprintf(stderr, "[native] world compare %ux%u: engine touched %zu px, native %zu; differ %zu, >2/255 %zu (%.2f%%), >8/255 %zu, max %d | %s\n",
+                p.w, p.h, touched, touched_nat, d0, d2, 100.0 * frac, d8, mx, p.info);
+        g_wc_pending.erase(g_wc_pending.begin() + k);
+    }
+}
+
+int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& v)
+{
+    if (d->topology != RSX_TOPOLOGY_TRIANGLES || !d->n_colors || d->rs->depth_bounds_test) { g_wd_state++; return 0; }
+    const NPipe& np = v.np;
+    if (const uint32_t gen = rsx_vk_native_generation(); gen != g_gen_seen) {   /* views destroyed since: drop what names them */
+        if (gen - g_gen_seen > 256u) drop_view(VK_NULL_HANDLE, true);   /* more than the ring holds */
+        else for (uint32_t i = g_gen_seen; i != gen; i++) drop_view(rsx_vk_native_dead_view(i), false);
+        g_gen_seen = gen;
+        g_gen_changes++;
+    }
+    uint64_t tq = now_ns();
+    const WMesh* m = world_mesh(r, v.layout);
+    if (!m) { g_wd_mesh++; return 0; }
+
+    TICK(0);
+    /* textures, as the engine would bind them */
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    if (!g_default_sampler) { rsx_be_sampler_desc z{}; g_default_sampler = rsx_vk_native_sampler(&z); }
+    VkImageView views[16]; VkSampler samps[16];
+    /* A unit whose registers (its 8-word block and control3) are what they
+     * were when it last resolved to a native texture takes that view and
+     * sampler again; render targets are resolved every draw. */
+    struct TexMemo { uint32_t key[9]; unsigned frame; int cube; VkImageView view; VkSampler samp; bool ok; };
+    const unsigned frame = cellGcm_flip_request_count();   /* the memo serves within a frame: the texture is checked for writes once a frame */
+    static TexMemo memo[16];
+    static VkImageView unbound[2];
+    if (!unbound[0]) { unbound[0] = rsx_vk_native_unbound_view(0); unbound[1] = rsx_vk_native_unbound_view(1); }
+    uint32_t surf_mask = 0;   /* units the engine resolved (render targets) */
+    for (uint32_t u = 0; u < 16; u++) {
+        const int cube = (np.cube >> u) & 1;
+        views[u] = unbound[cube];
+        samps[u] = g_default_sampler;
+        if (!(v.tex_used >> u & 1u)) continue;
+        uint32_t key[9];
+        for (uint32_t i = 0; i < 8; i++) key[i] = rsx_dsp_reg(w, 0x1A00u + 32u * u + 4u * i);
+        key[8] = rsx_dsp_reg(w, 0x1840u + 4u * u);
+        TexMemo& tm = memo[u];
+        if (tm.ok && tm.frame == frame && tm.cube == cube && !memcmp(tm.key, key, sizeof key)) {
+            views[u] = tm.view; samps[u] = tm.samp;
+            continue;
+        }
+        tm.ok = false;
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(w, u, &t);
+        if (!t.enabled) continue;
+        static const bool eng_tex = getenv("HDFURY_NATIVE_ENGTEX") != nullptr;   /* diagnostics: every unit through the engine */
+        const long long hnd = eng_tex ? -1 : native_texture(t);
+        if (hnd < 0) { surf_mask |= 1u << u; continue; }   /* a render target: resolved below, with the others */
+        if (hnd == 0) { g_wd_tex++; return 0; }
+        if (VkImageView iv = rsx_vk_native_texture_view((uint32_t)hnd, cube)) {
+            views[u] = iv;
+            rsx_be_sampler_desc sd;
+            rsx_draw_engine_sampler(u, &sd);
+            samps[u] = rsx_vk_native_sampler(&sd);
+        }
+        if (!views[u] || !samps[u]) { g_wd_tex++; return 0; }
+        memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.view = views[u]; tm.samp = samps[u]; tm.ok = true;
+    }
+    if (surf_mask) {   /* all the render-target units at once, as the engine resolves a draw's */
+        uint32_t h[16];
+        rsx_be_sampler_desc es[16];
+        if (!rsx_draw_engine_texture_units(surf_mask, h, es)) { g_wd_tex++; return 0; }   /* the engine would not bind them: its path decides */
+        for (uint32_t u = 0; u < 16; u++) {
+            if (!(surf_mask >> u & 1u)) continue;
+            const int cube = (np.cube >> u) & 1;
+            if (VkImageView iv = rsx_vk_native_texture_view(h[u], cube)) {
+                views[u] = iv;
+                samps[u] = rsx_vk_native_sampler(&es[u]);   /* the engine's, for what it resolved */
+            }
+            if (!views[u] || !samps[u]) { g_wd_tex++; return 0; }
+        }
+    }
+
+    TICK(1);
+    /* constants: the transform block (reused while unchanged), the fragment block */
+    /* the transform block is rebuilt only when the game has written transform
+     * constants or point state (the method observer), or the viewport
+     * epilogue changed; otherwise the last copy in the ring serves */
+    static uint8_t fpb[kFpRange];
+    static float last_xf[8];
+    static uint64_t last_vp_off = ~0ull, last_lap = 0;
+    uint32_t fpn = 0;
+    uint64_t vo, fo;
+    static const bool no_reuse = getenv("HDFURY_NATIVE_NOREUSE") != nullptr;   /* diagnostics: rebuild VPConst every draw */
+    const bool rebuild = no_reuse || g_vc_dirty || last_vp_off == ~0ull || g_ring.lap != last_lap || memcmp(d->xf, last_xf, sizeof last_xf) != 0;
+    if (rebuild) {
+        if (!ring_alloc(RSX_ENGINE_VP_CB_BYTES, kUboAlign, &vo)) { g_wd_const++; return 0; }
+        if (rsx_draw_engine_constants(d->xf, d->rs, g_ring.p + vo, fpb, kFpRange, &fpn) != 0) { g_wd_const++; last_vp_off = ~0ull; return 0; }
+        g_vc_dirty = false;
+        memcpy(last_xf, d->xf, sizeof last_xf);
+        last_vp_off = vo; last_lap = g_ring.lap;
+    } else {
+        vo = last_vp_off;
+        if (rsx_draw_engine_constants(d->xf, d->rs, nullptr, fpb, kFpRange, &fpn) != 0) { g_wd_const++; return 0; }
+    }
+    if (!ring_alloc(fpn, kUboAlign, &fo)) { g_wd_const++; return 0; }
+    memcpy(g_ring.p + fo, fpb, fpn);
+    TICK(2);
+    /* the light term, from the walker's attribute (the CPU's array, or the constant) */
+    /* as 4 unsigned bytes a vertex (binding 1, R8G8B8A8_UNORM): what the
+     * CPU writes (UNORM8 x4, which decodes as byte / 255, in order), copied;
+     * the constant an unlit job sets, replicated; anything else through the
+     * engine's vertex library, then to bytes */
+    uint64_t to = 0;
+    int term_kind = 0;   /* 1 the array, 2 a constant, 3 the library */
+    uint64_t lo_off = 0;   /* the light block (binding 2), when the term is computed in the shader */
+    if (np.gpu_term) {
+        if (!edge_data(*const_cast<WMesh*>(m), r)) { g_wd_mesh++; return 0; }
+        static float blk[4 * 4 + 64 * 8];
+        const uint32_t bytes = light_block(*m, r, blk);
+        if (!ring_alloc(bytes, kUboAlign, &lo_off)) { g_wd_const++; return 0; }
+        memcpy(g_ring.p + lo_off, blk, bytes);
+        to = m->eo;
+        term_kind = 4;
+    } else if (np.term_s >= 0) {
+        g_wd_term_cpu++;   /* the walker's attribute: the CPU's term (or, when the CPU leaves it to the shader, unlit) */
+        if (!ring_alloc((uint64_t)m->nv * 4, 16, &to)) { g_wd_mesh++; return 0; }
+        uint8_t* out = g_ring.p + to;
+        rsx_dsp_vertex_attr a;
+        rsx_dsp_get_vertex_attr(w, r.term_slot, &a);
+        static const bool slow_term = getenv("HDFURY_NATIVE_SLOWTERM") != nullptr;   /* diagnostics: always the library */
+        const bool plain = !slow_term && rsx_dsp_vertex_data_base_offset(w) == 0 && rsx_dsp_vertex_data_base_index(w) == 0;
+        const uint8_t* src = nullptr;
+        uint8_t k[4];
+        bool konst = false;
+        if (plain && a.type == RSX_VTX_TYPE_UNORM8 && a.size == 4 && a.stride == 4) {
+            src = fetch_ptr(nullptr, a.location, a.offset, m->nv * 4);
+        } else if (a.type == 0 && !slow_term) {
+            float f[4];
+            rsx_vertex_fetch_default(w, r.term_slot, f);
+            konst = true;
+            for (int c = 0; c < 4; c++) {
+                const float s = f[c] * 255.0f;
+                if (!(s >= 0.0f && s <= 255.0f) || s != (float)(int)s) konst = false;
+                k[c] = (uint8_t)s;
+            }
+        }
+        term_kind = src ? 1 : konst ? 2 : 3;
+        if (src) {
+            memcpy(out, src, (size_t)m->nv * 4);
+        } else if (konst) {
+            uint32_t kw; memcpy(&kw, k, 4);
+            for (uint32_t i = 0; i < m->nv; i++) memcpy(out + 4 * i, &kw, 4);
+        } else {
+            g_wd_term_slow++;
+            static std::vector<rsx_vertex_ref> refs;
+            static std::vector<float> tmp;
+            static rsx_vertex_fetch_plan plan;
+            if (refs.size() < m->nv) { refs.resize(m->nv); tmp.resize((size_t)m->nv * 4); }
+            const uint32_t base = rsx_dsp_vertex_data_base_index(w);
+            for (uint32_t i = 0; i < m->nv; i++) refs[i] = { i, base };
+            rsx_vertex_layout_plan tl;
+            rsx_vertex_layout_plan_init(&tl, 1u << r.term_slot);
+            rsx_vertex_fetch_plan_init(&plan, w, &tl, fetch_ptr, nullptr);
+            rsx_vertex_fetch_plan_prepare(&plan, refs.data(), m->nv);
+            if (!rsx_vertex_fetch_many(&plan, refs.data(), m->nv, (uint8_t*)tmp.data())) { g_wd_mesh++; return 0; }
+            for (size_t i = 0; i < (size_t)m->nv * 4; i++)
+                out[i] = (uint8_t)(std::min(std::max(tmp[i], 0.0f), 1.0f) * 255.0f + 0.5f);
+        }
+    }
+    TICK(3);
+    static VkImageView last_v[16]; static VkSampler last_s[16];
+    static VkDescriptorSet last_set; static bool last_split; static uint32_t last_gen;
+    VkDescriptorSet set;
+    static unsigned last_epoch;
+    if (last_set && last_epoch == g_sets_epoch && last_gen == g_gen_seen && last_split == np.split &&
+        !memcmp(last_v, views, sizeof views) && !memcmp(last_s, samps, sizeof samps)) {
+        set = last_set;
+        if (g_last_entry) g_last_entry->used = cellGcm_flip_request_count();
+    } else {
+        set = descriptor_set(np, views, samps);
+        memcpy(last_v, views, sizeof views); memcpy(last_s, samps, sizeof samps);
+        last_set = set; last_split = np.split; last_gen = g_gen_seen; last_epoch = g_sets_epoch;
+    }
+    TICK(4);
+    if (!set) { g_wd_tex++; return 0; }
+
+    /* into the pass still open on these targets, or a fresh one */
+    const bool cmp = g_mode == 6;
+    const bool cont = !cmp && g_open.on && g_open.world && g_open.handle == d->depth_handle && g_open.ncol == d->n_colors &&
+                      !memcmp(g_open.colors, d->colors, d->n_colors * 4);
+    rsx_vk_native_ctx cx;
+    if (cont) cx = g_open.ctx;
+    else if (const int e = rsx_vk_native_begin_targets(d->colors, d->n_colors, d->depth_handle, &cx)) {
+        g_wd_targets++;
+        static int logs; if (logs++ < 4) fprintf(stderr, "[native] world targets refused: %d (%u colours, first %u, depth %u)\n", e, d->n_colors, d->colors[0], d->depth_handle);
+        return 0;
+    }
+    const uint32_t fw = std::min(cx.w, cx.depth_w), fh = std::min(cx.h, cx.depth_h);
+    VkRenderPass rp = scene_pass(cx.color_format, cx.n_color, cx.depth_format);
+    VkCommandBuffer cb = cx.cmd;
+    rsx_vk_native_ctx fbx = cx;
+    if (cmp) {   /* into mirrors of the targets, as they are before this draw */
+        snprintf(g_wc_info, sizeof g_wc_info, "mat %08X:%u var %08X tex %04X rt %04X blend %u atest %u term %d nv %u",
+                 r.mat_table, r.mat_index, r.variant, v.tex_used, surf_mask, d->rs->blend_enable, d->rs->alpha_test_enable,
+                 term_kind, m->nv);
+        if (!rp || !world_compare_begin(cx, fbx)) { rsx_vk_native_done(); return 0; }
+    }
+    VkFramebuffer fb = rp ? world_framebuffer(rp, fbx, fw, fh) : VK_NULL_HANDLE;
+    if (!fb) { g_wd_targets++; rsx_vk_native_done(); return 0; }
+    if (!cont) {
+        barrier_all(cb);   /* after whatever rendered what this samples */
+        VkQueryPool qp = VK_NULL_HANDLE;
+        const int zq = cmp ? -1 : rsx_vk_native_zpass_begin(cb, &qp);   /* a mirror draw counts no pixels */
+        VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { fw, fh } };
+        g_vk.CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        if (zq >= 0) g_nvk.CmdBeginQuery(cb, qp, (uint32_t)zq, VK_QUERY_CONTROL_PRECISE_BIT);
+        g_open.zq = zq; g_open.qpool = qp;
+        g_open.pipe = VK_NULL_HANDLE;
+        g_world_passes++;
+    }
+    if (np.pipe != g_open.pipe) g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.pipe);
+    const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
+    g_vk.CmdSetViewport(cb, 0, 1, &vpt);
+    const uint32_t x0 = std::min(d->scissor[0], fw), y0 = std::min(d->scissor[1], fh);
+    const uint32_t x1 = std::min(d->scissor[0] + d->scissor[2], fw), y1 = std::min(d->scissor[1] + d->scissor[3], fh);
+    const VkRect2D sc{ { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
+    g_vk.CmdSetScissor(cb, 0, 1, &sc);
+    g_nvk.CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, d->stencil_ref & 0xFFu);
+    g_nvk.CmdSetBlendConstants(cb, d->blend_color);
+    if (np.dbounds) g_nvk.CmdSetDepthBounds(cb, d->depth_bounds[0], d->depth_bounds[1]);
+    g_vk.CmdSetDepthBias(cb, d->depth_bits == 16u ? d->bias_units * 256.0f : d->bias_units, 0.0f, d->bias_slope);
+    const uint32_t dyn[3] = { (uint32_t)vo, (uint32_t)fo, (uint32_t)lo_off };
+    g_nvk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.layout, 0, 1, &set, 3, dyn);
+    const VkBuffer bufs[2] = { m->vb, np.gpu_term ? m->eb : g_ring.buf };
+    const VkDeviceSize offs[2] = { m->vo, to };
+    g_vk.CmdBindVertexBuffers(cb, 0, np.term_s >= 0 ? 2 : 1, bufs, offs);
+    g_vk.CmdBindIndexBuffer(cb, m->ib, m->io, VK_INDEX_TYPE_UINT16);
+    g_vk.CmdDrawIndexed(cb, m->nidx, 1, 0, 0, 0);
+    if (cmp) {   /* the engine draws the real targets next; read back at the next hook call */
+        g_vk.CmdEndRenderPass(cb);
+        rsx_vk_native_done();
+        g_world_draws++;
+        return 0;
+    }
+    g_open.on = true; g_open.world = true; g_open.handle = d->depth_handle; g_open.ctx = cx; g_open.pipe = np.pipe;
+    g_open.ncol = d->n_colors;
+    memcpy(g_open.colors, d->colors, d->n_colors * 4);
+    rsx_vk_native_done();   /* may flush the batch, which closes the pass first */
+    TICK(5);
+    g_world_draws++;
+    return 1;
 }
 
 /* Transform constant i, as the walker holds it (f32 bit patterns). */
@@ -719,11 +1765,56 @@ int native_draw(const rsx_engine_native_draw* d)
     if (g_mode == 3) return 0;   /* census only */
     if (g_mode == 4) {           /* materials: translation coverage only */
         if (id) material(d, g_rec[id & (kRecords - 1)]);
+        texture_census(d);
         material_report();
         return 0;
     }
-    g_offered++;
     if (g_walker == std::thread::id()) g_walker = std::this_thread::get_id();
+    if (g_mode == 6) {           /* worldcmp: a sampled world draw, native into mirrors, against the engine */
+        world_compare_after(d->depth_handle);
+        world_compare_check();
+        if (!id || d->sf->color_target == 0 || d->n_colors != 1) return 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < g_wc_next) return 0;
+        const Record r = g_rec[id & (kRecords - 1)];
+        const Variant* v = material(d, r);
+        if (!v) return 0;
+        static const int wc_ms = getenv("HDFURY_WC_MS") ? atoi(getenv("HDFURY_WC_MS")) : 500;
+        g_wc_next = now + std::chrono::milliseconds(wc_ms);
+        return world_draw(d, r, *v);   /* 0: the engine draws it too */
+    }
+    if (g_mode == 5) {           /* world: main-scene Edge draws natively */
+        static auto next = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() >= next) {
+            next += std::chrono::seconds(5);
+            fprintf(stderr, "[native] %llu world draws native in %llu passes; declined: no variant %llu, state %llu, "
+                    "texture %llu, mesh %llu, constants %llu, targets %llu; %zu sets (%llu view drops, %llu sets freed), %zu meshes, %zu textures (%llu refreshed, %llu rehashed unchanged, %llu unwatched); terms: walker's %llu (slow %llu), edge records built %llu, failed %llu, moved %llu\n",
+                    g_world_draws, g_world_passes, g_wd_no_var, g_wd_state, g_wd_tex, g_wd_mesh, g_wd_const, g_wd_targets,
+                    g_sets.size(), g_gen_changes, g_sets_freed, g_wmeshes.size(), g_ntex.size(), g_ntex_refresh, g_ntex_rehash, g_ntex_unwatched,
+                    g_wd_term_cpu, g_wd_term_slow, g_edge_built, g_edge_fail, g_edge_moved);
+            /* walker time per second, by part (making meshes and textures within mesh and textures) */
+            fprintf(stderr, "[native] world ms/s: mesh %.1f (making %.1f), textures %.1f (making %.1f), constants %.1f, "
+                    "term %.1f, set %.1f, record %.1f\n",
+                    g_tsec[0] / 5e6, g_mk_mesh_ns / 5e6, g_tsec[1] / 5e6, g_mk_tex_ns / 5e6, g_tsec[2] / 5e6,
+                    g_tsec[3] / 5e6, g_tsec[4] / 5e6, g_tsec[5] / 5e6);
+            memset(g_tsec, 0, sizeof g_tsec); g_mk_mesh_ns = g_mk_tex_ns = 0;
+            age_sets();
+            /* first-use costs so far: total ms (count, worst single ms) */
+            auto c = [](const Cost& k) { static char s[4][64]; static int i; char* p = s[i++ & 3];
+                                         snprintf(p, 64, "%.0f (%llu, %.1f)", k.ns / 1e6, (unsigned long long)k.n, k.worst / 1e6); return p; };
+            fprintf(stderr, "[native] first use ms: translate %s, spirv %s, pipeline %s, mesh %s\n",
+                    c(g_c_tr), c(g_c_spv), c(g_c_pipe), c(g_c_mesh));
+            fprintf(stderr, "[native] first use ms: edge %s, texture %s; worst world hook %.1f ms\n",
+                    c(g_c_edge), c(g_c_tex), g_c_draw.worst / 1e6);
+        }
+        if (!id || d->sf->color_target == 0) return 0;
+        const Record r = g_rec[id & (kRecords - 1)];
+        struct T0 { uint64_t t = clk_ns(); ~T0() { g_c_draw.add(clk_ns() - t); } } timer0;
+        const Variant* v = material(d, r);
+        if (!v) { g_wd_no_var++; return 0; }
+        return world_draw(d, r, *v);
+    }
+    g_offered++;
     report();
     const bool cmp = g_mode == 2;
     if (cmp && g_vk.ready && (g_cmp_view || !g_pending.empty())) {
@@ -740,7 +1831,7 @@ int native_draw(const rsx_engine_native_draw* d)
     /* Into the render pass still open on this target (no other recording since:
      * the backend would have closed it), or a fresh one. */
     static const bool merge = !(getenv("HDFURY_NATIVE_MERGE") && *getenv("HDFURY_NATIVE_MERGE") == '0');   /* 0: a pass per draw (A/B) */
-    const bool cont = merge && !cmp && g_open.on && g_open.handle == d->depth_handle;
+    const bool cont = merge && !cmp && g_open.on && !g_open.world && g_open.handle == d->depth_handle;
     rsx_vk_native_ctx cx;
     if (cont) cx = g_open.ctx;
     else if (rsx_vk_native_begin(d->depth_handle, &cx)) { g_declined++; return 0; }   /* closes an open pass */
@@ -824,7 +1915,7 @@ int native_draw(const rsx_engine_native_draw* d)
     if (cmp || !merge) {
         g_vk.CmdEndRenderPass(c->cmd);
     } else {   /* left open for the next native draw on this target; the backend closes it */
-        g_open.on = true; g_open.handle = d->depth_handle; g_open.ctx = cx; g_open.pipe = pipe;
+        g_open.on = true; g_open.handle = d->depth_handle; g_open.ctx = cx; g_open.pipe = pipe; g_open.world = false;
     }
     rsx_vk_native_done();   /* may flush the batch, which closes the pass first */
     const unsigned long long n = ++g_native_draws;
@@ -839,13 +1930,13 @@ extern "C" int hdfury_native_on(void)
 {
     if (g_mode < 0) {
         const char* e = getenv("HDFURY_NATIVE");
-        g_mode = !e ? 0 : !strcmp(e, "shadow") ? 1 : !strcmp(e, "compare") ? 2 : !strcmp(e, "census") ? 3 : !strcmp(e, "materials") ? 4 : 0;
+        g_mode = !e ? 0 : !strcmp(e, "shadow") ? 1 : !strcmp(e, "compare") ? 2 : !strcmp(e, "census") ? 3 : !strcmp(e, "materials") ? 4 : !strcmp(e, "world") ? 5 : !strcmp(e, "worldcmp") ? 6 : 0;
         if (g_mode) {
             g_prev_mobs = g_gcm_method_observer;
             g_gcm_method_observer = on_method;
             g_rsx_engine_native = native_draw;
             g_rsx_vk_native_close = native_close;
-            fprintf(stderr, "[native] HDFURY_NATIVE=shadow: shadow-map draws rendered natively\n");
+            fprintf(stderr, "[native] HDFURY_NATIVE=%s\n", e);
         }
     }
     return g_mode;
@@ -855,14 +1946,32 @@ extern "C" int hdfury_native_on(void)
  * its draw (0: none). pos_io / idx_io are the RSX offsets the draw uses (main
  * memory), pos_fmt the 0x1740 word of the position attribute. */
 extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx,
-                                        uint32_t mat_table, uint32_t mat_index, uint32_t variant)
+                                        uint32_t mat_table, uint32_t mat_index, uint32_t variant, uint32_t term_slot)
 {
     if (!hdfury_native_on()) return 0;
     const uint32_t id = g_rec_next.fetch_add(1) & 0xFFFFFFu;
     if (!id) return 0;
     Record& r = g_rec[id & (kRecords - 1)];
     r.pos_ea = cellGcm_io_to_ea(pos_io); r.pos_fmt = pos_fmt; r.idx_ea = cellGcm_io_to_ea(idx_io); r.nidx = nidx;
-    r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant;
+    r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant; r.term_slot = term_slot; r.lit = false;
     if (!r.pos_ea || !r.idx_ea) return 0;
     return kMarkerTag | id;
 }
+
+/* edge_submit.cpp: the light term's inputs for the job just recorded. */
+#include "edge_light.h"
+extern "C" void hdfury_native_record_light(uint32_t mark, const EdgeLightIn* in)
+{
+    if ((mark & 0xFF000000u) != kMarkerTag) return;
+    Record& r = g_rec[(mark & 0xFFFFFFu) & (kRecords - 1)];
+    r.edge_ea = (uint32_t)(in->verts - vm_base); r.edge_stride = in->stride; r.edge_nv = in->nv;
+    r.light_ea = in->light_ea; r.light_n = in->light_n; r.world = in->world;
+    for (int a = 0; a < 3; a++) { r.sc[a] = in->scale[a]; r.of[a] = in->offset[a]; }
+    for (int i = 0; i < 12; i++) r.M[i] = in->M[i / 4][i % 4];
+    r.lit = true;
+}
+
+/* edge_submit.cpp: native world draws compute the light term in their vertex
+ * shader, so the CPU need not (HDFURY_NATIVE=world; HDFURY_NATIVE_GPU_TERM=0
+ * keeps the CPU's). worldcmp keeps the CPU's term: it is the reference. */
+extern "C" int hdfury_native_gpu_term(void) { return hdfury_native_on() == 5 && gpu_term_on(); }

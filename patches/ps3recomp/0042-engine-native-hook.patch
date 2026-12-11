@@ -61,7 +61,7 @@
      if (vi > 0 && fi > 0)
          handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
                                         layout, layout->stride, rt_fmt, rt_count);
-@@ -4083,6 +4098,71 @@
+@@ -4083,6 +4098,88 @@
          if (!sc[2] || !sc[3]) return;
      }
  
@@ -118,6 +118,23 @@
 +                g.zdepths[zs].had_write = 0;
 +            }
 +            nd.depth_handle = g.zdepths[zs].handle;
++            nd.n_colors = n_targets;
++            nd.stencil_ref = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu;
++            {
++                const u32 lo = rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MIN), hi = rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MAX);
++                memcpy(&nd.depth_bounds[0], &lo, 4);
++                memcpy(&nd.depth_bounds[1], &hi, 4);
++                const u32 c = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR), c2 = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR2);
++                float* k = nd.blend_color;
++                if (nrs.rt_fp16) {
++                    k[0] = (float)(c & 0xFFFFu) / 65535.0f;  k[1] = (float)(c >> 16) / 65535.0f;
++                    k[2] = (float)(c2 & 0xFFFFu) / 65535.0f; k[3] = (float)(c2 >> 16) / 65535.0f;
++                } else {
++                    k[0] = (float)((c >> 16) & 0xFFu) / 255.0f; k[1] = (float)((c >> 8) & 0xFFu) / 255.0f;
++                    k[2] = (float)(c & 0xFFu) / 255.0f;         k[3] = (float)(c >> 24) / 255.0f;
++                }
++            }
++            for (u32 i = 0; i < n_targets; i++) nd.colors[i] = g.surfaces[targets[i]].handle;
 +            if (g_rsx_engine_native(&nd)) {
 +                g.guest_draws++;
 +                if (nrs.color_mask) eng_surfaces_wrote(targets, n_targets);
@@ -133,10 +150,91 @@
      rsx_vertex_layout_plan layout;
      eng_vertex_layout(&layout);
      dc_fetch(&layout, rebuild, prim);
-@@ -4769,6 +4849,36 @@
+@@ -4769,6 +4866,117 @@
      return &g.rsx;
  }
  
++/* For a port's own texture cache (local patch; rsx_draw_engine.h). */
++const rsx_draw_backend* rsx_draw_engine_backend(void) { return g.be; }
++rsx_be_format rsx_draw_engine_texfmt(rsx_texfmt f) { return eng_texfmt(f); }
++void rsx_draw_engine_sampler(u32 unit, rsx_be_sampler_desc* out)
++{
++    rsx_dsp_texture t;
++    eng_get_texture(unit, &t);
++    memset(out, 0, sizeof *out);
++    eng_decode_sampler(t.filter, t.wrap, t.control0, out);
++    out->border = eng_border_class(t.format, t.border_color);
++}
++int rsx_draw_engine_constants(const float xf[8], const rsx_be_render_state* rs, u8* vp_out, u8* fp_out,
++                              u32 fp_cap, u32* fp_bytes)
++{
++    if (vp_out) {
++        memcpy(vp_out, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
++        memset(vp_out + RSX_DSP_NUM_CONSTANTS * 16u, 0, 3 * 16u);
++        memcpy(vp_out + RSX_DSP_NUM_CONSTANTS * 16u, xf, 8 * sizeof(float));
++        float ps[RSX_VP_POINT_SIZE_ROW_FLOATS];
++        eng_point_row(ps);
++        memcpy(vp_out + (RSX_DSP_NUM_CONSTANTS + 2) * 16u, ps, sizeof ps);
++    }
++    /* the fragment program, as eng_guest_programs finds it */
++    const u8* fp_uc = NULL;
++    u32 fp_size = 0;
++    if (rsx_dsp_reg(&g.rsx, 0x08E4)) {
++        u32 fp_loc = 0;
++        const u32 fp_off = rsx_dsp_fragment_program(&g.rsx, &fp_loc);
++        fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, 16);
++        const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
++        if (fp_tiled) fp_uc = eng_fetch_detiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
++        fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
++        if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
++        if (!fp_uc) fp_size = 0;
++    }
++    static rsx_fp_constant_block blk;
++    blk.count = 0;
++    if (fp_uc && fp_size && rsx_fp_collect_constants(fp_uc, fp_size, &blk) < 0) return -1;
++    const u32 nslots = blk.count ? blk.count : 1u;
++    const u32 bytes = (nslots + 1u) * 16u;
++    if (bytes > fp_cap) return -1;
++    if (blk.count) memcpy(fp_out, blk.values, blk.count * 16u);
++    else memset(fp_out, 0, 16u);
++    rsx_be_render_state drs;
++    if (!rs) { rsx_draw_engine_decode_render_state(&g.rsx, &drs); rs = &drs; }
++    float* alpha = (float*)(fp_out + nslots * 16u);
++    alpha[0] = rsx_fp_alpha_ref(rs->alpha_ref_raw, rs->alpha_ref_format);
++    const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
++    alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
++    alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
++    alpha[3] = 0.0f;
++    *fp_bytes = bytes;
++    return 0;
++}
++
++int rsx_draw_engine_texture_units(u32 units, u32* out, rsx_be_sampler_desc* samplers_out)
++{
++    units &= (1u << RSX_BE_MAX_TEXTURES) - 1u;
++    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
++    const u32 n = eng_current_target_set(targets);
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    const u32 zslot = eng_zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h);
++    u32 textures[RSX_BE_MAX_TEXTURES] = { 0 };
++    rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES];
++    const u32 mask = sink_bind_textures(targets, n, zslot, units, textures, samplers);
++    if (mask == ENG_INVALID || mask != units) return 0;
++    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) out[u] = (units >> u & 1u) ? textures[u] : 0u;
++    if (samplers_out) memcpy(samplers_out, samplers, sizeof samplers);
++    return 1;
++}
++
++int rsx_draw_engine_surface_at(u32 location, u32 offset)
++{
++    for (u32 i = 0; i < g.n_surfaces; i++)
++        if (g.surfaces[i].handle && g.surfaces[i].location == location && g.surfaces[i].offset == offset) return 1;
++    for (u32 i = 0; i < g.n_zdepths; i++)
++        if (g.zdepths[i].location == location && g.zdepths[i].offset == offset && g.zdepths[i].depth_serial) return 1;
++    return 0;
++}
++
 +int rsx_draw_engine_translate(rsx_engine_translation* out)
 +{
 +    memset(out, 0, sizeof *out);
@@ -170,9 +268,31 @@
  u32 rsx_draw_engine_readback_center(void)
  {
      if (!g.ready || !g.be->readback) return 0;
+@@ -4783,3 +4991,21 @@
+     return ((u32)px[3] << 24) | ((u32)px[0] << 16) |
+            ((u32)px[1] << 8)  |  (u32)px[2];
+ }
++
++/* ---- a port's own texture cache (hdfury-recomp local patch) --------------
++ * The engine's decode and upload (detiled, volumes and cubes included), its
++ * span and its watch range, so a port's textures are what the engine's are. */
++u32 rsx_draw_engine_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h, u32 levels, u32 pitch,
++                                   int cube, u32 remap, u32 depth, u32 into)
++{
++    if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
++    return eng_texture_upload(location, offset, fmt, w, h, levels, pitch, cube, remap, depth ? depth : 1u, into);
++}
++int rsx_draw_engine_texture_range(u32 location, u32 offset, u32 fmt, u32 w, u32 h, u32 levels, u32 pitch,
++                                  int cube, u32 depth, u32* ea, u32* len)
++{
++    if (!depth) depth = 1;
++    const u32 span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
++                               : eng_texture_span(fmt, w, h, levels, pitch, cube);
++    return span ? eng_texwatch_range(location, offset, span, ea, len) : 0;
++}
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -359,6 +359,46 @@
+@@ -359,6 +359,88 @@
  /* Register the backend the engine drives. Passing NULL unregisters it. */
  void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
  
@@ -192,6 +312,11 @@
 +    u32 scissor[4];                  /* x, y, w, h */
 +    float bias_slope, bias_units;    /* polygon offset (0, 0 when off) */
 +    u32 depth_bits;                  /* 16 or 24: what bias_units counts in */
++    u32 colors[RSX_BE_MAX_COLOR_TARGETS];   /* the backend's colour targets (n_colors of them) */
++    u32 n_colors;
++    u32 stencil_ref;
++    float blend_color[4];            /* the CONSTANT_COLOR factor, as the engine decodes it */
++    float depth_bounds[2];
 +} rsx_engine_native_draw;
 +extern int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
 +
@@ -215,6 +340,43 @@
 +    u32 rt_count;
 +} rsx_engine_translation;
 +int rsx_draw_engine_translate(rsx_engine_translation* out);
++
++/* For a port's own texture cache (local patch). The backend the engine
++ * drives (its texture_create/_upload/_release make the port's images too);
++ * the backend format a decoded layout's host format maps to; texture unit
++ * `unit`'s sampler as the engine would describe it; and whether a colour
++ * surface or a written depth target sits at (location, offset) -- such a
++ * texture is the engine's render target, not data to decode. Walker thread. */
++const rsx_draw_backend* rsx_draw_engine_backend(void);
++rsx_be_format rsx_draw_engine_texfmt(rsx_texfmt f);
++void rsx_draw_engine_sampler(u32 unit, rsx_be_sampler_desc* out);
++int rsx_draw_engine_surface_at(u32 location, u32 offset);
++/* The engine's own resolution of the texture units in `units` for the
++ * current draw (surface views, depth read as colour, feedback copies, ...),
++ * all in one pass as for an engine draw (resolving units one at a time can
++ * replace an image an earlier unit was given): handles into out[16]; 0 when
++ * the engine would not bind them all. The samplers it would use, into
++ * samplers_out[16] if not NULL. */
++int rsx_draw_engine_texture_units(u32 units, u32* out, rsx_be_sampler_desc* samplers_out);
++/* For a port's own texture cache: the engine's decode and upload of a
++ * texture (detiled; cubes and volumes too) into a new texture, or into
++ * `into` (a texture of the same shape) to refresh it; 0 on failure. And the
++ * guest range its bytes occupy (the tiled footprint when tiled), to watch
++ * for writes; 0 when there is none. */
++u32 rsx_draw_engine_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h, u32 levels, u32 pitch,
++                                   int cube, u32 remap, u32 depth, u32 into);
++int rsx_draw_engine_texture_range(u32 location, u32 offset, u32 fmt, u32 w, u32 h, u32 levels, u32 pitch,
++                                  int cube, u32 depth, u32* ea, u32* len);
++/* The constant blocks an engine draw binds for the current state: VPConst
++ * (the 512 transform constants, then xf -- rsx_engine_native_draw's -- and
++ * the point-size row; RSX_ENGINE_VP_CB_BYTES) and PSConst (the fragment
++ * program's inline constants, collected now, then the alpha/window row) into
++ * fp_out (*fp_bytes of it). vp_out NULL: PSConst only; rs NULL: decoded
++ * from the registers (alpha reference). Not for a depth-bounded draw. 0 on
++ * success. */
++#define RSX_ENGINE_VP_CB_BYTES ((512u + 3u) * 16u)
++int rsx_draw_engine_constants(const float xf[8], const rsx_be_render_state* rs, u8* vp_out, u8* fp_out,
++                              u32 fp_cap, u32* fp_bytes);
 +
  /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
   * "dispatch" (or the backend asked for it by default) and a backend has been

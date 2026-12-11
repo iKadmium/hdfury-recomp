@@ -212,11 +212,63 @@ formats). Plan: identity at submission, a cheap per-draw check of the
 render-state registers and the active vertex program (an upload counter),
 variants per identity.
 
-Next pieces: native pipelines in the translator's binding layout (set 0:
-the two constant buffers, textures at 16+N, samplers at 48+N); textures
-decoded once from the game's texture records; resident multi-attribute
-meshes with the Edge light term computed in the vertex shader; then the
-first world draws, checked with compare mode on the colour target.
+### Pipelines, textures, meshes, draws (`HDFURY_NATIVE=world`)
+
+- Pipelines: one per material variant (identity, then the active vertex
+  program and render state), in the translator's binding layout (set 0:
+  dynamic constant buffers 0/1, textures at 16+N as an array or per unit
+  when the program declares cubes, samplers at 48+N); 1,500-odd per race,
+  none failing. Fixed-function state from the backend
+  (`rsx_vk_native_pipeline_state`).
+- Textures (~250 a race, ~110 MB): decoded by the engine's own upload
+  (detiled; cubes and volumes) into images of our own, keyed by identity,
+  write-watched and checked once a frame while in use (hashed to confirm),
+  re-decoded in place when the game rewrites one (~100/s: there are
+  dynamic textures). Without that check ~1.5% of draws used stale data.
+  Render targets read as textures (~31% of draws touch one) are the
+  engine's resolution, per draw, all of a draw's units together
+  (`rsx_draw_engine_texture_units`).
+- Meshes: each job's vertices fetched once (the engine's vertex library, the
+  translated programs' float4 layout) into 64 MB arenas; ~3,000-3,800
+  meshes, ~130 MB.
+- Light term: in the vertex shader. Each job's Edge records (int16
+  position, packed normal) are decoded once into a resident buffer (second
+  vertex binding, two inputs appended to the translated program, whose
+  `v[T]=input.aT` reads `edge_term` instead); per draw, a light block
+  (binding 2: the instance matrix captured at submission, the lights
+  reaching the mesh's box). Edge's formula and the CPU's shared-exponent
+  byte encoding, so the material's program sees the same values. In world
+  mode the PPU no longer computes the term (`HDFURY_NATIVE_GPU_TERM=0`
+  keeps it); worldcmp keeps the CPU's as the reference: 327 samples, 22 M
+  touched pixels, 0.043% differ, at most 2/255 (GPU sqrt/pow at an
+  encoding step). A-B-B-A against the CPU term, desktop: RSX work 9.07 ->
+  8.57 ms, late frames 191 -> 171, game-thread slack 4.24 -> 4.69 ms
+  (small next to the run-to-run drift of that sitting). Draws without the
+  inputs fall back to the walker's attribute (none in a race).
+- Constants: the engine's blocks (`rsx_draw_engine_constants`), VPConst
+  rebuilt only after transform-constant uploads (method observer).
+- Draws go into the engine's targets, merged into render passes per target
+  set (~25 draws a pass). The game's pixel counter is on through the world
+  pass (about one span and two reports a frame): a native pass carries one
+  occlusion query, and ends on any counter method.
+
+Checks (`HDFURY_NATIVE=worldcmp`, `HDFURY_WC_MS` sampling interval): a
+sampled draw goes natively into mirrors of its targets while the engine
+draws the real ones. 342 samples, 20.5 M touched pixels: 0.036% differ,
+none by more than 1/255.
+
+Cost, desktop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
+12.4 ms, native world 11.6 / 11.5 ms. The walker's per-second split is in
+the `world ms/s` report line (textures, constants and recording lead).
+
+Odin (Balanced, headless, A-B-B-A, clocks equal at 2227/2246 MHz), engine
+/ native world / native world / engine: 56.0 / 59.6 / 59.3 / 57.6 fps; RSX
+work p50 12.1 / 9.9 / 9.4 / 12.2 ms, p99 23.9 / 15.0 / 15.0 / 17.8 ms; late
+frames in 30 s 116 / 6 / 15 / 66. First-use costs (`first use ms` report
+lines) per race: translation ~120 ms, SPIR-V ~17 ms, pipelines ~45 ms (the
+driver's shader cache warm), meshes ~170 ms, Edge records ~15 ms, textures
+~100 ms. The worst single one is the mesh arena (three 64 MB chunks) at the
+race's first world draw, ~55 ms: to move to track load.
 
 ## Next
 
