@@ -22,11 +22,13 @@
 #include <mutex>
 #include <set>
 #include <tuple>
+#include <vector>
 
 #include "ppu_recomp.h"
 
 extern uint8_t* vm_base;
 extern "C" unsigned rsx_draw_engine_guest_draws(void);
+extern "C" void (*volatile g_rsx_draw_observer)(const void* sf);   /* patch 0039 */
 
 namespace {
 std::mutex g_mu;
@@ -43,6 +45,8 @@ thread_local bool t_in_rcs = false;
 thread_local std::tuple<uint32_t, uint32_t, uint32_t> t_site;
 std::chrono::steady_clock::time_point g_t0;
 
+void report_passes_locked();
+void on_draw(const void* p);
 uint32_t rd32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 /* A 64-bit stack slot's low word (the game's addresses are 32-bit). */
 uint32_t rd64lo(uint32_t ea) { return ea && ea < 0xF0000000u ? rd32(ea + 4) : 0; }
@@ -67,6 +71,7 @@ void report_locked()
         fputc('\n', stderr);
     }
     fprintf(stderr, "[framemap] catalogue so far: %zu materials, %zu Edge segments\n", g_materials.size(), g_segments.size());
+    report_passes_locked();
     g_sites.clear(); g_direct.clear(); g_direct_by.clear(); g_edge_outside = 0;
     g_t0 = now;
 }
@@ -76,9 +81,83 @@ extern "C" int hdfury_framemap_on(void)
 {
     if (g_on < 0) {
         g_on = getenv("HDFURY_FRAMEMAP") ? 1 : 0;
-        if (g_on) { g_t0 = std::chrono::steady_clock::now(); fprintf(stderr, "[framemap] on\n"); }
+        if (g_on) { g_t0 = std::chrono::steady_clock::now(); g_rsx_draw_observer = on_draw; fprintf(stderr, "[framemap] on\n"); }
     }
     return g_on;
+}
+
+/* ---- passes: which targets each site's draws render into ----------------
+ * live_rcs registers the guest range each stream's commands went to; the
+ * draw engine's observer (patch 0039) reports every draw's surface, and the
+ * walker the address of its BEGIN_END. A draw inside a registered range came
+ * from that stream's site; any other from "other" (PPU Edge calls, direct
+ * draws). Per frame (flip to flip) the sequence of targets in order, with
+ * where their draws came from: the passes. */
+extern "C" volatile uint32_t g_gcm_begin_end_ea;
+extern "C" void (*volatile g_rsx_draw_observer)(const void* sf);
+extern "C" unsigned cellGcm_flip_request_count(void);
+namespace {
+struct Range { uint32_t lo, hi, site; };
+std::mutex g_rmu;
+Range g_ranges[1024];
+unsigned g_rnext;
+struct Surf {
+    uint32_t color_format, depth_format, raster_type, clip_x, clip_y, clip_w, clip_h;
+    uint32_t color_offset[4], color_pitch[4], color_location[4], color_target;
+    uint32_t zeta_offset, zeta_pitch, zeta_location, antialias, aa_sx, aa_sy;
+};
+struct PassRun { uint32_t color, zeta, w, h, fmt, aa; std::map<uint32_t, unsigned> by_site; unsigned draws = 0; };
+std::vector<PassRun> g_frame, g_last_frame;
+unsigned g_frame_flip = ~0u;
+
+uint32_t site_of(uint32_t ea)
+{
+    std::lock_guard<std::mutex> l(g_rmu);
+    for (unsigned k = 0; k < 1024; k++) {
+        const Range& r = g_ranges[(g_rnext - 1 - k) & 1023];
+        if (r.hi && ea >= r.lo && ea < r.hi) return r.site;
+    }
+    return 0;
+}
+
+void on_draw(const void* p)
+{
+    const Surf& s = *(const Surf*)p;
+    const unsigned flip = cellGcm_flip_request_count();
+    const uint32_t site = site_of(g_gcm_begin_end_ea);
+    std::lock_guard<std::mutex> l(g_mu);
+    if (flip != g_frame_flip) {
+        if (!g_frame.empty()) g_last_frame.swap(g_frame);
+        g_frame.clear();
+        g_frame_flip = flip;
+    }
+    const uint32_t color = s.color_target ? s.color_offset[0] | s.color_location[0] << 31 : 0xFFFFFFFFu;
+    const uint32_t zeta = s.zeta_offset | s.zeta_location << 31;
+    if (g_frame.empty() || g_frame.back().color != color || g_frame.back().zeta != zeta ||
+        g_frame.back().w != s.clip_w || g_frame.back().h != s.clip_h) {
+        PassRun r; r.color = color; r.zeta = zeta; r.w = s.clip_w; r.h = s.clip_h; r.fmt = s.color_format; r.aa = s.antialias;
+        g_frame.push_back(r);
+    }
+    g_frame.back().draws++;
+    g_frame.back().by_site[site]++;
+}
+
+void report_passes_locked()
+{
+    fprintf(stderr, "[framemap] a frame's passes (target runs in order; draws by source site, 0 = not RCS):\n");
+    for (const PassRun& r : g_last_frame) {
+        fprintf(stderr, "[framemap]   colour %08X fmt %X  depth %08X  %ux%u aa %u: %u draws;", r.color, r.fmt, r.zeta, r.w, r.h, r.aa, r.draws);
+        for (auto& [site, n] : r.by_site) fprintf(stderr, " %08X:%u", site, n);
+        fputc('\n', stderr);
+    }
+}
+}  // namespace
+
+extern "C" void hdfury_framemap_rcs_range(uint32_t lo, uint32_t hi, uint32_t site)
+{
+    if (!hdfury_framemap_on() || hi <= lo) return;
+    std::lock_guard<std::mutex> l(g_rmu);
+    g_ranges[g_rnext++ & 1023] = { lo, hi, site };
 }
 
 /* live_rcs.cpp: a stream begins (ctx at the entry of 0x3A8190). */

@@ -164,6 +164,7 @@ extern "C" uint32_t sys_memory_host_allocate(uint32_t size);
 extern "C" void hdfury_framemap_rcs_begin(ppu_context* ctx);
 extern "C" void hdfury_framemap_rcs_draw(uint32_t Rc, uint32_t x);
 extern "C" void hdfury_framemap_rcs_end(unsigned ops);
+extern "C" void hdfury_framemap_rcs_range(uint32_t lo, uint32_t hi, uint32_t site);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 namespace {
 constexpr uint32_t kScratch = 0x40000;   /* R copy, shadow context, palette; shadow buffer from 0x20000 */
@@ -249,6 +250,7 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
     }
     auto flags = [&](uint32_t set) { wr32(Rc + 4, rd32(Rc + 4) | set); };
     if (!shadow) hdfury_framemap_rcs_begin(ctx);
+    const uint32_t site_lr = (uint32_t)ctx->lr, seg_start = rd32(rd32(Rc + 0x154) + 8);
     i = 0;
     for (;;) {
         const uint32_t op = rd32(list + 4 * i);
@@ -275,6 +277,11 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
     }
     if (!shadow) hdfury_framemap_rcs_end(n);
     if (!put_ret(ctx, rd32(Rc + 0x154))) g_nat_fail++;
+    if (!shadow) {   /* where the stream's commands went (a segment switch mid-stream: to its end) */
+        const uint32_t g = rd32(Rc + 0x154);
+        const uint32_t stop = rd32(g + 8);
+        hdfury_framemap_rcs_range(seg_start, stop >= seg_start ? stop : rd32(g + 4), site_lr);
+    }
     if (shadow) {   /* the commands in order: follow jumps (IO offset + 0x40000000) to the RET */
         shadow->clear();
         uint32_t pc = sbuf;

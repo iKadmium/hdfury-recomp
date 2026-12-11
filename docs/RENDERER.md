@@ -54,10 +54,32 @@ not shaders. 1,264+ distinct Edge segments per race. The SPIR-V cache holds
 555 programs (vertex and fragment, with render-state variants, over every run
 so far): an upper bound on shaders.
 
+### The passes
+
+The frame map also prints one frame's target runs in order, each draw
+attributed to the RCS site whose command segment it came from (patch 0039:
+the walker records the guest address of each BEGIN_END, the draw engine
+reports each draw's surface; live_rcs registers each stream's segment
+range). A race frame (laptop, 2026-12-11; formats are SET_SURFACE_FORMAT
+colour codes: 3 R5G6B5, 8 A8R8G8B8, 9 B8):
+
+| # | targets | draws | from | probably |
+|---|---|---|---|---|
+| 1 | 3 x 512x256, fmt 3 | 5, 21, 23 | PPU | reflection / environment maps |
+| 2 | depth only: 64, 128, 256, 512, 512 square | 12, 12, 8, 25, 38 | PPU | shadow maps |
+| 3 | 640x360, fmt 3 | 6 | PPU | a low-resolution pre-pass |
+| 4 | main scene 1280x720, 2x MSAA (2560x720 samples), fmt 8 | 358 | RCS 0x532820 | the world |
+| 5 | main scene | 5 runs of 7-15, 1-2 depth-only draws between | RCS 0x53A63C | per ship? |
+| 6 | main scene | 35 | RCS 0x53C584 | |
+| 7 | 5 small targets 64-256, fmt 9 (8-bit) | 7-15 each | RCS 0x534ADC | ship masks / silhouettes |
+| 8 | main scene | 154 (129 PPU, 25 RCS) | | particles, trails, transparents |
+| 9 | 1280x720 -> 640x360 -> 320x180 -> 160x90, ping-pong | 1-2 each | | post: bloom, auto-exposure average |
+| 10 | display buffer 1280x720 | 47 | PPU | composite and HUD |
+
 ## Next
 
-- Which pass each RCS site is (its render targets and views): join the
-  submission to the draw engine's target when the walker reaches it.
+- Name each pass for certain (look at the targets' contents; the pass
+  functions' callers in the engine).
 - What the non-Edge sources are (particles, trails, HUD/fonts, sky): their
   functions against the subsystems above.
 - The material system: what a material record holds (shaders, textures,
