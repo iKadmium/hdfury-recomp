@@ -69,6 +69,10 @@ struct Record {
 };
 constexpr uint32_t kRecords = 1u << 16;
 Record g_rec[kRecords];
+uint64_t clk_ns() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+/* first-use costs (cumulative ns, count, worst single): translation, HLSL to SPIR-V, pipeline creation */
+struct Cost { uint64_t ns = 0, n = 0, worst = 0; void add(uint64_t d) { ns += d; n++; worst = std::max(worst, d); } };
+Cost g_c_tr, g_c_spv, g_c_pipe, g_c_mesh, g_c_edge, g_c_tex, g_c_draw;
 bool gpu_term_on() { static const bool on = !(getenv("HDFURY_NATIVE_GPU_TERM") && *getenv("HDFURY_NATIVE_GPU_TERM") == '0'); return on; }
 std::atomic<uint32_t> g_rec_next{1};
 
@@ -593,7 +597,10 @@ VkShaderModule module_from(const char* hlsl, int stage)
     static std::vector<uint32_t> spv(1u << 18);
     uint32_t n = 0;
     char log[256] = "";
-    if (rsx_hlsl_to_spirv(hlsl, stage, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log) != 0) return VK_NULL_HANDLE;
+    const uint64_t t0 = clk_ns();
+    const int rc = rsx_hlsl_to_spirv(hlsl, stage, spv.data(), (uint32_t)spv.size(), &n, log, sizeof log);
+    g_c_spv.add(clk_ns() - t0);
+    if (rc != 0) return VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smi.codeSize = n * 4; smi.pCode = spv.data();
     VkShaderModule m = VK_NULL_HANDLE;
@@ -739,7 +746,9 @@ NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool g
     gi.pViewportState = &vps; gi.pRasterizationState = &S.ras; gi.pMultisampleState = &ms;
     gi.pDepthStencilState = &S.ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy;
     gi.layout = np.layout; gi.renderPass = rp;
-    if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &np.pipe) != VK_SUCCESS) np.pipe = VK_NULL_HANDLE;
+    { const uint64_t t0 = clk_ns();
+      if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &np.pipe) != VK_SUCCESS) np.pipe = VK_NULL_HANDLE;
+      g_c_pipe.add(clk_ns() - t0); }
     g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
     g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
     return np;
@@ -825,7 +834,10 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
         if (rsx_vk_native_begin(d->depth_handle, &c) != 0 || !nvk_init(&c)) return nullptr;
     }
     rsx_engine_translation t;
-    if (rsx_draw_engine_translate(&t) != 0) { g_mat_fail_tr++; return nullptr; }
+    { const uint64_t t0 = clk_ns();
+      const int tr = rsx_draw_engine_translate(&t);
+      g_c_tr.add(clk_ns() - t0);
+      if (tr != 0) { g_mat_fail_tr++; return nullptr; } }
     g_mat_engine_keys[t.key]++;
     Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey };
     if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
@@ -907,7 +919,7 @@ long long native_texture(const rsx_dsp_texture& t)
         }
         return n.handle;
     }
-    struct T { uint64_t t = now_ns(); ~T() { g_mk_tex_ns += now_ns() - t; } } timer;
+    struct T { uint64_t t = now_ns(); ~T() { const uint64_t d = now_ns() - t; g_mk_tex_ns += d; g_c_tex.add(d); } } timer;
     NTex& n = g_ntex[k];
     if (!rsx_draw_engine_texture_range(t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
                                        (int)t.cubemap, depth, &n.ea, &n.len)) { g_ntex_fail++; return 0; }
@@ -979,14 +991,24 @@ bool arena_alloc(uint64_t n, VkBuffer* buf, uint64_t* off, uint8_t** p)
 {
     n = (n + 255) & ~255ull;
     if (n > kChunk) return false;
-    if (g_chunks.empty() || g_chunks.back().used + n > kChunk) {
+    /* a race needs ~3 chunks: made together at first use (the start of the
+     * race), not one by one as the track comes into view */
+    static size_t cur = 0;
+    auto grow = [] {
         Chunk c; VkDeviceMemory mem; void* q = nullptr;
         if (rsx_vk_native_host_buffer(kChunk, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &c.buf, &mem, &q))
             return false;
         c.p = (uint8_t*)q;
         g_chunks.push_back(c);
+        return true;
+    };
+    if (g_chunks.empty()) for (int i = 0; i < 3; i++) if (!grow()) break;
+    if (g_chunks.empty()) return false;
+    while (g_chunks[cur].used + n > kChunk) {
+        if (cur + 1 == g_chunks.size() && !grow()) return false;
+        cur++;
     }
-    Chunk& c = g_chunks.back();
+    Chunk& c = g_chunks[cur];
     *buf = c.buf; *off = c.used; *p = c.p + c.used;
     c.used += n;
     return true;
@@ -997,7 +1019,7 @@ const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
     const uint64_t key = ((uint64_t)r.pos_ea << 32 | r.idx_ea) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)layout.mask << 8 | layout.count);
     auto it = g_wmeshes.find(key);
     if (it != g_wmeshes.end()) return it->second.ok ? &it->second : nullptr;
-    struct T { uint64_t t = now_ns(); ~T() { g_mk_mesh_ns += now_ns() - t; } } timer;
+    struct T { uint64_t t = now_ns(); ~T() { const uint64_t d = now_ns() - t; g_mk_mesh_ns += d; g_c_mesh.add(d); } } timer;
     WMesh& m = g_wmeshes[key];
     if (!r.nidx || !layout.count || !layout.stride) { g_wmesh_fail++; return nullptr; }
     uint32_t maxi = 0;
@@ -1042,23 +1064,30 @@ bool edge_data(WMesh& m, const Record& r)
         return m.edge_ok;
     }
     m.edge_tried = true;
+    struct T { uint64_t t = clk_ns(); ~T() { g_c_edge.add(clk_ns() - t); } } timer;
     if (!r.lit || r.edge_stride < 10 || r.edge_nv < m.nv || !r.edge_ea || r.edge_ea >= 0xF0000000u) { g_edge_fail++; return false; }
     uint8_t* p = nullptr;
     if (!arena_alloc((uint64_t)m.nv * 32, &m.eb, &m.eo, &p)) { g_edge_fail++; return false; }
+    /* built in local values and written once a vertex: the buffer is
+     * device-visible host memory, uncached on some devices (a read back from
+     * it cost ~1 ms a mesh on the Odin) */
     float* o = (float*)p;
-    for (int a = 0; a < 3; a++) { m.lo[a] = 3e38f; m.hi[a] = -3e38f; }
+    float lo[3] = { 3e38f, 3e38f, 3e38f }, hi[3] = { -3e38f, -3e38f, -3e38f };
     for (uint32_t i = 0; i < m.nv; i++) {
         const uint8_t* v = vm_base + r.edge_ea + (size_t)r.edge_stride * i;
+        float rec[8];
         for (int a = 0; a < 3; a++) {
             const int16_t q = (int16_t)(v[2 * a] << 8 | v[2 * a + 1]);
-            o[8 * i + a] = (float)q * r.sc[a] + r.of[a];
-            m.lo[a] = std::min(m.lo[a], o[8 * i + a]); m.hi[a] = std::max(m.hi[a], o[8 * i + a]);
+            rec[a] = (float)q * r.sc[a] + r.of[a];
+            lo[a] = std::min(lo[a], rec[a]); hi[a] = std::max(hi[a], rec[a]);
         }
-        o[8 * i + 3] = 1.0f;
+        rec[3] = 1.0f;
         const uint32_t w = (uint32_t)v[6] << 24 | (uint32_t)v[7] << 16 | (uint32_t)v[8] << 8 | v[9];
-        o[8 * i + 4] = snorm_ps3(w & 0x7FF, 11); o[8 * i + 5] = snorm_ps3((w >> 11) & 0x7FF, 11); o[8 * i + 6] = snorm_ps3(w >> 22, 10);
-        o[8 * i + 7] = 0.0f;
+        rec[4] = snorm_ps3(w & 0x7FF, 11); rec[5] = snorm_ps3((w >> 11) & 0x7FF, 11); rec[6] = snorm_ps3(w >> 22, 10);
+        rec[7] = 0.0f;
+        memcpy(o + 8 * i, rec, sizeof rec);
     }
+    memcpy(m.lo, lo, sizeof lo); memcpy(m.hi, hi, sizeof hi);
     m.edge_ea = r.edge_ea;
     m.edge_ok = true;
     g_edge_built++;
@@ -1770,9 +1799,17 @@ int native_draw(const rsx_engine_native_draw* d)
                     g_tsec[3] / 5e6, g_tsec[4] / 5e6, g_tsec[5] / 5e6);
             memset(g_tsec, 0, sizeof g_tsec); g_mk_mesh_ns = g_mk_tex_ns = 0;
             age_sets();
+            /* first-use costs so far: total ms (count, worst single ms) */
+            auto c = [](const Cost& k) { static char s[4][64]; static int i; char* p = s[i++ & 3];
+                                         snprintf(p, 64, "%.0f (%llu, %.1f)", k.ns / 1e6, (unsigned long long)k.n, k.worst / 1e6); return p; };
+            fprintf(stderr, "[native] first use ms: translate %s, spirv %s, pipeline %s, mesh %s\n",
+                    c(g_c_tr), c(g_c_spv), c(g_c_pipe), c(g_c_mesh));
+            fprintf(stderr, "[native] first use ms: edge %s, texture %s; worst world hook %.1f ms\n",
+                    c(g_c_edge), c(g_c_tex), g_c_draw.worst / 1e6);
         }
         if (!id || d->sf->color_target == 0) return 0;
         const Record r = g_rec[id & (kRecords - 1)];
+        struct T0 { uint64_t t = clk_ns(); ~T0() { g_c_draw.add(clk_ns() - t); } } timer0;
         const Variant* v = material(d, r);
         if (!v) { g_wd_no_var++; return 0; }
         return world_draw(d, r, *v);
