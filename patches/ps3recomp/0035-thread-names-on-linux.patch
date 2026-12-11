@@ -1,0 +1,24 @@
+--- a/include/ps3emu/thread_name.h
++++ b/include/ps3emu/thread_name.h
+@@ -39,6 +39,21 @@
+     w[i] = 0;
+     set_desc(GetCurrentThread(), w);
+ }
++#elif defined(__linux__)
++#include <sys/prctl.h>
++
++/* Linux keeps 15 characters of a thread's name (TASK_COMM_LEN); prctl names
++ * the calling thread and, unlike pthread_setname_np, needs no _GNU_SOURCE. */
++static inline void ps3_thread_name(const char* fmt, ...)
++{
++    char s[64];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(s, sizeof s, fmt, ap);
++    va_end(ap);
++    s[15] = '\0';
++    prctl(PR_SET_NAME, s, 0, 0, 0);
++}
+ #else
+ static inline void ps3_thread_name(const char* fmt, ...) { (void)fmt; }
+ #endif
