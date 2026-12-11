@@ -1,0 +1,548 @@
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -128,6 +128,13 @@
+ 
+ #define VK_DECLARE(name) static PFN_##name p##name;
+ static PFN_vkGetInstanceProcAddr pvkGetInstanceProcAddr;
++
++/* A port's native render pass may be open in the walker's command buffer
++ * between its draws (hdfury-recomp local patch): every function that records
++ * into a command buffer, begins one or submits one calls VK_NATIVE_CLOSE()
++ * first, and the port ends its pass (rsx_vulkan_backend.h). */
++void (*volatile g_rsx_vk_native_close)(void);
++#define VK_NATIVE_CLOSE() do { void (*close_)(void) = g_rsx_vk_native_close; if (close_) close_(); } while (0)
+ static PFN_vkGetMemoryHostPointerPropertiesEXT pvkGetMemoryHostPointerPropertiesEXT;   /* local patch */
+ VK_GLOBAL_FNS(VK_DECLARE)
+ VK_INSTANCE_FNS(VK_DECLARE)
+@@ -704,6 +711,7 @@
+  * this command buffer, the present's copy included. */
+ static void vk_cmd_after_everything(VkCommandBuffer cb)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+@@ -713,6 +721,7 @@
+ 
+ static int vk_begin(void)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (s_eb_pending) vk_eng_flush();
+     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+@@ -742,6 +751,7 @@
+ #define vk_submit_and_wait() vk_submit_and_wait_at(__func__)
+ static int vk_submit_and_wait_at(const char* who)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     rsx_draw_engine_sync_note(who, 0, 0, 0);
+     /* Whoever waits for this submission also expects everything before it
+      * to be finished (readbacks read memory earlier batches wrote). */
+@@ -760,6 +770,7 @@
+ static void vk_barrier_image_on(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
+                                 VkImageLayout old_layout)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     VkImageMemoryBarrier b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+@@ -801,6 +812,7 @@
+ static int vk_upload_texture_levels(vk_image* dst, const u8* rgba,
+                                     const u32* lw, const u32* lh, u32 nlv)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     VkBufferImageCopy regions[RSX_MAX_TEXTURE_LEVELS];
+     if (!nlv || nlv > RSX_MAX_TEXTURE_LEVELS) return -1;
+     VkDeviceSize total = 0;
+@@ -1650,6 +1662,7 @@
+  * draw), 0 when the caller must use the fixed-function path instead. */
+ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (!s_g.on) return 0;
+     if (vk_cube_mask(st) || vk_vtex_mask(st)) {
+         if (!(s_g.warned & 1u)) {
+@@ -1756,6 +1769,7 @@
+ 
+ static void vk_draw(u32 prim, u32 first, u32 count)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     const rsx_state* st = s_vk.state;
+     if (!st || !s_vk.device || count < 3) return;
+     if (vk_guest_draw(st, prim, first, count)) return;
+@@ -1818,6 +1832,7 @@
+  * -------------------------------------------------------------------------*/
+ static void vk_cb_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)ud; (void)stencil;                       /* no stencil buffer yet */
+     s_vk.clear_argb = color;
+     /* CLEAR_SURFACE bits: 0x01 depth, 0x02 stencil, 0xF0 the colour channels
+@@ -2220,6 +2235,7 @@
+  * (letterboxed to the frame's aspect ratio), leaving it in PRESENT_SRC. */
+ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkImageMemoryBarrier b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+@@ -2498,6 +2514,7 @@
+  * unless a host asked for the halves separately on the engine path. */
+ static void vk_present_record_end(VkCommandBuffer cb)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (vk_present_direct_wanted()) { vk_present_direct_end(cb); return; }
+     const u32 slot = s_vk.present_slot;
+     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -2684,6 +2701,7 @@
+                                 u32 w, u32 h, size_t tight, u32 rows,
+                                 const void* src, u32 row_bytes)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (tight > row_bytes) tight = row_bytes;
+     {   /* VK_DRAW_BATCH: staged in a ring and recorded into the open batch. */
+         VkBufferImageCopy region = {
+@@ -2863,6 +2881,7 @@
+ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+                                       const void* seed, u32 seed_row_bytes)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     u32 bpp;
+     const VkFormat vf = vk_eng_format(fmt, &bpp);
+@@ -2897,6 +2916,7 @@
+ 
+ static u32 vk_eng_depth_target_create(void* user, u32 w, u32 h)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     if (!w || !h || w > vk_max_dim() || h > vk_max_dim()) return 0;
+     const u32 hd = vk_eng_alloc();
+@@ -2932,6 +2952,7 @@
+ 
+ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     /* The debug hook reports the last colour asked for, as Metal's does. */
+     s_vk.clear_argb = ((u32)(rgba[3] * 255.0f + 0.5f) << 24) |
+@@ -2954,6 +2975,7 @@
+ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+                                        float depth_value, u8 stencil)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(depth, VK_ENG_DEPTH);
+     VkImageAspectFlags aspect = 0;
+@@ -3041,6 +3063,7 @@
+ 
+ static int vk_pt_stage(void* user, uint32_t slot, uint32_t surface)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o || slot >= RSX_PRESENT_THREAD_MAX_DEPTH) return 0;
+@@ -3136,6 +3159,7 @@
+ 
+ static int vk_pt_show(void* user, uint32_t slot, rsx_present_show_timing* timing)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     if (slot >= RSX_PRESENT_THREAD_MAX_DEPTH || !s_vpt.img[slot].img) return 0;
+     const uint64_t t0 = rsx_present_thread_now();
+@@ -3283,6 +3307,7 @@
+  * the existing present does the readback, the PPM dump and the window. */
+ static void vk_eng_present(void* user, u32 surface)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     if (!s_vk.device) return;
+     if (s_vpt.pt) {   /* present thread: stage the surface and return (above) */
+@@ -3337,6 +3362,7 @@
+ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                             void* out, u32 out_pitch)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o || !out || !out_pitch || !w || !h || x + w > o->w || y + h > o->h) return;
+@@ -3383,6 +3409,7 @@
+  * sets *batched; vk_create_cmds_end submits or counts the batched command. */
+ static int vk_create_cmds_begin(int* batched)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     static int sync = -1;
+     if (sync < 0) { const char* e = getenv("PS3RECOMP_VK_SYNC_CREATE"); sync = e && *e == '1'; }
+     *batched = !sync && vk_eb_active();
+@@ -3517,6 +3544,7 @@
+ 
+ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     const vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!t || t->snapshot) return 0;
+@@ -3575,6 +3603,7 @@
+  * invalidates and asks again; it goes when the depth target goes. */
+ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+     if (!z) return 0;
+     if (s_vk.depth_format != VK_FORMAT_D32_SFLOAT &&
+@@ -3656,6 +3685,7 @@
+ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+                                  float* out, u32 out_pitch)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+     if (!z || !out || !w || !h || x + w > z->w || y + h > z->h ||
+@@ -3772,6 +3802,7 @@
+ }
+ static u32 vk_eng_depth_as_argb8(u32 depth, u32 w, u32 h)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (!vk_eb_active() || !vk_d2c_ready()) return 0;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+     if (!z) return 0;
+@@ -3850,6 +3881,7 @@
+ 
+ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fmt)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("PS3RECOMP_VK_DEPTH_AS_COLOR"); on = !(e && e[0] == '0'); }
+     if (on && rsx_fmt == 0x85u /* A8R8G8B8 */) { (void)user; return vk_eng_depth_as_argb8(depth, w, h); }
+@@ -4230,6 +4262,9 @@
+     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
+ }
+ 
++static void vk_eng_fill_state(const rsx_be_render_state* rs, VkFormat cf, u32 rt_count,
++                              rsx_vk_native_pstate* o);
++
+ /* vi_raw: build with this vertex input instead of the float4 layout, and
+  * leave the per-topology cache to the caller. */
+ static VkPipeline vk_eng_variant_vi(vk_eng_pipe* P, u32 topo_idx,
+@@ -4265,11 +4300,49 @@
+     VkPipelineViewportStateCreateInfo vps = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1, .scissorCount = 1 };
++    rsx_vk_native_pstate S;
++    vk_eng_fill_state(rs, P->rt_fmt, P->rt_count, &S);
++    VkPipelineMultisampleStateCreateInfo ms = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
++    VkPipelineColorBlendStateCreateInfo cb = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++        .attachmentCount = P->rt_count, .pAttachments = S.cba };
++    VkPipelineDynamicStateCreateInfo dy = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++        .dynamicStateCount = S.ndyn, .pDynamicStates = S.dyn };
++    VkGraphicsPipelineCreateInfo gci = {
++        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++        .stageCount = 2, .pStages = st, .pVertexInputState = vi_raw ? vi_raw : &vi,
++        .pInputAssemblyState = &ia,
++        .pViewportState = &vps, .pRasterizationState = &S.ras, .pMultisampleState = &ms,
++        .pDepthStencilState = &S.ds, .pColorBlendState = &cb, .pDynamicState = &dy,
++        .layout = layout, .renderPass = rp, .subpass = 0 };
++    VkPipeline made = VK_NULL_HANDLE;
++    if (vk_create_pipeline_timed(&gci, &made) != VK_SUCCESS) {
++        VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
++        made = VK_NULL_HANDLE;
++    }
++    if (!vi_raw) P->variant[topo_idx] = made;
++    return made;
++}
++
++/* The fixed-function state of an engine pipeline (and a port's native one,
++ * rsx_vk_native_pipeline_state): rasterisation, depth/stencil, per-target
++ * blend and colour masks, and the dynamic states, from the decoded render
++ * state, for colour format cf and rt_count targets. */
++static void vk_eng_fill_state(const rsx_be_render_state* rs, VkFormat cf, u32 rt_count,
++                              rsx_vk_native_pstate* o)
++{
++    memset(o, 0, sizeof *o);
++    o->color_format = cf;
++    o->depth_format = s_vk.depth_format;
++    o->rt_count = rt_count;
+     /* CULL_FACE FRONT 0x0404 / BACK 0x0405 / FRONT_AND_BACK 0x0408 (front, as
+      * in D3D12 and Metal); FRONT_FACE CCW 0x0901 maps directly: both APIs
+      * judge winding on screen, and the Y flip in the vertex stage makes this
+      * screen the same one D3D's viewport produces. */
+-    VkPipelineRasterizationStateCreateInfo ras = {
++    o->ras = (VkPipelineRasterizationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .depthClampEnable = (rs->depth_clamp && s_vk.depth_clamp_ok) ? VK_TRUE : VK_FALSE,
+         .polygonMode = VK_POLYGON_MODE_FILL,
+@@ -4280,16 +4353,13 @@
+                                                  : VK_FRONT_FACE_CLOCKWISE,
+         .depthBiasEnable = VK_TRUE,   /* the values are dynamic (vk_eng_set_depth_bias) */
+         .lineWidth = 1.0f };
+-    VkPipelineMultisampleStateCreateInfo ms = {
+-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+-        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+     VkStencilOpState front = vk_gcm_stencil_face(rs->s_func, rs->s_fail, rs->s_zfail, rs->s_zpass,
+                                                  rs->s_func_mask, rs->s_write_mask);
+     VkStencilOpState back = rs->stencil_two_sided
+         ? vk_gcm_stencil_face(rs->bs_func, rs->bs_fail, rs->bs_zfail, rs->bs_zpass,
+                               rs->s_func_mask, rs->s_write_mask)
+         : front;
+-    VkPipelineDepthStencilStateCreateInfo ds = {
++    o->ds = (VkPipelineDepthStencilStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .depthTestEnable = rs->depth_test ? VK_TRUE : VK_FALSE,
+         .depthWriteEnable = (rs->depth_test && rs->depth_write) ? VK_TRUE : VK_FALSE,
+@@ -4321,11 +4391,10 @@
+     if ((rs->color_mask >> 24) & 0xFFu) wm |= VK_COLOR_COMPONENT_A_BIT;
+     static int mrt_mode = -1;
+     if (mrt_mode < 0) { const char* e = getenv("PS3RECOMP_VK_MRT_MASK"); mrt_mode = e ? atoi(e) : 1; }
+-    VkPipelineColorBlendAttachmentState cba[RSX_BE_MAX_COLOR_TARGETS];
+     /* A device without blending on a float target draws it unblended; that is
+      * reported once, never silently. */
+-    const int blendable = vk_eng_rt_blendable(P->rt_fmt);
+-    for (u32 r = 0; r < P->rt_count; r++) {
++    const int blendable = vk_eng_rt_blendable(cf);
++    for (u32 r = 0; r < rt_count; r++) {
+         VkColorComponentFlags twm = wm;
+         int tblend = rs->blend_enable != 0;
+         if (r > 0 && mrt_mode != 0 && s_vk.indep_blend_ok) {
+@@ -4343,11 +4412,11 @@
+             tblend = 0;
+             if (!(s_e2.warned & 256u)) {
+                 VK_LOG("engine: blending unsupported for colour format %d on this device; drawing unblended\n",
+-                       (int)P->rt_fmt);
++                       (int)cf);
+                 s_e2.warned |= 256u;
+             }
+         }
+-        cba[r] = (VkPipelineColorBlendAttachmentState){
++        o->cba[r] = (VkPipelineColorBlendAttachmentState){
+             .blendEnable = tblend ? VK_TRUE : VK_FALSE,
+             .srcColorBlendFactor = vk_gcm_blend_factor(rs->sf_rgb),
+             .dstColorBlendFactor = vk_gcm_blend_factor(rs->df_rgb),
+@@ -4357,30 +4426,25 @@
+             .alphaBlendOp = vk_gcm_blend_op(rs->eq_a),
+             .colorWriteMask = twm };
+     }
+-    VkPipelineColorBlendStateCreateInfo cb = {
+-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+-        .attachmentCount = P->rt_count, .pAttachments = cba };
+-    VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+-                              VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
+-                              VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+-                              VK_DYNAMIC_STATE_DEPTH_BOUNDS };
+-    VkPipelineDynamicStateCreateInfo dy = {
+-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+-        .dynamicStateCount = s_vk.depth_bounds_ok ? 6u : 5u, .pDynamicStates = dyn };
+-    VkGraphicsPipelineCreateInfo gci = {
+-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+-        .stageCount = 2, .pStages = st, .pVertexInputState = vi_raw ? vi_raw : &vi,
+-        .pInputAssemblyState = &ia,
+-        .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
+-        .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+-        .layout = layout, .renderPass = rp, .subpass = 0 };
+-    VkPipeline made = VK_NULL_HANDLE;
+-    if (vk_create_pipeline_timed(&gci, &made) != VK_SUCCESS) {
+-        VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
+-        made = VK_NULL_HANDLE;
+-    }
+-    if (!vi_raw) P->variant[topo_idx] = made;
+-    return made;
++    const VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
++                                    VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
++                                    VK_DYNAMIC_STATE_BLEND_CONSTANTS,
++                                    VK_DYNAMIC_STATE_DEPTH_BOUNDS };
++    memcpy(o->dyn, dyn, sizeof dyn);
++    o->ndyn = s_vk.depth_bounds_ok ? 6u : 5u;
++}
++
++/* For a port's native pipeline: the state an engine pipeline would have. */
++int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
++                                 rsx_vk_native_pstate* out)
++{
++    u32 bpp;
++    const VkFormat cf = vk_eng_format(fmt, &bpp);
++    if (vk_eng_rt_index(cf) < 0) return -1;
++    if (!rt_count) rt_count = 1;
++    if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
++    vk_eng_fill_state(rs, cf, rt_count, out);
++    return 0;
+ }
+ 
+ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+@@ -4995,6 +5059,7 @@
+  * cleared to the far plane when (re)created. Key 0xFFFFFFFF in the cache. */
+ static VkImageView vk_eng_scratch_depth(u32 w, u32 h)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (s_e2.scratch_depth.view && s_e2.scratch_w >= w && s_e2.scratch_h >= h)
+         return s_e2.scratch_depth.view;
+     vk_eng_drop_framebuffers();
+@@ -5243,6 +5308,7 @@
+ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
+                         u32 rows, u32 row_bytes)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (!vk_eb_active()) return -2;
+     const VkDeviceSize bytes = (VkDeviceSize)tight * rows;
+     if (!bytes || bytes > s_eb.sb_cap) return -2;
+@@ -5315,6 +5381,7 @@
+ /* Before the draw's render pass, in the open batch: its slot index, or -1. */
+ static int vk_gp_begin(VkCommandBuffer cb, u32 pipe)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (!vk_gp_on()) return -1;
+     const u32 k = s_eb.cur;
+     if (k >= 4u || s_gp.used[k] >= VK_GP_DRAWS) return -1;
+@@ -5326,6 +5393,7 @@
+ }
+ static void vk_gp_end(VkCommandBuffer cb, int i)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (i < 0) return;
+     pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_gp.pool, s_eb.cur * 2u * VK_GP_DRAWS + 2u * (u32)i + 1u);
+ }
+@@ -5402,6 +5470,7 @@
+ 
+ static void vk_eng_flush(void)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (!s_eb_pending) return;
+     s_eb_pending = 0;               /* first: the submit below must not re-enter */
+     if (s_eb.on == 1 && s_eb.nslots > 1) {
+@@ -5579,6 +5648,7 @@
+  * or -1. */
+ static int vk_zp_begin(VkCommandBuffer cb)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (!s_zp.enabled || s_zp.on != 1) return -1;
+     const u32 q = s_zp.next++ % VK_ZP_QUERIES;
+     pvkCmdResetQueryPool(cb, s_zp.pool, q, 1);
+@@ -5611,6 +5681,7 @@
+ 
+ static int vk_arb_start(u32 surface, u32 location, u32 offset, u32 pitch)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o || o->bpp != 4u || !vk_eb_active()) return 0;
+     const u32 i = s_arb_next;
+@@ -5655,9 +5726,43 @@
+     VK_LOG("zpass: pixel counts measured\n");
+ }
+ 
++/* A port's native draws (hdfury-recomp local patch; rsx_vulkan_backend.h). */
++int rsx_vk_native_host_buffer(unsigned long long size, unsigned usage, VkBuffer* buf,
++                              VkDeviceMemory* mem, void** ptr)
++{
++    vk_buffer b = { 0 };
++    if (vk_create_host_buffer(&b, (VkDeviceSize)size, (VkBufferUsageFlags)usage)) return -1;
++    *buf = b.buf; *mem = b.mem; *ptr = b.ptr;
++    return 0;
++}
++
++/* A port's native draw from the engine's hook (g_rsx_engine_native): the
++ * command buffer, ordered after everything before, and the depth target. */
++int rsx_vk_native_begin(u32 depth_handle, rsx_vk_native_ctx* c)
++{
++    vk_eng_obj* zo = vk_eng_get(depth_handle, VK_ENG_DEPTH);
++    if (!zo || !vk_eb_on()) return -1;
++    if (!s_eb_pending && vk_begin()) return -1;
++    vk_cmd_after_everything(s_vk.cmd);
++    memset(c, 0, sizeof *c);
++    c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
++    c->get_instance_proc = pvkGetInstanceProcAddr;
++    c->cmd = s_vk.cmd;
++    c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
++    c->depth_w = zo->w; c->depth_h = zo->h;
++    return 0;
++}
++
++/* The port recorded a draw into the batch. */
++void rsx_vk_native_done(void)
++{
++    if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
++}
++
+ static int vk_eng_draw_impl(rsx_topology topology, const void* vertices, u32 vertex_count,
+                             u32 stride, vk_raw* raw, const u32* indices, u32 index_count)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     vk_zp_setup();
+     if (!s_e2.pipeline || !vertex_count) return raw ? 1 : 0;
+     if (!raw && (!vertices || !stride)) return 0;
+@@ -5686,6 +5791,7 @@
+     if (!dview) return 0;
+     const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
+ 
++
+     VkPipeline pipe = raw ? vk_raw_variant(P, (u32)topology - 1u, raw)
+                           : vk_eng_variant(P, (u32)topology - 1u);
+     if (raw && !pipe) return 1;
+@@ -5938,6 +6044,7 @@
+  * -------------------------------------------------------------------------*/
+ static int vk_init_all(u32 width, u32 height, const char* title)
+ {
++    VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     pthread_mutex_init(&s_vk.queue_mu, NULL);
+     pthread_mutex_init(&s_vk.present_mu, NULL);
+     s_vk.width  = width  ? width  : 1280;
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -123,6 +123,56 @@
+  * backend. */
+ int  rsx_vulkan_backend_guest_programs(void);
+ 
++/* ---- a port's native draws (hdfury-recomp local patch) ------------------
++ * The engine offers each draw to the port first (rsx_draw_engine.h,
++ * g_rsx_engine_native); a port that draws it natively records into the
++ * backend's command buffer through the calls below, on the walker's thread.
++ * Images are in VK_IMAGE_LAYOUT_GENERAL and must be left there. */
++#ifdef VK_VERSION_1_0
++typedef struct rsx_vk_native_ctx {
++    VkInstance instance;
++    VkPhysicalDevice phys;
++    VkDevice device;
++    PFN_vkGetInstanceProcAddr get_instance_proc;
++    VkCommandBuffer cmd;         /* recording, outside a render pass */
++    VkImage depth_image;
++    VkImageView depth_view;
++    VkFormat depth_format;
++    u32 depth_w, depth_h;
++} rsx_vk_native_ctx;
++/* From the engine's native hook (rsx_draw_engine.h, g_rsx_engine_native):
++ * the command buffer (recording, outside a render pass, after everything
++ * recorded before) and the depth target `depth_handle` names; 0 on success.
++ * rsx_vk_native_done() after recording into it. */
++int rsx_vk_native_begin(u32 depth_handle, rsx_vk_native_ctx* c);
++void rsx_vk_native_done(void);
++/* Called before the backend records anything into a command buffer, begins
++ * or submits one: a port that keeps a render pass open across its draws
++ * ends it here. May be called on other threads (present); act only on the
++ * walker's. */
++extern void (*volatile g_rsx_vk_native_close)(void);
++/* The fixed-function state an engine pipeline would have for this render
++ * state, colour format and target count (rasterisation, depth/stencil,
++ * per-target blend and masks, dynamic states), with the backend's device
++ * fallbacks applied: for a port's own pipelines. 0 on success (-1: a colour
++ * format the backend does not render to). */
++#include "rsx_draw_engine.h"   /* rsx_be_render_state, rsx_be_format */
++typedef struct rsx_vk_native_pstate {
++    VkFormat color_format, depth_format;
++    u32 rt_count;
++    VkPipelineRasterizationStateCreateInfo ras;
++    VkPipelineDepthStencilStateCreateInfo ds;
++    VkPipelineColorBlendAttachmentState cba[RSX_BE_MAX_COLOR_TARGETS];
++    VkDynamicState dyn[6];
++    u32 ndyn;
++} rsx_vk_native_pstate;
++int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
++                                 rsx_vk_native_pstate* out);
++/* A host-visible, mapped buffer from the backend's allocator. 0 on success. */
++int rsx_vk_native_host_buffer(unsigned long long size, unsigned usage, VkBuffer* buf,
++                              VkDeviceMemory* mem, void** ptr);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif

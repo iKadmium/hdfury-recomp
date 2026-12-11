@@ -304,6 +304,10 @@ add_executable(hdfury
     ms_dsp_overlays.cpp
     ms_dsp_native.cpp
     ms_mixer_native.cpp
+    frame_timeline.cpp
+    frame_map.cpp
+    native_capture.cpp
+    native_render.cpp
     linux_sampler.cpp
     jm_trace.cpp
     jm_native.cpp
@@ -355,6 +359,17 @@ set(HDFURY_PPU_OWNED
     000932D8    # the front end's screen switch (boot_skip.cpp)
     005C1500    # LibMP3 feed (mp3_native.cpp)
     005C13C8    # LibMP3 decode_frame (mp3_native.cpp)
+    004521C4    # the game's poll-wait for the RSX (frame_timeline.cpp, timing only)
+    00460D38    # set fragment program (frame_map.cpp, counting only)
+    0045E838    # vertex-constant writers (frame_map.cpp, counting only)
+    0045EBDC
+    00460E34
+    00460F88
+    0045ED7C    # load vertex program (frame_map.cpp, counting only)
+    00461124    # the game's draw writers (frame_map.cpp, counting only)
+    0046119C
+    00461238
+    004613D0
 )
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"
@@ -392,6 +407,10 @@ set(_game_includes
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(hdfury PRIVATE ${_game_includes})
 target_include_directories(hdfury_lifted PRIVATE ${_game_includes})
+# The native renderer (native_render.cpp) records Vulkan commands itself.
+if(PS3RECOMP_VULKAN_INCLUDE_DIR)
+    target_include_directories(hdfury PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+endif()
 target_link_libraries(hdfury PRIVATE ps3recomp_runtime)
 set_target_properties(hdfury PROPERTIES LINKER_LANGUAGE CXX)
 if(WIN32)

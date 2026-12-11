@@ -41,6 +41,9 @@
 #include "edge_light.h"
 
 void func_003A6880_lifted(ppu_context* ctx);
+/* native_render.cpp: a job's identity; the marker word to write before its draw, or 0 */
+extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx,
+                                        uint32_t mat_table, uint32_t mat_index, uint32_t variant);
 
 namespace {
 constexpr uint32_t kQueue[2] = { 0x00DBDD00u, 0x00DCDD00u };   /* EdgeGeom workload data */
@@ -300,6 +303,16 @@ uint32_t reserve(ppu_context* ctx, uint32_t gcm, uint32_t n)
 
 std::atomic<unsigned long long> g_native_calls{0}, g_native_jobs{0}, g_native_fail{0};
 
+/* The part of a draw's class the segment decides (native_render.cpp): its
+ * vertex attribute formats, and the renderer's mode bit 0x2000 (RCS op 2B). */
+uint32_t layout_variant(const Call& c)
+{
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < c.nfmt; i++) h = (h ^ (c.fmt_slot[i] << 16 ^ c.fmt_word[i])) * 16777619u;
+    for (unsigned b = 0; b < c.nbound; b++) h = (h ^ (c.bound[b].slot << 8 | (c.bound[b].edge ? 1u : 0u))) * 16777619u;
+    return h ^ (rd32(c.R + 4) & 0x2000u);
+}
+
 void build_native(ppu_context* ctx, const Call& c)
 {
     for (unsigned i = 0; i < c.nfmt; i++) {
@@ -318,6 +331,19 @@ void build_native(ppu_context* ctx, const Call& c)
         }
         hole_words(c, H, o);
         if (!o.n) { g_native_fail++; continue; }
+        {   /* native_render.cpp (HDFURY_NATIVE): the job's identity, and a marker before its draw */
+            uint32_t pos_io = 0, pos_fmt = 0;
+            for (unsigned b = 0; b < c.nbound; b++)
+                if (c.bound[b].slot == 0 && !c.bound[b].edge) pos_io = base + c.bound[b].off;
+            for (unsigned i = 0; i < c.nfmt; i++)
+                if (c.fmt_slot[i] == 0) pos_fmt = c.fmt_word[i];
+            const uint32_t mark = pos_io && pos_fmt ? hdfury_native_record(pos_io, pos_fmt, rd32(H + 0x74), rd16(H + 0xA), rd32(c.R + 0xC4), rd32(c.R + 0xCC), layout_variant(c)) : 0;
+            if (mark) {
+                const uint32_t q = reserve(ctx, c.gcm, 2);
+                if (!q) { g_native_fail++; return; }
+                wr32(q, (1u << 18) | 0x0100u); wr32(q + 4, mark);
+            }
+        }
         const uint32_t p = reserve(ctx, c.gcm, o.n);
         if (!p) { g_native_fail++; return; }
         for (unsigned i = 0; i < o.n; i++) wr32(p + 4 * i, o.w[i]);
@@ -437,9 +463,9 @@ void hdfury_edge_submit_check(uint32_t hole, const uint32_t* w, unsigned n, cons
     if (words && tsame) g_v_same++;
 }
 
-void (func_003A6880)(ppu_context* ctx)
+namespace {
+void edge_submit(ppu_context* ctx)
 {
-    g_calls.fetch_add(1, std::memory_order_relaxed);
     if (capture_call(ctx)) return;
     if (g_mode < 0) {
         const char* e = getenv("HDFURY_EDGE_SUBMIT");
@@ -458,4 +484,19 @@ void (func_003A6880)(ppu_context* ctx)
     long long l = last.load();
     if (now - l >= 5 && last.compare_exchange_strong(l, now))
         fprintf(stderr, "[edge-submit] native: %llu calls, %llu draws, %llu failed\n", g_native_calls.load(), g_native_jobs.load(), g_native_fail.load());
+}
+}  // namespace
+
+/* frame_map.cpp (HDFURY_FRAMEMAP): the call, and the commands it wrote. */
+extern "C" void hdfury_framemap_edge_call(ppu_context* ctx, int done);
+/* native_capture.cpp (HDFURY_NATIVE_CAPTURE): what the context holds now. */
+extern "C" void hdfury_native_capture_edge(uint32_t R);
+void (func_003A6880)(ppu_context* ctx)
+{
+    g_calls.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t R = (uint32_t)ctx->gpr[3];
+    hdfury_framemap_edge_call(ctx, 0);
+    edge_submit(ctx);
+    hdfury_framemap_edge_call(ctx, 1);
+    hdfury_native_capture_edge(R);
 }

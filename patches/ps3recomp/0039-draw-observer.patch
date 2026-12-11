@@ -1,0 +1,50 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2432,8 +2432,15 @@
+ int  (*g_rsx_zpass_report)(u32 ea) = NULL;
+ void (*g_rsx_zpass_poll)(void) = NULL;
+ 
++/* The guest address of the command packet holding the last BEGIN_END the
++ * walker dispatched (hdfury-recomp local patch): lets a port tell which of
++ * its own command segments a draw came from. */
++volatile u32 g_gcm_begin_end_ea;
++/* And every 3D method, with its packet's guest address (NULL: none). */
++void (*volatile g_gcm_method_observer)(u32 ea, u32 method, u32 value);
+ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
+ {
++    if (m == 0x1808u) g_gcm_begin_end_ea = gcm_io2ea(s_fifo_getoff);
+     if (m == 0x17CCu && g_rsx_zpass_enable) g_rsx_zpass_enable(v != 0);
+     if (m == 0x17C8u && v == 1u && g_rsx_zpass_clear) g_rsx_zpass_clear();
+     extern u32 g_rsx_last_reference;
+@@ -3149,6 +3156,8 @@
+                  * same reason the live engine does, and masks them itself. */
+                 if (wdiag) { static int eng = -1;
+                   if (eng < 0) eng = rsx_draw_engine_enabled();
++                  { void (*obs)(u32, u32, u32) = g_gcm_method_observer;   /* local patch */
++                    if (obs) obs(gcm_io2ea(s_fifo_getoff), (subch << 13) | m, vm_read32(dea)); }
+                   if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
+ 
+                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1744,6 +1744,8 @@
+ #define ENG_TEXWATCH_STREAK  3u
+ #define ENG_TEXWATCH_BACKOFF 240u
+ static int s_texwatch = -1, s_texwatch_stats;
++/* sink_end's draw observer (local patch); NULL: none. */
++void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
+ static unsigned long long s_tw_clean, s_tw_dirty, s_tw_unwatched, s_tw_armed;
+ static int eng_texwatch_on(void)
+ {
+@@ -4028,6 +4030,11 @@
+     if (s_texture_decode_bypass == 2) g.decoded_textures_valid = 0;
+ #endif
+     (void)user; (void)r;
++    /* A port's draw observer (hdfury-recomp local patch): the surface every
++     * draw the guest issues renders into. */
++    { extern void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
++      void (*obs)(const rsx_dsp_surface*) = g_rsx_draw_observer;
++      if (obs && dc.n_packets) { rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf); obs(&sf); } }
+     if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
+     eng_arena_reset();
+     /* Mixed geometry sources have no defined concatenation here. Reject the

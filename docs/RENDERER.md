@@ -1,0 +1,232 @@
+# The native renderer
+
+The goal (see the project memory "product goals"): the game logic stays the
+original (recompiled) code, and rendering moves to a purpose-built native
+renderer fed from the game's own submissions -- meshes, materials and passes
+known at the source -- instead of translating the RSX command stream. The
+emulated path stays as the fallback and the reference: native pieces replace
+it one at a time and are compared against it in the same frame.
+
+## How the game renders (what is known)
+
+Source paths kept in the executable's assert strings name the renderer:
+`System/Render/RenderManager.cpp`, `SortRoot.cpp`, `BlockList.h`,
+`LiveHookObj.h`, `ParticleRenderer.h`, `Model.cpp`, `Pen.cpp`, `Font.cpp`,
+`Billboard.cpp`, `LensFlare.cpp`, `EngineTrail/TrailEffectManager.cpp`, and a
+family of scene importers that build the world from data: `World_Importer`,
+`Mesh_Importer.ps3`, `Transform_`, `AnimTransform_`, `Lod_`, `Section_`,
+`TrackData_`, `Skycube_`, `CloudCube_`, `CloudGroup_`, `Shadow_`, `Texture_`,
+`ParticleSystem_`, `Lensflare_`, `Airbrake_`, `EngineFire_`, `EngineFlare_`,
+`Ship*_` (muzzle, cannon flash, collision effects, wingtip vortices, absorb
+node), `SpeedupPad_`, `WeaponPad_`, `Quake_`, lights (`AmbientLight_`,
+`DirectionalLight_`), cameras, sounds. So the world is a typed node graph
+loaded at level start; a native renderer can take its meshes, textures and
+materials once, at load.
+
+Per frame the renderer sorts what is visible (SortRoot / BlockList) into
+**render command streams** (RCS: scripts of renderer calls -- material
+select, matrix-palette entries, lights, emit material state, draw an Edge
+segment; docs/SPU_JOBS.md) and draws Edge geometry, plus a few direct draw
+paths.
+
+## Frame map (HDFURY_FRAMEMAP=1, game/frame_map.cpp)
+
+A race on the laptop (2026-12-11), per frame at ~60 fps:
+
+| source | per frame | |
+|---|---|---|
+| Edge geometry through RCS streams | ~240 | site 0x532820 (pass fn 0x532470): ~8 streams, 140-300 draws; 0x534ADC and 0x53A63C: ~4-7 streams, 30-45 draws each; 0x53C584: 1 stream, 20-30 draws; 0x538724, 0x5368FC: state only |
+| Edge geometry, builder called from the PPU | ~135 | |
+| indexed draws, not Edge (0x461238) | ~106 | from 0x3A66A0 (42), 0x4514B0 (64) |
+| draw arrays (0x4613D0) | ~47 | from 0x336724 (20), 0x3D49C (14), 0x353818/0x353884/0x3595DC (4 each) |
+| begin/end draws (0x461124, 0x46119C) | 4 | from 0x39C7xx-0x39D3xx |
+| total game draw calls | ~530 | -> ~740 RSX draws (Edge segments split into pieces) |
+| set fragment program (0x460D38) | ~485 | from 0x3A7B64 (per-material setup 0x3A74C8) and 0x451618 |
+
+Those five functions (0x460D38, 0x461124, 0x46119C, 0x461238, 0x4613D0) are
+the only places in the executable that write RSX draw methods (BEGIN_END,
+DRAW_ARRAYS, DRAW_INDEX_ARRAY) besides the Edge path, found by their method
+constants. Edge is ~70% of the draw calls (the world and the ships).
+
+Materials: (material table R+0xC4, index R+0xCC) at RCS Edge draws counts
+~370-425 over a race and keeps growing, so it identifies material instances,
+not shaders. 1,264+ distinct Edge segments per race. The SPIR-V cache holds
+555 programs (vertex and fragment, with render-state variants, over every run
+so far): an upper bound on shaders.
+
+### The passes
+
+The frame map also prints one frame's target runs in order, each draw
+attributed to the RCS site whose command segment it came from (patch 0039:
+the walker records the guest address of each BEGIN_END, the draw engine
+reports each draw's surface; live_rcs registers each stream's segment
+range). A race frame (laptop, 2026-12-11; formats are SET_SURFACE_FORMAT
+colour codes: 3 R5G6B5, 8 A8R8G8B8, 9 B8):
+
+| # | targets | draws | from | probably |
+|---|---|---|---|---|
+| 1 | 3 x 512x256, fmt 3 | 5, 21, 23 | PPU | reflection / environment maps |
+| 2 | depth only: 64, 128, 256, 512, 512 square | 12, 12, 8, 25, 38 | PPU | shadow maps |
+| 3 | 640x360, fmt 3 | 6 | PPU | a low-resolution pre-pass |
+| 4 | main scene 1280x720, 2x MSAA (2560x720 samples), fmt 8 | 358 | RCS 0x532820 | the world |
+| 5 | main scene | 5 runs of 7-15, 1-2 depth-only draws between | RCS 0x53A63C | per ship? |
+| 6 | main scene | 35 | RCS 0x53C584 | |
+| 7 | 5 small targets 64-256, fmt 9 (8-bit) | 7-15 each | RCS 0x534ADC | ship masks / silhouettes |
+| 8 | main scene | 154 (129 PPU, 25 RCS) | | particles, trails, transparents |
+| 9 | 1280x720 -> 640x360 -> 320x180 -> 160x90, ping-pong | 1-2 each | | post: bloom, auto-exposure average |
+| 10 | display buffer 1280x720 | 47 | PPU | composite and HUD |
+
+The PPU-side draws, attributed the same way (the draw writers and the Edge
+builder called outside RCS register the commands they wrote under their
+caller):
+
+| caller | via | draws into |
+|---|---|---|
+| 0x3A626C | Edge builder (PPU draw dispatch 0x3A620C) | the shadow maps; 195 of ~220 draws of the late main-scene pass (transparents, effects) |
+| 0x4514B0 | indexed draw (0x45147C) | the 640x360 pre-pass, the depth-only draws between the per-ship runs, the post chain's first steps, 44 of 45 draws on the display buffer (HUD) |
+| 0x3A66A0 | indexed draw (0x3A651C) | 18 draws of the late main-scene pass |
+| 0x3D49C | draw arrays | the 320x180 -> 160x90 ping-pong (exposure average) |
+| 0x39D2BC, 0x39C728 | begin/end | the 2x MSAA resolve to 1280x720; one HUD draw |
+
+### Shaders
+
+The game loads vertex programs through 0x45ED7C (r5 instructions at r6)
+and sets fragment programs through 0x460D38 (r4 = offset | location + 1;
+copies in a ring, constants patched in, so told apart by structure). Over
+the front end and one race (Talon's Junction, laptop): **106 vertex
+programs, 161 fragment programs, 260 (vertex, fragment) pairs**, levelling
+off as the race goes on. The 555 SPIR-V cache entries were render-state
+variants on top of these. So the native renderer translates a few hundred
+programs once (at install, with the existing decompilers), not per draw;
+1,700 Edge segments per race are the meshes.
+
+### Zone mode
+
+A Zone run (Vineta K, laptop, 60 fps): the same skeleton with Zone's own
+passes. One 512x512 shadow map (one ship), a 512x512 colour target (2
+draws), the 640x360 pre-pass grows to 38 draws (32 from RCS site 0x5368FC,
+which draws nothing in a race), the world from 0x532820, the ship from
+0x53A63C, ~80 late draws, the same post chain, and one more full-screen
+pass on 1280x720 from 0x3DFFC before the HUD: Zone's colour treatment,
+probably.
+
+## Design (proposed)
+
+The game logic stays authoritative; the native renderer consumes what the
+game submits, at the source, and owns the GPU work for the passes it has
+taken over. The emulated path keeps every other pass and is the reference.
+
+- **Meshes.** An Edge segment is decoded once, the first time it is drawn
+  (and dropped when its level is unloaded), into resident vertex and index
+  buffers in host formats. No per-frame Edge work, no output rings, one
+  draw per segment (consecutive segments with one material may merge). The
+  per-vertex lighting term the game's Edge callback computes from the
+  lights (R+0x14C/0x150) moves into the vertex shader.
+- **Shaders.** A catalogue keyed by (vertex microcode, fragment-program
+  structure) -- a few hundred pairs -- translated by the existing
+  decompilers into native pipelines and kept in a persistent cache, built at
+  install so a first encounter never stutters. A fragment program's inline
+  constants become per-draw uniform data instead of patched microcode.
+- **Materials and textures.** Captured where the game sets them up (the
+  material setup 0x3A74C8 / 0x3A5F58 and the texture records the importers
+  load), so textures are decoded once at load, not re-checked per draw.
+- **Passes.** Each pass of the map becomes a native render pass with its
+  own targets (dynamic rendering, one pass per target run, not per draw).
+  While both paths coexist, targets are shared: the draw engine's Vulkan
+  images, found by the guest surface offset the game set.
+- **Handover.** At submission the native side records each draw's
+  *identity* -- the Edge segment and job (its mesh), the material emit --
+  and writes a marker in place of the draw itself; the game's state commands
+  still go through the walker. The walker, reaching the marker, hands the
+  draw to the native renderer with its own state at that point, which is
+  exact by construction, and the native renderer draws the resident mesh
+  with a cached pipeline into the shared target. Measured (native_capture,
+  2026-12-11): state decoded at submission per context cannot be exact --
+  shader memory and constants are global and the render threads' streams
+  interleave when the main stream stitches them together (only ~9% of draws
+  matched the walker exactly, the rest differing where another context
+  wrote in between) -- while pairing records with walker draws by the
+  address of their BEGIN_END(0) is reliable. Identity at submission, state
+  at the walker.
+- **Comparison.** `HDFURY_NATIVE=<passes>` picks the passes rendered
+  natively; a compare mode renders a pass both ways into separate targets
+  and reports the difference per pass (read back), so each migration is
+  checked against the original frame.
+- **Order.** Shadow maps first (depth only, Edge from one PPU site: meshes,
+  vertex programs, the handover and comparison, no material colour); then
+  the world pass (RCS 0x532820: materials and textures); the per-ship and
+  late passes; the post chain; the HUD. The emulated path retires last.
+- **What it buys.** Per-draw translation, hashing and copying go away for
+  native passes; render resolution, anti-aliasing, anisotropic filtering
+  and frame rate become settings of our own renderer; shaders compile at
+  install, meshes and textures at load.
+
+## First native pass: the shadow maps (2026-12-11)
+
+`HDFURY_NATIVE=shadow` (game/native_render.cpp, backend hook patch 0041):
+the Edge builder files each job's identity (its positions' and indices'
+addresses) and writes a marker (NO_OPERATION, 'N' << 24 | record) before the
+job's draw; the walker's method observer arms the record; the backend, about
+to record that draw, calls the native renderer with its command buffer, the
+depth target, the vertex constants and the engine's viewport/scissor/depth
+bias. In a depth-only pass (no colour target) the native renderer draws the
+job's resident mesh (positions and indices converted once; ~490 meshes, 6 MB
+in a race) with its own depth-only pipeline: the shadow vertex program
+folded into one matrix per draw (dequantisation x world x light projection)
+plus the engine's clip-space adjustment, as push constants. The engine's own
+recording of the draw is skipped.
+
+`HDFURY_NATIVE=compare` draws natively into a mirror of the target and
+compares the two depth images after the pass: on the laptop (AMD) and the
+Odin 3 (Turnip), passes match except for a handful of edge texels (at most
+35 of 921,600; the folded matrix rounds differently).
+
+Then (patch 0042) the engine offers each draw to the port before it fetches
+geometry or looks up a pipeline, and a native draw keeps only the engine's
+bookkeeping: Odin A-B-B-A off/on/on/off 56.8 / 58.0 / 58.1 / 55.8 fps, RSX
+work p50 12.29 / 11.16 / 11.43 / 12.32 ms, late frames 86 / 35 / 39 / 110
+(later sessions measured smaller gaps; run-to-run spread is ~0.5 ms). And
+a target run's native draws share one render pass (~23 draws a pass),
+closed by the backend before it records anything else (VK_NATIVE_CLOSE in
+every recording function): little change on the RSX thread, less GPU
+work.
+
+## The world pass: the native material system (started 2026-12-11)
+
+Census (`HDFURY_NATIVE=census`): the main scene is ~410 draws a frame in
+194 material classes (67 vertex programs, 96 fragment programs), a long
+tail (top class 10%, top 16 about 54%), nearly all Edge draws, nearly all
+enabling six texture units. So a general material path, not hand-written
+shaders: the user chose to build the native material system (translation,
+textures, the Edge light term in the shader) before world draws go native.
+
+Translation (`HDFURY_NATIVE=materials`, patch 0042
+`rsx_draw_engine_translate`): the engine's translator -- decompilers plus
+the state-dependent rewrites -- is reused as a library, once per material,
+with nothing created on the engine side. A race: 1,167 material identities,
+every one translated and compiled to SPIR-V. Identity: the material at
+submission (R+0xC4/0xCC), the pass's targets, the segment's vertex layout
+and mode bit; under it the class still changed in 6.7% of re-checks
+(vertex-program variants, render state; never fragment programs or texture
+formats). Plan: identity at submission, a cheap per-draw check of the
+render-state registers and the active vertex program (an upload counter),
+variants per identity.
+
+Next pieces: native pipelines in the translator's binding layout (set 0:
+the two constant buffers, textures at 16+N, samplers at 48+N); textures
+decoded once from the game's texture records; resident multi-attribute
+meshes with the Edge light term computed in the vertex shader; then the
+first world draws, checked with compare mode on the colour target.
+
+## Next
+
+- Name each pass for certain (look at the targets' contents; the pass
+  functions' callers in the engine).
+- What the non-Edge sources are (particles, trails, HUD/fonts, sky): their
+  functions against the subsystems above.
+- The material system: what a material record holds (shaders, textures,
+  state) and how many distinct shaders the game has.
+- The handover: the RCS interpreter records a native draw list and writes one
+  marker into the segment; the walker hands the marker to the native
+  renderer, which draws into the same Vulkan targets at that point of the
+  frame.

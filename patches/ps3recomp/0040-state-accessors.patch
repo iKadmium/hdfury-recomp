@@ -1,0 +1,38 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -4318,6 +4318,10 @@
+ }
+ 
+ /* NID: 0xC47D0812 */
++/* The guest address an IO offset maps to, 0 if none: for a port's own
++ * command-stream readers (hdfury-recomp local patch). */
++u32 cellGcm_io_to_ea(u32 io) { return gcm_io2ea(io); }
++
+ s32 cellGcmIoOffsetToAddress(u32 ioOffset, u32* ea)
+ {
+     uint32_t ea_ea = (uint32_t)(uintptr_t)ea;   /* guest out-param */
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1746,6 +1746,10 @@
+ static int s_texwatch = -1, s_texwatch_stats;
+ /* sink_end's draw observer (local patch); NULL: none. */
+ void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
++/* The walker's register file and transform program/constants, read-only,
++ * for a port's checks of its own state tracking (local patch). Only
++ * coherent on the walker's thread (the draw observer runs there). */
++const rsx_dispatch* rsx_draw_engine_state(void);
+ static unsigned long long s_tw_clean, s_tw_dirty, s_tw_unwatched, s_tw_armed;
+ static int eng_texwatch_on(void)
+ {
+@@ -4760,6 +4764,11 @@
+     return g.last_guest_draws;
+ }
+ 
++const rsx_dispatch* rsx_draw_engine_state(void)
++{
++    return &g.rsx;
++}
++
+ u32 rsx_draw_engine_readback_center(void)
+ {
+     if (!g.ready || !g.be->readback) return 0;

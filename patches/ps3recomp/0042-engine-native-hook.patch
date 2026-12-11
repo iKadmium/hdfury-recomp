@@ -1,0 +1,221 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1746,6 +1746,8 @@
+ static int s_texwatch = -1, s_texwatch_stats;
+ /* sink_end's draw observer (local patch); NULL: none. */
+ void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
++/* A port's native draw (local patch; rsx_draw_engine.h). */
++int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
+ /* The walker's register file and transform program/constants, read-only,
+  * for a port's checks of its own state tracking (local patch). Only
+  * coherent on the walker's thread (the draw observer runs there). */
+@@ -2633,6 +2635,10 @@
+     s_dbz.mn = mn; s_dbz.mx = mx;
+ }
+ 
++/* Translate-only mode (rsx_draw_engine_translate, local patch): the program
++ * pair generated as for a new pipeline, nothing created or cached. */
++static struct { int on; u64 key; int fixed; u32 nconst, tex_used; } s_translate;
++
+ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+                             const rsx_be_render_state* rs,
+                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
+@@ -2760,16 +2766,18 @@
+     key = rsx_draw_engine_hash_render_state(rs, key);
+ 
+     u32 slot = eng_pipeline_slot(key);
+-    for (; g.pipeline_index[slot]; slot = (slot + 1u) & (ENG_PIPELINE_INDEX - 1u)) {
+-        const eng_pipeline* p = &g.pipelines[g.pipeline_index[slot] - 1u];
+-        if (p->key == key) {
+-            *out_fixed = p->fixed;
+-            *out_tex_used = p->tex_used;
+-            *out_fp_hash = p->fp_hash;
+-            return p->handle;
++    if (!s_translate.on) {   /* translate-only (rsx_draw_engine_translate): no cache, no pipeline */
++        for (; g.pipeline_index[slot]; slot = (slot + 1u) & (ENG_PIPELINE_INDEX - 1u)) {
++            const eng_pipeline* p = &g.pipelines[g.pipeline_index[slot] - 1u];
++            if (p->key == key) {
++                *out_fixed = p->fixed;
++                *out_tex_used = p->tex_used;
++                *out_fp_hash = p->fp_hash;
++                return p->handle;
++            }
+         }
++        if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
+     }
+-    if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
+ 
+     u32 handle = 0;
+     int vi = 1, fi = 1;
+@@ -2823,6 +2831,13 @@
+             }
+         }
+     }
++    if (s_translate.on) {
++        s_translate.key = key;
++        s_translate.fixed = fixed;
++        s_translate.nconst = nconst;
++        s_translate.tex_used = fixed ? 0xFFFFu : (eng_sampled_units(s_ps_hlsl) | dbz_bit);
++        return (vi > 0 && fi > 0) ? 1u : 0u;
++    }
+     if (vi > 0 && fi > 0)
+         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
+                                        layout, layout->stride, rt_fmt, rt_count);
+@@ -4083,6 +4098,71 @@
+         if (!sc[2] || !sc[3]) return;
+     }
+ 
++    /* A port's native draw (hdfury-recomp local patch, rsx_draw_engine.h):
++     * offered before the geometry is fetched or a pipeline looked up. When
++     * the port draws it, only the bookkeeping the rest of the engine relies on
++     * remains: the depth target's first-bind clear, the draw count and its
++     * "written" serial. */
++    if (g_rsx_engine_native) {
++        rsx_be_render_state nrs;
++        rsx_draw_engine_decode_render_state(&g.rsx, &nrs);
++        if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE) nrs.color_mask = 0;
++        const u32 zs = eng_zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h);
++        if (zs != ENG_INVALID) {
++            rsx_dsp_viewport nvp;
++            rsx_dsp_get_viewport(&g.rsx, &nvp);
++            rsx_engine_native_draw nd;
++            memset(&nd, 0, sizeof nd);
++            nd.topology = topology;
++            nd.sf = &sf;
++            nd.rs = &nrs;
++            nd.W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
++            nd.H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
++            {   /* the vertex program epilogue, as built below for VPConst */
++                const float Wv = nd.W / (float)sf.aa_sx, Hv = nd.H / (float)sf.aa_sy;
++                nd.xf[0] = nd.xf[1] = nd.xf[2] = 1.0f;
++                if (nvp.scale[0] != 0.0f || nvp.translate[0] != 0.0f) {
++                    nd.xf[0] = nvp.scale[0] / (Wv * 0.5f);
++                    nd.xf[1] = -(nvp.scale[1] / (Hv * 0.5f));
++                    nd.xf[2] = nvp.scale[2];
++                    nd.xf[4] = (nvp.translate[0] - Wv * 0.5f) / (Wv * 0.5f);
++                    nd.xf[5] = -((nvp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
++                    nd.xf[6] = nvp.translate[2];
++                }
++            }
++            eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, nd.scissor);
++            {   /* polygon offset, as handed to set_depth_bias below */
++                const u32 en = topology == RSX_TOPOLOGY_POINTS ? M_POLY_OFFSET_POINT
++                             : (topology == RSX_TOPOLOGY_LINES || topology == RSX_TOPOLOGY_LINE_STRIP)
++                               ? M_POLY_OFFSET_LINE : M_POLY_OFFSET_FILL;
++                if (eng_poly_offset_on() && (rsx_dsp_reg(&g.rsx, en) & 1u)) {
++                    const u32 f = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FACTOR), b = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_BIAS);
++                    memcpy(&nd.bias_slope, &f, sizeof nd.bias_slope);
++                    memcpy(&nd.bias_units, &b, sizeof nd.bias_units);
++                    if (nd.bias_slope != nd.bias_slope) nd.bias_slope = 0.0f;
++                    if (nd.bias_units != nd.bias_units) nd.bias_units = 0.0f;
++                }
++                nd.depth_bits = sf.depth_format == 1u ? 16u : 24u;
++            }
++            if (!g.zdepths[zs].cleared) {
++                g.be->clear_depth_stencil(g.be->user, g.zdepths[zs].handle,
++                                          RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 1.0f, 0);
++                g.zdepths[zs].cleared = 1;
++                g.zdepths[zs].had_write = 0;
++            }
++            nd.depth_handle = g.zdepths[zs].handle;
++            if (g_rsx_engine_native(&nd)) {
++                g.guest_draws++;
++                if (nrs.color_mask) eng_surfaces_wrote(targets, n_targets);
++                if (nrs.depth_test && nrs.depth_write) {
++                    g.zdepths[zs].had_write = 1;
++                    eng_zdepth_wrote(zs, &sf);
++                }
++                return;
++            }
++        }
++    }
++
+     rsx_vertex_layout_plan layout;
+     eng_vertex_layout(&layout);
+     dc_fetch(&layout, rebuild, prim);
+@@ -4769,6 +4849,36 @@
+     return &g.rsx;
+ }
+ 
++int rsx_draw_engine_translate(rsx_engine_translation* out)
++{
++    memset(out, 0, sizeof *out);
++    if (!g.ready) return -1;
++    eng_vertex_layout(&out->layout);
++    rsx_draw_engine_decode_render_state(&g.rsx, &out->rs);
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE) out->rs.color_mask = 0;
++    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
++    out->rt_count = eng_current_target_set(targets);
++    if (!out->rt_count) return -1;
++    out->rt_fmt = eng_surface_format(sf.color_format);
++    int fixed = 1;
++    u32 tex_used = 0;
++    u64 fp_hash = 0;
++    s_translate.on = 1;
++    const u32 ok = eng_pipeline_get(&out->layout, &out->rs, out->rt_fmt, out->rt_count,
++                                    &fixed, &tex_used, &fp_hash);
++    s_translate.on = 0;
++    if (!ok) return -1;
++    out->vs_hlsl = s_vs_hlsl;
++    out->ps_hlsl = s_ps_hlsl;
++    out->key = s_translate.key;
++    out->fixed = s_translate.fixed;
++    out->fp_nconst = s_translate.nconst;
++    out->tex_used = s_translate.tex_used;
++    return 0;
++}
++
+ u32 rsx_draw_engine_readback_center(void)
+ {
+     if (!g.ready || !g.be->readback) return 0;
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -359,6 +359,46 @@
+ /* Register the backend the engine drives. Passing NULL unregisters it. */
+ void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
+ 
++/* A port's native draw (hdfury-recomp local patch). When set, every draw is
++ * offered to it once the engine knows its targets, before the geometry is
++ * fetched or a pipeline looked up; returning 1 means the port drew it (into
++ * the depth target named here, through its backend), and the engine only
++ * keeps its bookkeeping: the depth target's first-bind clear (done before
++ * the call), the draw count, the "written" marks. Walker thread. */
++typedef struct rsx_engine_native_draw {
++    rsx_topology topology;
++    const rsx_dsp_surface* sf;
++    const rsx_be_render_state* rs;   /* decoded; colour mask 0 for a depth-only pass */
++    u32 depth_handle;                /* the backend's depth target */
++    float W, H;                      /* the viewport: (0, 0, W, H) in the target's samples */
++    float xf[8];                     /* vp_posscale (xyz), vp_posoffset (xyz): the VPConst tail */
++    u32 scissor[4];                  /* x, y, w, h */
++    float bias_slope, bias_units;    /* polygon offset (0, 0 when off) */
++    u32 depth_bits;                  /* 16 or 24: what bias_units counts in */
++} rsx_engine_native_draw;
++extern int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
++
++/* The program pair the engine would build for the current state, generated
++ * exactly as for a new pipeline (decompiled, then the state-dependent
++ * rewrites: MSAA position grid, texture-format masks, sRGB, alpha test, ...)
++ * but with nothing created or cached: for a port's own material system
++ * (local patch). The HLSL stays valid until the next call or engine
++ * pipeline; `key` is the engine's pipeline identity for this state. Walker
++ * thread. 0 on success. */
++typedef struct rsx_engine_translation {
++    const char* vs_hlsl;
++    const char* ps_hlsl;
++    u64 key;
++    int fixed;                       /* the built-in pair (no guest programs) */
++    u32 fp_nconst;                   /* fragment constants the program buffers */
++    u32 tex_used;                    /* texture units the pair samples */
++    rsx_vertex_layout_plan layout;   /* the input layout the vertex program reads */
++    rsx_be_render_state rs;
++    rsx_be_format rt_fmt;
++    u32 rt_count;
++} rsx_engine_translation;
++int rsx_draw_engine_translate(rsx_engine_translation* out);
++
+ /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
+  * "dispatch" (or the backend asked for it by default) and a backend has been
+  * registered. Read once and cached, so it is cheap in the FIFO walker. */

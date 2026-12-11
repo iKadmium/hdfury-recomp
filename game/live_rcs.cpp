@@ -160,6 +160,12 @@ Cap* cap_call(const ppu_context* ctx)
  * segment with a RET (the main stream CALLs it). A stream with any other
  * opcode goes to the SPU as before. */
 extern "C" uint32_t sys_memory_host_allocate(uint32_t size);
+/* frame_map.cpp (HDFURY_FRAMEMAP) */
+extern "C" void hdfury_framemap_rcs_begin(ppu_context* ctx);
+extern "C" void hdfury_framemap_rcs_draw(uint32_t Rc, uint32_t x);
+extern "C" void hdfury_framemap_rcs_end(unsigned ops);
+extern "C" void hdfury_framemap_rcs_range(uint32_t lo, uint32_t hi, uint32_t site);
+extern "C" void hdfury_native_capture_rcs(int in);   /* native_capture.cpp */
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 namespace {
 constexpr uint32_t kScratch = 0x40000;   /* R copy, shadow context, palette; shadow buffer from 0x20000 */
@@ -244,6 +250,9 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         wr32(Rc + 0x154, sctx);
     }
     auto flags = [&](uint32_t set) { wr32(Rc + 4, rd32(Rc + 4) | set); };
+    if (!shadow) hdfury_framemap_rcs_begin(ctx);
+    hdfury_native_capture_rcs(1);
+    const uint32_t site_lr = (uint32_t)ctx->lr, seg_start = rd32(rd32(Rc + 0x154) + 8);
     i = 0;
     for (;;) {
         const uint32_t op = rd32(list + 4 * i);
@@ -262,12 +271,20 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         case 0x1C:
             call_guest(ctx, func_003A5F58, Rc, 0); break;
         case 0x1D: call_guest(ctx, func_003A5EE8, Rc, 0); break;
-        case 0x30: call_guest(ctx, func_003A6880, Rc, a); break;
+        case 0x30: if (!shadow) hdfury_framemap_rcs_draw(Rc, a);
+                   call_guest(ctx, func_003A6880, Rc, a); break;
         }
         g_nat_ops++;
         i += 1 + (uint32_t)op_len(op);
     }
+    hdfury_native_capture_rcs(0);
+    if (!shadow) hdfury_framemap_rcs_end(n);
     if (!put_ret(ctx, rd32(Rc + 0x154))) g_nat_fail++;
+    if (!shadow) {   /* where the stream's commands went (a segment switch mid-stream: to its end) */
+        const uint32_t g = rd32(Rc + 0x154);
+        const uint32_t stop = rd32(g + 8);
+        hdfury_framemap_rcs_range(seg_start, stop >= seg_start ? stop : rd32(g + 4), site_lr);
+    }
     if (shadow) {   /* the commands in order: follow jumps (IO offset + 0x40000000) to the RET */
         shadow->clear();
         uint32_t pc = sbuf;

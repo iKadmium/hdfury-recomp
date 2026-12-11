@@ -208,9 +208,27 @@ void* sampler(void*)
             fprintf(out, "C %u %u %lx", s.tid, s.weight, (unsigned long)rel(s.pc));
             for (int k = 0; k < kFrames && s.fr[k]; k++) fprintf(out, " %lx", (unsigned long)rel(s.fr[k]));
             fputc('\n', out);
+            /* Outside the executable: the absolute PC as well, for the "# M"
+             * module map. */
+            if (!in_text(s.pc)) fprintf(out, "X %u %u %lx\n", s.tid, s.weight, (unsigned long)s.pc);
             g_tail++;
         }
         if (t - last_mark >= 1000) { last_mark = t; fprintf(out, "# t %llu\n", (unsigned long long)t); fflush(out); }
+        /* The executable mappings ("# M <start> <end> <file offset> <path>"),
+         * once the libraries and the Vulkan driver have loaded. */
+        static uint64_t maps_at = t + 20000;
+        if (maps_at && t >= maps_at) {
+            maps_at = 0;
+            if (FILE* m = fopen("/proc/self/maps", "r")) {
+                char l[512];
+                while (fgets(l, sizeof l, m)) {
+                    unsigned long lo, hi, off; char perm[8], path[400] = "";
+                    if (sscanf(l, "%lx-%lx %7s %lx %*s %*s %399s", &lo, &hi, perm, &off, path) >= 4 && perm[2] == 'x')
+                        fprintf(out, "# M %lx %lx %lx %s\n", lo, hi, off, path);
+                }
+                fclose(m);
+            }
+        }
         usleep(10000);
     }
     return nullptr;
