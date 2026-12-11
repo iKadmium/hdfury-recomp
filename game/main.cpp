@@ -176,8 +176,14 @@ extern "C" int  rsx_null_backend_pump_messages(void);
 #define VM_SIZE       0x100010000ull   /* the full 32-bit guest space + a 64K guard */
 #define STACK_TOP     0x0FF00000u      /* main-thread stack, below the 0x10000000 segment */
 #define STACK_SIZE    0x00100000u      /* what the main thread is told it has */
-#define WINDOW_WIDTH  1280
-#define WINDOW_HEIGHT 720
+/* The display mode the console reports, which the game follows: 720p, or 1080p
+ * with HDFURY_RESOLUTION=1080. Also the window's size. */
+extern "C" void cellVideoOut_set_resolution(uint8_t resolutionId);   /* cellVideoOut.c */
+static bool display_1080()
+{
+    static const bool on = getenv("HDFURY_RESOLUTION") && atoi(getenv("HDFURY_RESOLUTION")) == 1080;
+    return on;
+}
 
 /* ---------------------------------------------------------------------------
  * Frame clock
@@ -370,7 +376,8 @@ static DWORD WINAPI frame_clock(LPVOID)
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "WipEout HD Fury (recomp)";
 
-    int rsx_ok = (rsx_backend_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
+    const bool hd = display_1080();
+    int rsx_ok = (rsx_backend_init(hd ? 1920 : 1280, hd ? 1080 : 720, title) == 0);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME, rsx_ok ? "OK" : "FAILED");
 
     unsigned  last_flip = 0;
@@ -834,6 +841,7 @@ int main(int argc, char** argv)
      * runtime, so they must be in place before anything touches the VFS. */
     if (argc > 2) set_env("PS3_VFS_ROOT", argv[2]);
     if (argc > 3) set_env("PS3_HDD0_ROOT", argv[3]);
+    if (display_1080()) cellVideoOut_set_resolution(1);   /* CELL_VIDEO_OUT_RESOLUTION_1080 */
     /* The audio mixer SPU task relocates DSP plugins into local store at run
      * time and calls them (LS 0x37xxx-0x39xxx). No lift can exist for those,
      * so run them in the SPU interpreter, which hands back to the lifted mixer
@@ -917,7 +925,8 @@ int main(int argc, char** argv)
      * patch 0027). The game averages each frame down to one (160x90, shrunk
      * further) for its automatic exposure; reading stale memory there, it
      * overexposed everything (RPCS3 as reference). 0 turns it off. */
-    if (!getenv("RSX_ENGINE_WRITEBACK")) set_env("RSX_ENGINE_WRITEBACK", "20000");
+    /* the exposure average: 160x90 at 720p, 240x135 at 1080p */
+    if (!getenv("RSX_ENGINE_WRITEBACK")) set_env("RSX_ENGINE_WRITEBACK", "40000");
     if (!getenv("GCM_FLIP_VSYNC_STALL")) set_env("GCM_FLIP_VSYNC_STALL", "1");
     /* The guest write watch (ps3recomp's vm_watch, opt-in upstream): the draw
      * engine skips re-hashing a texture whose pages nobody wrote since its

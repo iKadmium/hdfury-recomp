@@ -270,6 +270,40 @@ driver's shader cache warm), meshes ~170 ms, Edge records ~15 ms, textures
 ~100 ms. The worst single one is the mesh arena (three 64 MB chunks) at the
 race's first world draw, ~55 ms: to move to track load.
 
+World mode also draws the shadow maps natively (`HDFURY_NATIVE_SHADOW=0`:
+the engine's), and the walker calls the method observer only for the four
+methods that need it (patch 0043; uploads set a flag). Odin, 720p, A-B-B-A
+without / with both: RSX work p50 9.9 / 8.5 / 8.5 / 9.7 ms, GPU ~338 / 247 /
+251 / 306 Mcycles a second.
+
+## 1080p (`HDFURY_RESOLUTION=1080`)
+
+The game follows the display mode the console reports. At 1080p it renders
+the scene without antialiasing, 1080 high and 1300 to 1920 wide, stretches it
+to 1920 and draws the HUD at full size. Fixed to get there:
+
+- The engine keeps a target at its largest size, so a narrower scene was
+  read back with the unused part: black at the right, and exposure thrown
+  off. It now samples a copy of the part drawn (patch 0044).
+- The exposure average is 240x135, over the 20,000-pixel limit for targets
+  written back to memory: exposure went to its maximum. Now 40,000.
+
+The width: the game narrows the scene when a flip does not finish within
+0.38 ms of the vblank (or the frame runs long). Ours land ~0.7 ms after, so
+it sits at 1300 whatever the load. `HDFURY_DYNRES=0` (dynres.cpp) holds
+1900-1920.
+
+Odin, Balanced, clocks equal, fps / RSX work p50 / late frames in 30 s / GPU:
+
+| | engine | native |
+|---|---|---|
+| 1080p, 1300 wide | 55.5, 57.5 / 12.3, 11.8 ms / 122, 64 / ~475 Mcyc/s | 58.4, 59.2 / 8.5, 8.9 ms / 19, 10 / ~250 |
+| 1080p, 1920 wide | 55.6, 54.6 / 11.9, 12.1 ms / 122, 151 / ~500 | 58.4, 59.4 / 8.9, 8.5 ms / 16, 8 / ~277 |
+
+The GPU's maximum is 1,100 MHz. The first native run in a mode has long
+frames from pipeline creation (337 ms over the race, 41 ms worst, against
+57 ms and 1.5 ms once the driver's cache is warm).
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass
