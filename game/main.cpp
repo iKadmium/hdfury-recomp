@@ -176,12 +176,12 @@ extern "C" int  rsx_null_backend_pump_messages(void);
 #define VM_SIZE       0x100010000ull   /* the full 32-bit guest space + a 64K guard */
 #define STACK_TOP     0x0FF00000u      /* main-thread stack, below the 0x10000000 segment */
 #define STACK_SIZE    0x00100000u      /* what the main thread is told it has */
-/* The display mode the console reports, which the game follows: 720p, or 1080p
- * with HDFURY_RESOLUTION=1080. Also the window's size. */
+/* The display mode the console reports, which the game follows: 1080p, or 720p
+ * with HDFURY_RESOLUTION=720. Also the window's size. */
 extern "C" void cellVideoOut_set_resolution(uint8_t resolutionId);   /* cellVideoOut.c */
 static bool display_1080()
 {
-    static const bool on = getenv("HDFURY_RESOLUTION") && atoi(getenv("HDFURY_RESOLUTION")) == 1080;
+    static const bool on = !(getenv("HDFURY_RESOLUTION") && atoi(getenv("HDFURY_RESOLUTION")) == 720);
     return on;
 }
 

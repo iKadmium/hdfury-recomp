@@ -1349,14 +1349,15 @@ void drop_view(VkImageView dead, bool all)
         } else ++it;
     }
 }
+void aa_drop_view(VkImageView dead, bool all);
 /* Before a native draw: whatever names a view the backend has destroyed goes. */
 void sync_views()
 {
     const uint32_t gen = rsx_vk_native_generation();
     if (gen == g_gen_seen) return;
     native_close();   /* an open pass may be on one */
-    if (gen - g_gen_seen > 256u) drop_view(VK_NULL_HANDLE, true);   /* more than the ring holds */
-    else for (uint32_t i = g_gen_seen; i != gen; i++) drop_view(rsx_vk_native_dead_view(i), false);
+    if (gen - g_gen_seen > 256u) { drop_view(VK_NULL_HANDLE, true); aa_drop_view(VK_NULL_HANDLE, true); }   /* more than the ring holds */
+    else for (uint32_t i = g_gen_seen; i != gen; i++) { drop_view(rsx_vk_native_dead_view(i), false); aa_drop_view(rsx_vk_native_dead_view(i), false); }
     g_gen_seen = gen;
     g_gen_changes++;
     reap();
@@ -1819,6 +1820,8 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
 /* Transform constant i, as the walker holds it (f32 bit patterns). */
 const float* vc(int i) { return (const float*)rsx_draw_engine_state()->constants[i]; }
 
+#include "scene_aa.inc"
+
 /* HDFURY_RESLOG=1: the scene's render size as the game changes it, and the
  * sizes it declares for textures of that height. */
 void res_log(const rsx_engine_native_draw* d)
@@ -2033,8 +2036,11 @@ shadow:
 extern "C" int hdfury_native_on(void)
 {
     if (g_mode < 0) {
+        if (!(getenv("HDFURY_AA") && *getenv("HDFURY_AA") == '0')) g_rsx_engine_scene_read = aa_scene_read;
+        /* the native renderer unless told otherwise; HDFURY_NATIVE=0: the engine */
         const char* e = getenv("HDFURY_NATIVE");
-        g_mode = !e ? 0 : !strcmp(e, "shadow") ? 1 : !strcmp(e, "compare") ? 2 : !strcmp(e, "census") ? 3 : !strcmp(e, "materials") ? 4 : !strcmp(e, "world") ? 5 : !strcmp(e, "worldcmp") ? 6 : 0;
+        if (!e) e = "world";
+        g_mode = !strcmp(e, "shadow") ? 1 : !strcmp(e, "compare") ? 2 : !strcmp(e, "census") ? 3 : !strcmp(e, "materials") ? 4 : !strcmp(e, "world") ? 5 : !strcmp(e, "worldcmp") ? 6 : 0;
         if (g_mode) {
             g_prev_mobs = g_gcm_method_observer;
             g_gcm_method_observer = on_method;

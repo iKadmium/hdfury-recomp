@@ -7,8 +7,9 @@
  * vblank, and the main loop (0x6ABAC), which reads the flag through 0x3AC430
  * along with the frame's time, narrows the scene when it was not. Our flips
  * land ~0.7 ms after the vblank, so the game sits at 1300 however idle the
- * machine is. HDFURY_DYNRES=0 answers that every flip kept up: 1900-1920 (the
- * game still narrows a step when the frame's time runs over).
+ * machine is. So every flip is reported as having kept up: 1900-1920 (the game
+ * still narrows a step when the frame's time runs over). HDFURY_DYNRES=1
+ * leaves the game its own answer.
  */
 #include <cstdlib>
 
@@ -17,7 +18,7 @@
 void func_003AC430_lifted(ppu_context* ctx);
 void (func_003AC430)(ppu_context* ctx)
 {
-    static const bool hold = [] { const char* e = getenv("HDFURY_DYNRES"); return e && *e == '0'; }();
+    static const bool hold = [] { const char* e = getenv("HDFURY_DYNRES"); return !(e && *e == '1'); }();
     func_003AC430_lifted(ctx);
     if (hold) ctx->gpr[3] = 1;
 }

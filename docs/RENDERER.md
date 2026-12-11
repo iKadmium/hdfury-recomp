@@ -276,7 +276,10 @@ methods that need it (patch 0043; uploads set a flag). Odin, 720p, A-B-B-A
 without / with both: RSX work p50 9.9 / 8.5 / 8.5 / 9.7 ms, GPU ~338 / 247 /
 251 / 306 Mcycles a second.
 
-## 1080p (`HDFURY_RESOLUTION=1080`)
+## 1080p (the default; `HDFURY_RESOLUTION=720`)
+
+A plain launch is now 1080p, full width, drawn natively with edges smoothed.
+`HDFURY_NATIVE=0` is the engine (on the laptop at 1080p: 39 fps against 52).
 
 The game follows the display mode the console reports. At 1080p it renders
 the scene without antialiasing, 1080 high and 1300 to 1920 wide, stretches it
@@ -290,8 +293,16 @@ to 1920 and draws the HUD at full size. Fixed to get there:
 
 The width: the game narrows the scene when a flip does not finish within
 0.38 ms of the vblank (or the frame runs long). Ours land ~0.7 ms after, so
-it sits at 1300 whatever the load. `HDFURY_DYNRES=0` (dynres.cpp) holds
-1900-1920.
+it sits at 1300 whatever the load. dynres.cpp holds it at 1900-1920;
+`HDFURY_DYNRES=1` gives the game its own answer back.
+
+Edges (scene_aa.inc, patch 0045): the game does not antialias at 1080p. When
+a draw into the display buffer reads the scene, it gets a copy with the edges
+smoothed (a luma edge search, one full-screen pass), so every scene draw is
+covered and the HUD, drawn after, is not touched. `HDFURY_AA=0` turns it off.
+Real multisampling waits until the draws share render passes: the engine
+still uses one for each of its draws, and each would load and store every
+sample on a tile-based GPU.
 
 Odin, Balanced, clocks equal, fps / RSX work p50 / late frames in 30 s / GPU:
 
