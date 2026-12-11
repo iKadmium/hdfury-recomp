@@ -21,6 +21,7 @@
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <algorithm>
 #include <mutex>
@@ -174,6 +175,56 @@ void mc_method(uint32_t ea, uint32_t m, uint32_t v)
     static std::map<std::pair<uint32_t, std::string>, unsigned long long> both;
     static unsigned f0; static auto t0 = std::chrono::steady_clock::now(); static unsigned long long total;
     const char* k = mc_kind(m & 0x1FFC);
+    {   /* rewrites of what the same unbroken run of commands already wrote: the
+         * redundancy a producer could skip, since it wrote them in that order */
+        static std::unordered_map<uint32_t, uint32_t> run;
+        static uint32_t last_ea;
+        struct K { unsigned long long all = 0, run = 0; };
+        static std::map<std::string, K> by_kind;
+        static std::map<uint32_t, K> by_site;
+        static unsigned long long runs;
+        const rsx_dispatch* w = rsx_draw_engine_state();
+        if (ea - last_ea > 512u) { run.clear(); runs++; }   /* backwards, or a jump: another run */
+        last_ea = ea;
+        const uint32_t mm = m & 0x1FFC;
+        uint32_t key = 0;
+        if (mm >= 0x1F00 && mm < 0x1F80) {
+            const uint32_t word = (mm - 0x1F00) >> 2;
+            key = 0x100000u + (w->regs[0x1EFC >> 2] + (word >> 2)) * 4 + (word & 3);
+        } else if (mm >= 0x0B80 && mm < 0x0C00) {
+            key = 0x200000u + w->regs[0x1E9C >> 2] * 4 + (((mm - 0x0B80) >> 2) & 3);
+        } else if (mm != 0x1808 && mm != 0x1824 && mm != 0x1814 && mm != 0x0100 && mm != 0x1800 && mm != 0x17C8) {
+            key = mm >> 2;
+        }
+        K& kk = by_kind[k];
+        K& ks = by_site[site_of(ea)];
+        kk.all++; ks.all++;
+        if (key) {
+            auto it = run.find(key);
+            if (it != run.end() && it->second == v) { kk.run++; ks.run++; }
+            run[key] = v;
+        }
+        static auto rt = std::chrono::steady_clock::now();
+        static unsigned rf0;
+        if (std::chrono::steady_clock::now() - rt > std::chrono::seconds(10)) {
+            rt = std::chrono::steady_clock::now();
+            const unsigned f = cellGcm_flip_request_count();
+            const double fr = rf0 ? std::max(1u, f - rf0) : 600.0;
+            rf0 = f;
+            fprintf(stderr, "[mcount] runs of unbroken commands: %.0f a frame; words its own run already wrote, per frame:\n", runs / fr);
+            for (auto& [n, c] : by_kind)
+                fprintf(stderr, "[mcount]   %-18s %8.0f of %8.0f (%.0f%%)\n", n.c_str(), c.run / fr, c.all / fr, 100.0 * c.run / std::max(1ull, c.all));
+            std::vector<std::pair<unsigned long long, uint32_t>> v2;
+            for (auto& [a2, c] : by_site) v2.push_back({ c.all, a2 });
+            std::sort(v2.rbegin(), v2.rend());
+            for (size_t i = 0; i < v2.size() && i < 10; i++) {
+                const K& c = by_site[v2[i].second];
+                fprintf(stderr, "[mcount]   source %08X %8.0f of %8.0f (%.0f%%)\n", v2[i].second, c.run / fr, c.all / fr,
+                        100.0 * c.run / std::max(1ull, c.all));
+            }
+            by_kind.clear(); by_site.clear(); runs = 0;
+        }
+    }
     {   /* rewrites of what the register file already holds (before this write lands) */
         static unsigned long long same_c, all_c, same_v, all_v, same_r, all_r;
         const rsx_dispatch* w = rsx_draw_engine_state();
