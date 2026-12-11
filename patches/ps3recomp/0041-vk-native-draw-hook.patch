@@ -1,15 +1,10 @@
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
-@@ -5655,6 +5655,21 @@
+@@ -5655,6 +5655,39 @@
      VK_LOG("zpass: pixel counts measured\n");
  }
  
-+/* A port's native draw (hdfury-recomp local patch; rsx_vulkan_backend.h).
-+ * Called for every engine draw once its targets are known; returning 1
-+ * means the port recorded the draw itself into ctx->cmd, and the engine's
-+ * own recording of it is skipped. */
-+int (*volatile g_rsx_vk_native_draw)(const rsx_vk_native_ctx* ctx);
-+
++/* A port's native draws (hdfury-recomp local patch; rsx_vulkan_backend.h). */
 +int rsx_vk_native_host_buffer(unsigned long long size, unsigned usage, VkBuffer* buf,
 +                              VkDeviceMemory* mem, void** ptr)
 +{
@@ -19,88 +14,69 @@
 +    return 0;
 +}
 +
++/* A port's native draw from the engine's hook (g_rsx_engine_native): the
++ * command buffer, ordered after everything before, and the depth target. */
++int rsx_vk_native_begin(u32 depth_handle, rsx_vk_native_ctx* c)
++{
++    vk_eng_obj* zo = vk_eng_get(depth_handle, VK_ENG_DEPTH);
++    if (!zo || !vk_eb_on()) return -1;
++    if (!s_eb_pending && vk_begin()) return -1;
++    vk_cmd_after_everything(s_vk.cmd);
++    memset(c, 0, sizeof *c);
++    c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
++    c->get_instance_proc = pvkGetInstanceProcAddr;
++    c->cmd = s_vk.cmd;
++    c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
++    c->depth_w = zo->w; c->depth_h = zo->h;
++    return 0;
++}
++
++/* The port recorded a draw into the batch. */
++void rsx_vk_native_done(void)
++{
++    if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
++}
++
  static int vk_eng_draw_impl(rsx_topology topology, const void* vertices, u32 vertex_count,
                              u32 stride, vk_raw* raw, const u32* indices, u32 index_count)
  {
-@@ -5686,6 +5701,43 @@
+@@ -5686,6 +5719,7 @@
      if (!dview) return 0;
      const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
  
-+    /* The port's native draw (local patch): ordered after everything recorded
-+     * before it, as an engine draw is. */
-+    { int (*hook)(const rsx_vk_native_ctx*) = g_rsx_vk_native_draw;
-+      if (hook && vk_eb_on() && zo && dview == zo->im.view) {
-+          if (!s_eb_pending && vk_begin()) return 0;
-+          vk_cmd_after_everything(s_vk.cmd);
-+          rsx_vk_native_ctx c;
-+          memset(&c, 0, sizeof c);
-+          c.instance = s_vk.instance; c.phys = s_vk.phys; c.device = s_vk.device;
-+          c.get_instance_proc = pvkGetInstanceProcAddr;
-+          c.cmd = s_vk.cmd;
-+          c.depth_image = zo->im.img; c.depth_view = zo->im.view; c.depth_format = s_vk.depth_format;
-+          c.depth_w = zo->w; c.depth_h = zo->h;
-+          c.n_color = n; c.w = w; c.h = h;
-+          c.vs_constants = vk_eng_ucpu(); c.vs_bytes = s_e2.vs_bytes;
-+          c.topology = topology;
-+          c.viewport = (VkViewport){ 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
-+          if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
-+              c.viewport.x = s_e2.vp[0]; c.viewport.y = s_e2.vp[1];
-+              c.viewport.width = s_e2.vp[2]; c.viewport.height = s_e2.vp[3];
-+          }
-+          c.scissor = (VkRect2D){ { 0, 0 }, { w, h } };
-+          if (s_e2.have_sc) {
-+              u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
-+              u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
-+              if (x1 > w) x1 = w;
-+              if (y1 > h) y1 = h;
-+              c.scissor.offset.x = (int32_t)x0; c.scissor.offset.y = (int32_t)y0;
-+              c.scissor.extent.width = x1 > x0 ? x1 - x0 : 0; c.scissor.extent.height = y1 > y0 ? y1 - y0 : 0;
-+          }
-+          c.depth_bias[0] = s_e2.depth_bias[0]; c.depth_bias[1] = s_e2.depth_bias[1];
-+          if (c.vs_constants && hook(&c)) {
-+              if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
-+              return 0;
-+          }
-+      } }
 +
      VkPipeline pipe = raw ? vk_raw_variant(P, (u32)topology - 1u, raw)
                            : vk_eng_variant(P, (u32)topology - 1u);
      if (raw && !pipe) return 1;
 --- a/libs/video/rsx_vulkan_backend.h
 +++ b/libs/video/rsx_vulkan_backend.h
-@@ -123,6 +123,40 @@
+@@ -123,6 +123,34 @@
   * backend. */
  int  rsx_vulkan_backend_guest_programs(void);
  
 +/* ---- a port's native draws (hdfury-recomp local patch) ------------------
-+ * For every draw the engine hands the backend, once its targets are bound,
-+ * g_rsx_vk_native_draw (when set) is called on the walker's thread with
-+ * the context below. Returning 1 means the port recorded the draw itself
-+ * into `cmd` (in recording state, outside any render pass, ordered after
-+ * everything recorded before); the backend then skips its own recording of
-+ * that draw. Images are in VK_IMAGE_LAYOUT_GENERAL and must be left there.
-+ * Only offered when the draw's depth target is a real engine target. */
++ * The engine offers each draw to the port first (rsx_draw_engine.h,
++ * g_rsx_engine_native); a port that draws it natively records into the
++ * backend's command buffer through the calls below, on the walker's thread.
++ * Images are in VK_IMAGE_LAYOUT_GENERAL and must be left there. */
 +#ifdef VK_VERSION_1_0
-+#include "rsx_primitives.h"   /* rsx_topology */
 +typedef struct rsx_vk_native_ctx {
 +    VkInstance instance;
 +    VkPhysicalDevice phys;
 +    VkDevice device;
 +    PFN_vkGetInstanceProcAddr get_instance_proc;
-+    VkCommandBuffer cmd;
++    VkCommandBuffer cmd;         /* recording, outside a render pass */
 +    VkImage depth_image;
 +    VkImageView depth_view;
 +    VkFormat depth_format;
 +    u32 depth_w, depth_h;
-+    u32 n_color, w, h;           /* the colour targets bound, target A's size */
-+    const u8* vs_constants;      /* VPConst: 512 constants, then vp_posscale, vp_posoffset */
-+    u32 vs_bytes;
-+    rsx_topology topology;
-+    VkViewport viewport;         /* the dynamic state the engine's draw would set */
-+    VkRect2D scissor;
-+    float depth_bias[2];         /* constant factor, slope factor */
 +} rsx_vk_native_ctx;
-+extern int (*volatile g_rsx_vk_native_draw)(const rsx_vk_native_ctx* ctx);
++/* From the engine's native hook (rsx_draw_engine.h, g_rsx_engine_native):
++ * the command buffer (recording, outside a render pass, after everything
++ * recorded before) and the depth target `depth_handle` names; 0 on success.
++ * rsx_vk_native_done() after recording into it. */
++int rsx_vk_native_begin(u32 depth_handle, rsx_vk_native_ctx* c);
++void rsx_vk_native_done(void);
 +/* A host-visible, mapped buffer from the backend's allocator. 0 on success. */
 +int rsx_vk_native_host_buffer(unsigned long long size, unsigned usage, VkBuffer* buf,
 +                              VkDeviceMemory* mem, void** ptr);

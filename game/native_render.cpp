@@ -23,6 +23,7 @@
  * (rsx output position); here that is one 4x4 matrix built per draw on the
  * CPU, then the engine's clip-space adjustment (vp_posscale/vp_posoffset).
  */
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -383,25 +384,33 @@ void report()
             g_declined.load() - g_not_depth_only - g_no_mesh, g_meshes.size(), g_mesh_bytes / 1048576.0);
 }
 
-const float* vc(const rsx_vk_native_ctx* c, int i) { return (const float*)(c->vs_constants + 16 * i); }
+/* Transform constant i, as the walker holds it (f32 bit patterns). */
+const float* vc(int i) { return (const float*)rsx_draw_engine_state()->constants[i]; }
 
-int native_draw(const rsx_vk_native_ctx* c)
+/* The engine's native hook (patch 0042): before the engine fetches the
+ * geometry or looks up a pipeline. */
+int native_draw(const rsx_engine_native_draw* d)
 {
     const uint32_t id = g_armed;
     g_armed = 0;
     g_offered++;
     report();
     const bool cmp = g_mode == 2;
-    if (cmp && g_vk.ready) {
-        compare_check();
-        if (g_cmp_view && c->depth_view != g_cmp_view) compare_end(c->cmd);
+    if (cmp && g_vk.ready && (g_cmp_view || !g_pending.empty())) {
+        rsx_vk_native_ctx cc;
+        if (!rsx_vk_native_begin(d->depth_handle, &cc)) {
+            compare_check();
+            if (g_cmp_view && cc.depth_view != g_cmp_view) compare_end(cc.cmd);
+        }
     }
     if (!id || !g_mode) return 0;
     g_armed_draws++;
-    const rsx_dispatch* w = rsx_draw_engine_state();
-    if (rsx_dsp_reg(w, 0x0220) != 0 || c->topology != RSX_TOPOLOGY_TRIANGLES) { g_declined++; g_not_depth_only++; return 0; }   /* depth-only passes */
-    if (!vk_init(c)) return 0;
+    if (d->sf->color_target != 0 || d->topology != RSX_TOPOLOGY_TRIANGLES) { g_declined++; g_not_depth_only++; return 0; }   /* depth-only passes */
     const Record r = g_rec[id & (kRecords - 1)];
+    rsx_vk_native_ctx cx;
+    if (rsx_vk_native_begin(d->depth_handle, &cx)) { g_declined++; return 0; }
+    const rsx_vk_native_ctx* c = &cx;
+    if (!vk_init(c)) return 0;
     const Mesh* m = mesh_for(r);
     if (!m) { g_declined++; g_no_mesh++; return 0; }
 
@@ -430,18 +439,16 @@ int native_draw(const rsx_vk_native_ctx* c)
         target = g_mirrors[c->depth_view].view;
         g_cmp_draws++;
     }
-    rsx_be_render_state rs;
-    rsx_draw_engine_decode_render_state(w, &rs);
     VkRenderPass rp = depth_pass(c->depth_format);
     VkFramebuffer fb = rp ? framebuffer(rp, target, c->depth_w, c->depth_h) : VK_NULL_HANDLE;
-    VkPipeline pipe = rp ? pipeline(rp, rs) : VK_NULL_HANDLE;
+    VkPipeline pipe = rp ? pipeline(rp, *d->rs) : VK_NULL_HANDLE;
     if (!fb || !pipe) { g_declined++; return 0; }
 
     /* clip = P (W (S a + o) + t) + c263, folded: M = P W S, last column P (W o + t) + c263 */
     double S[3], o[3], W[3][4], P[4][4];
-    for (int k = 0; k < 3; k++) { S[k] = vc(c, 466)[k]; o[k] = vc(c, 467)[k]; }
-    for (int col = 0; col < 4; col++) for (int row = 0; row < 3; row++) W[row][col] = vc(c, 256 + col)[row];
-    for (int col = 0; col < 4; col++) for (int row = 0; row < 4; row++) P[row][col] = vc(c, 260 + col)[row];
+    for (int k = 0; k < 3; k++) { S[k] = vc(466)[k]; o[k] = vc(467)[k]; }
+    for (int col = 0; col < 4; col++) for (int row = 0; row < 3; row++) W[row][col] = vc(256 + col)[row];
+    for (int col = 0; col < 4; col++) for (int row = 0; row < 4; row++) P[row][col] = vc(260 + col)[row];
     double world_t[3];
     for (int row = 0; row < 3; row++) world_t[row] = W[row][0] * o[0] + W[row][1] * o[1] + W[row][2] * o[2] + W[row][3];
     float pc[24];
@@ -455,25 +462,28 @@ int native_draw(const rsx_vk_native_ctx* c)
         for (int j = 0; j < 3; j++) t += P[row][j] * world_t[j];
         pc[4 * row + 3] = (float)t;
     }
-    memcpy(pc + 16, vc(c, 512), 16);   /* vp_posscale */
-    memcpy(pc + 20, vc(c, 513), 16);   /* vp_posoffset */
+    pc[16] = d->xf[0]; pc[17] = d->xf[1]; pc[18] = d->xf[2]; pc[19] = d->xf[3];   /* vp_posscale */
+    pc[20] = d->xf[4]; pc[21] = d->xf[5]; pc[22] = d->xf[6]; pc[23] = d->xf[7];   /* vp_posoffset */
 
     VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
     rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { c->depth_w, c->depth_h } };
     g_vk.CmdBeginRenderPass(c->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     g_vk.CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    g_vk.CmdSetViewport(c->cmd, 0, 1, &c->viewport);
-    VkRect2D sc = c->scissor;
-    if (sc.offset.x + sc.extent.width > c->depth_w) sc.extent.width = c->depth_w > (uint32_t)sc.offset.x ? c->depth_w - sc.offset.x : 0;
-    if (sc.offset.y + sc.extent.height > c->depth_h) sc.extent.height = c->depth_h > (uint32_t)sc.offset.y ? c->depth_h - sc.offset.y : 0;
+    const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
+    g_vk.CmdSetViewport(c->cmd, 0, 1, &vpt);
+    VkRect2D sc{ { (int32_t)std::min(d->scissor[0], c->depth_w), (int32_t)std::min(d->scissor[1], c->depth_h) }, { 0, 0 } };
+    sc.extent.width = std::min(d->scissor[0] + d->scissor[2], c->depth_w) - (uint32_t)sc.offset.x;
+    sc.extent.height = std::min(d->scissor[1] + d->scissor[3], c->depth_h) - (uint32_t)sc.offset.y;
     g_vk.CmdSetScissor(c->cmd, 0, 1, &sc);
-    g_vk.CmdSetDepthBias(c->cmd, c->depth_bias[0], 0.0f, c->depth_bias[1]);
+    /* the backend's conversion: units count in the depth format's steps */
+    g_vk.CmdSetDepthBias(c->cmd, d->depth_bits == 16u ? d->bias_units * 256.0f : d->bias_units, 0.0f, d->bias_slope);
     g_vk.CmdPushConstants(c->cmd, g_vk.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 96, pc);
     const VkDeviceSize zero = 0;
     g_vk.CmdBindVertexBuffers(c->cmd, 0, 1, &m->vb, &zero);
     g_vk.CmdBindIndexBuffer(c->cmd, m->ib, 0, VK_INDEX_TYPE_UINT16);
     g_vk.CmdDrawIndexed(c->cmd, m->nidx, 1, 0, 0, 0);
     g_vk.CmdEndRenderPass(c->cmd);
+    rsx_vk_native_done();
     const unsigned long long n = ++g_native_draws;
     if (n % 20000 == 0)
         fprintf(stderr, "[native] %llu shadow draws native, %llu declined; %zu meshes resident (%.1f MB)\n",
@@ -490,7 +500,7 @@ extern "C" int hdfury_native_on(void)
         if (g_mode) {
             g_prev_mobs = g_gcm_method_observer;
             g_gcm_method_observer = on_method;
-            g_rsx_vk_native_draw = native_draw;
+            g_rsx_engine_native = native_draw;
             fprintf(stderr, "[native] HDFURY_NATIVE=shadow: shadow-map draws rendered natively\n");
         }
     }
