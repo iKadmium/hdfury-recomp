@@ -41,6 +41,8 @@ std::map<std::pair<uint32_t, uint32_t>, unsigned long long> g_direct_by;   /* (w
 unsigned long long g_edge_outside = 0;
 std::map<std::pair<uint32_t, uint32_t>, unsigned long long> g_materials;   /* (table, index) -> Edge draws */
 std::set<uint32_t> g_segments;
+std::set<uint64_t> g_vps, g_fps;                       /* distinct vertex / fragment programs */
+std::set<std::pair<uint64_t, uint64_t>> g_pairs;       /* (vertex, fragment) bound together */
 std::map<uint32_t, std::set<std::pair<uint32_t, uint32_t>>> g_site_materials;   /* call site -> materials */
 thread_local bool t_in_rcs = false;
 thread_local std::tuple<uint32_t, uint32_t, uint32_t> t_site;
@@ -71,7 +73,9 @@ void report_locked()
         for (auto& [k, m] : g_direct_by) if (k.first == f && m / secs >= 1) fprintf(stderr, " %08X:%.0f", k.second, m / secs);
         fputc('\n', stderr);
     }
-    fprintf(stderr, "[framemap] catalogue so far: %zu materials, %zu Edge segments\n", g_materials.size(), g_segments.size());
+    fprintf(stderr, "[framemap] catalogue so far: %zu materials, %zu Edge segments; shaders: %zu vertex programs, "
+            "%zu fragment programs (by structure), %zu pairs\n", g_materials.size(), g_segments.size(),
+            g_vps.size(), g_fps.size(), g_pairs.size());
     report_passes_locked();
     g_sites.clear(); g_direct.clear(); g_direct_by.clear(); g_edge_outside = 0;
     g_t0 = now;
@@ -257,7 +261,54 @@ uint32_t gcm_cur(uint32_t c)
         if (before && after > before && 0x##ADDR##u != 0x460D38u)                \
             hdfury_framemap_rcs_range(before, after, lr);   /* draws only */      \
     }
-FM_COUNT(00460D38)
+/* ---- shaders: how many distinct programs the game binds ------------------
+ * 0x45ED7C loads a vertex program (r4 load slot, r5 instruction count,
+ * r6 the microcode's address); 0x460D38 sets a fragment program (r4 its
+ * offset | location + 1). The game copies fragment programs into a ring with
+ * their constants patched in, so they are told apart by structure
+ * (rsx_fp_structure_key: instructions, not inline constants). A pair is a
+ * fragment program with the last vertex program loaded on that thread. */
+extern "C" uint32_t cellGcmResolveLocated(int is_local, uint32_t offset);
+extern "C" uint32_t rsx_fp_program_size(const uint8_t* ucode, uint32_t max_bytes);
+extern "C" uint64_t rsx_fp_structure_key(const uint8_t* ucode, uint32_t max_bytes, uint64_t seed);
+namespace {
+thread_local uint64_t t_vp;
+}  // namespace
+void func_0045ED7C_lifted(ppu_context* ctx);
+void (func_0045ED7C)(ppu_context* ctx)
+{
+    if (hdfury_framemap_on()) {
+        const uint32_t n = (uint32_t)ctx->gpr[5], ea = (uint32_t)ctx->gpr[6];
+        if (n && n <= 512 && ea && ea < 0xF0000000u) {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < n * 16; i += 4) h = (h ^ rd32(ea + i)) * 1099511628211ull;
+            t_vp = h;
+            std::lock_guard<std::mutex> l(g_mu);
+            g_vps.insert(h);
+        }
+    }
+    func_0045ED7C_lifted(ctx);
+}
+void func_00460D38_lifted(ppu_context* ctx);
+void (func_00460D38)(ppu_context* ctx)
+{
+    if (hdfury_framemap_on()) {
+        count_call(0x460D38u, ctx);
+        const uint32_t v = (uint32_t)ctx->gpr[4];
+        const uint32_t ea = cellGcmResolveLocated((v & 3) == 1, v & ~3u);
+        if (ea && ea < 0xF0000000u) {
+            const uint8_t* p = vm_base + ea;
+            const uint32_t size = rsx_fp_program_size(p, 0x8000);
+            const uint64_t k = size ? rsx_fp_structure_key(p, size, 0) : 0;
+            if (k) {
+                std::lock_guard<std::mutex> l(g_mu);
+                g_fps.insert(k);
+                g_pairs.insert({ t_vp, k });
+            }
+        }
+    }
+    func_00460D38_lifted(ctx);
+}
 FM_COUNT(00461124)
 FM_COUNT(0046119C)
 FM_COUNT(00461238)

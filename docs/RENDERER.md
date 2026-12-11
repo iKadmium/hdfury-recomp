@@ -88,6 +88,18 @@ caller):
 | 0x3D49C | draw arrays | the 320x180 -> 160x90 ping-pong (exposure average) |
 | 0x39D2BC, 0x39C728 | begin/end | the 2x MSAA resolve to 1280x720; one HUD draw |
 
+### Shaders
+
+The game loads vertex programs through 0x45ED7C (r5 instructions at r6)
+and sets fragment programs through 0x460D38 (r4 = offset | location + 1;
+copies in a ring, constants patched in, so told apart by structure). Over
+the front end and one race (Talon's Junction, laptop): **106 vertex
+programs, 161 fragment programs, 260 (vertex, fragment) pairs**, levelling
+off as the race goes on. The 555 SPIR-V cache entries were render-state
+variants on top of these. So the native renderer translates a few hundred
+programs once (at install, with the existing decompilers), not per draw;
+1,700 Edge segments per race are the meshes.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass
