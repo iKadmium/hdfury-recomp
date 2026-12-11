@@ -19,13 +19,12 @@
  * stream's end. What differs is state the stream's commands carry that the
  * resolver does not: before the commands can go, nothing a draw reads.
  *
- * HDFURY_RESOLVE=native: the state is used. The game's code for opcodes 0x1C
- * and 0x1D still runs, but writes into a scratch buffer (live_rcs.cpp); at
- * each draw's marker the walker is given the resolved state instead -- only
- * the values that differ from what it holds. Two things are still taken from
- * the game's output rather than its data, until they are native too: the
- * fragment program's address (the game patches the material's constants into
- * a fresh copy each draw) and the vertex input formats it disables.
+ * HDFURY_RESOLVE=native (the default with the native renderer; =0 or off
+ * keeps the game's commands): the state is used. The game's calls for
+ * opcodes 0x1C and 0x1D are done here (HDFURY_RESOLVE_CALLS=game runs the
+ * game's, writing into a scratch buffer), and at each draw's marker the
+ * walker is given the resolved state -- only the values that differ from
+ * what it holds.
  */
 #include <algorithm>
 #include <atomic>
@@ -85,7 +84,10 @@ int mode()
 {
     if (g_mode < 0) {
         const char* e = getenv("HDFURY_RESOLVE");
-        g_mode = e && !strcmp(e, "verify") ? 1 : e && !strcmp(e, "mirror") ? 2 : e && !strcmp(e, "native") ? 3 : 0;
+        /* native unless told otherwise (it needs the native renderer:
+         * hdfury_resolve_native); HDFURY_RESOLVE=0 or off: the game's commands */
+        if (!e) e = "native";
+        g_mode = !strcmp(e, "verify") ? 1 : !strcmp(e, "mirror") ? 2 : !strcmp(e, "native") ? 3 : 0;
         if (g_mode == 1) fprintf(stderr, "[resolve] verify: RCS draw state from the game's data, checked against the walker\n");
         if (g_mode == 3) fprintf(stderr, "[resolve] native: RCS material and render state from the game's data, not its commands\n");
         if (g_mode == 2) fprintf(stderr, "[resolve] mirror: the walker's state at a stream's start plus the resolved state, against the walker\n");
@@ -412,6 +414,66 @@ void inject(const Resolved& r)
 }
 }  // namespace
 
+/* ---- the native RCS state -------------------------------------------------------
+ * The state an RCS draw reads, kept here rather than in the walker: the
+ * walker's register file, transform program and constants as a stream starts
+ * (its 'S' marker), then each draw's resolved state written in directly. The
+ * mirror proved that in a stream it is what the walker holds at every draw
+ * but for the registers skip() names (the draw's own geometry, which native
+ * draws take from their record). Native draws are to read it instead of the
+ * walker (hdfury_rcs_state), so that the walker no longer needs it given.
+ * HDFURY_RESOLVE_STATE=check: compared with the walker at every draw. */
+namespace {
+rsx_dispatch* g_ns;     /* the walker's thread only */
+bool g_ns_on;           /* inside a stream, every draw so far resolved */
+struct NSTally { unsigned long long streams = 0, draws = 0, broken = 0, checked = 0, clean = 0; uint64_t ns_begin = 0, ns_apply = 0; };
+NSTally g_nst;
+std::map<uint32_t, unsigned long long> g_nsdiff;
+bool ns_check_on() { static const bool c = getenv("HDFURY_RESOLVE_STATE") && !strcmp(getenv("HDFURY_RESOLVE_STATE"), "check"); return c; }
+void ns_begin(const rsx_dispatch* w)
+{
+    const uint64_t t0 = tick();
+    if (!g_ns) {
+        g_ns = (rsx_dispatch*)calloc(1, sizeof *g_ns);
+        memcpy(g_ns->regs, w->regs, sizeof g_ns->regs);
+    } else {
+        memcpy(g_ns->regs, w->regs, 0x800 * 4);   /* NV4097 methods: all a draw's state */
+    }
+    memcpy(g_ns->vp, w->vp, sizeof g_ns->vp);
+    memcpy(g_ns->constants, w->constants, sizeof g_ns->constants);
+    g_ns_on = true;
+    g_nst.streams++;
+    g_nst.ns_begin += tick() - t0;
+}
+void ns_apply(const Resolved& r)
+{
+    const uint64_t t0 = tick();
+    for (const auto& c : r.consts)
+        for (uint32_t k = 0; k < c.count && c.reg + k < RSX_DSP_NUM_CONSTANTS; k++) memcpy(g_ns->constants[c.reg + k], &r.values[c.first + 4 * k], 16);
+    if (r.vp_code && r.vp_start + r.vp_count <= RSX_DSP_VP_INSTR)
+        for (uint32_t i = 0; i < 4 * r.vp_count; i++) g_ns->vp[4 * r.vp_start + i] = rd32(r.vp_code + 4 * i);
+    for (auto& [m, v] : r.regs) g_ns->regs[(m >> 2) & 0x7FF] = v;
+    g_nst.ns_apply += tick() - t0;
+}
+void ns_check()
+{
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    g_nst.checked++;
+    bool clean = true;
+    for (uint32_t i = 0; i < 0x800; i++)
+        if (g_ns->regs[i] != w->regs[i] && !skip(4 * i)) { g_nsdiff[4 * i]++; clean = false; }
+    for (uint32_t i = 0; i < RSX_DSP_NUM_CONSTANTS; i++)
+        if (memcmp(g_ns->constants[i], w->constants[i], 16)) { g_nsdiff[0x10000 + i]++; clean = false; }
+    for (uint32_t i = 0; i < RSX_DSP_VP_INSTR; i++)
+        if (memcmp(&g_ns->vp[4 * i], &w->vp[4 * i], 16)) { g_nsdiff[0x20000 + i / 32 * 32]++; clean = false; }
+    if (clean) g_nst.clean++;
+}
+}  // namespace
+
+/* For native draws: the RCS state of the stream the walker is in, or null
+ * outside one (or when it cannot be trusted: a draw in it went unresolved). */
+extern "C" const rsx_dispatch* hdfury_rcs_state(void) { return g_ns_on ? g_ns : nullptr; }
+
 /* native_render.cpp, at a draw's marker (the walker's thread): the draw's
  * state, before the walker reaches the draw. */
 extern "C" void hdfury_resolve_apply(uint32_t id)
@@ -419,9 +481,15 @@ extern "C" void hdfury_resolve_apply(uint32_t id)
     if (mode() != 3) return;
     const Resolved& r = g_res[id % kRing];
     g_nt.draws++;
+    g_nst.draws++;
+    const bool ok = (r.id & 0xFFFFFFu) == (id & 0xFFFFFFu) && r.valid;
     if ((r.id & 0xFFFFFFu) != (id & 0xFFFFFFu)) g_nt.lost++;   /* overwritten: the walker is too far behind */
     else if (!r.valid) g_nt.invalid++;
     else { const uint64_t t0 = tick(); inject(r); g_ns_inject += tick() - t0; }
+    if (g_ns_on) {
+        if (ok) ns_apply(r);
+        else { g_ns_on = false; g_nst.broken++; }
+    }
     if (due()) {
         const double d = (double)std::max(1ull, g_nt.draws);
         fprintf(stderr, "[resolve] native: per draw, %.2f us resolving, %.2f us reading the game's output (PPU), %.2f us giving the walker its state\n",
@@ -440,6 +508,11 @@ extern "C" void hdfury_resolve_apply(uint32_t id)
                 g_nt.draws, g_nt.lost, g_nt.invalid, (double)g_nt.words / std::max(1ull, g_nt.draws), (double)g_nt.regs / std::max(1ull, g_nt.draws),
                 (double)g_nt.vec4 / std::max(1ull, g_nt.draws), (double)g_nt.vp / std::max(1ull, g_nt.draws),
                 (double)g_out_words.load() / std::max(1ull, g_nt.draws), g_unknown_n.load(), u.c_str());
+        const double s = (double)std::max(1ull, g_nst.streams);
+        fprintf(stderr, "[resolve] state: %llu streams (%.1f draws each, %llu with one unresolved), %.2f us taking the walker's at a stream's start, "
+                "%.2f us a draw writing the resolved in\n", g_nst.streams, g_nst.draws / s, g_nst.broken, g_nst.ns_begin / s / 1000.0, g_nst.ns_apply / d / 1000.0);
+        if (ns_check_on())
+            fprintf(stderr, "[resolve] state check: %llu draws, %llu equal to the walker; differing:%s\n", g_nst.checked, g_nst.clean, top(g_nsdiff, 40).c_str());
     }
 }
 
@@ -534,7 +607,7 @@ extern "C" void hdfury_resolve_rcs_done(void) { t_current = 0; }
 /* The marker word to write at a stream's start (end = 0) or end; 0: none. */
 extern "C" uint32_t hdfury_resolve_stream_mark(int end)
 {
-    return mode() == 2 ? (end ? 0x45000000u : 0x53000000u) : 0;
+    return mode() == 2 || mode() == 3 ? (end ? 0x45000000u : 0x53000000u) : 0;
 }
 
 /* ---- native_render.cpp (the walker's thread) ----------------------------------- */
@@ -546,12 +619,18 @@ extern "C" void hdfury_resolve_check(uint32_t id)
     if (!mode()) return;
     if (g_mode == 2) { mirror(id ? &g_res[id % kRing] : nullptr); return; }
     if (g_mode == 1 && id) verify(g_res[id % kRing]);
+    if (g_mode == 3 && g_ns_on && ns_check_on()) ns_check();
 }
 /* At a stream marker. */
 extern "C" void hdfury_resolve_marker(uint32_t v)
 {
-    if (mode() != 2) return;
     const rsx_dispatch* w = rsx_draw_engine_state();
+    if (mode() == 3) {
+        if ((v >> 24) == 0x53) ns_begin(w);
+        else g_ns_on = false;
+        return;
+    }
+    if (mode() != 2) return;
     if ((v >> 24) == 0x53) {
         g_mt.streams++;
         memcpy(g_m.regs, w->regs, sizeof g_m.regs);

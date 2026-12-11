@@ -445,7 +445,7 @@ difference at any draw. The differences left (917 draws) all follow one of the
 their commands. So the stream's commands carry nothing a draw reads that the
 game's data does not say.
 
-**Using it** (HDFURY_RESOLVE=native, opt-in): the game's code for 0x1C and
+**Using it** (HDFURY_RESOLVE=native): the game's code for 0x1C and
 0x1D still runs, for its own bookkeeping, but writes into a scratch buffer;
 a marker at each 0x30, before the Edge builder's words, gives the walker the
 resolved state (only values that differ from what it holds). The picture is
@@ -512,6 +512,23 @@ Where injecting's 1.6 us a draw goes (laptop): vertex program 0.36 us,
 constants 0.52, registers 0.69. Most of it is comparing, not writing: per
 draw it compares 45 program words, 9 constants and 61 registers with the
 walker's to write 8 registers, 2 constants and 0.43 programs.
+
+Native is now the default (with the native renderer; HDFURY_RESOLVE=0
+keeps the game's commands).
+
+**Towards the end state** (the walker no longer sees an RCS draw's state):
+A. a native RCS state (native_resolve.cpp, hdfury_rcs_state): the walker's
+   register file, transform program and constants taken at the stream's
+   start marker, each draw's resolved state written straight in. Checked
+   (HDFURY_RESOLVE_STATE=check) against the walker at every draw: 609 k
+   draws in a race, all equal (outside the draw's own geometry registers);
+   the streams with record-less draws too, since the resolver's marker does
+   not depend on a record. Cost: 0.33 us a stream (28 k streams, 15 draws
+   each) and 0.14 us a draw.
+B. native draws read their render state, textures, constants and programs
+   from it instead of the walker (injection still on: pictures comparable).
+C. the walker given the state only at a stream's last draw (what follows the
+   stream sees it as before), and on demand when a native draw declines.
 
 So the native renderer can take an RCS draw's whole state from these
 records: programs and inputs from E, constants and textures from the
