@@ -755,11 +755,14 @@ void resolve_textures(uint32_t tex_used)
         rsx_dsp_texture t;
         rsx_dsp_get_texture(w, u, &t);
         if (!t.enabled) continue;
-        const long long r = native_texture(t);
-        if (r < 0) surface = true;
-        else if (r == 0) failed = true;
+        long long r = native_texture(t);
+        if (r < 0) {   /* the engine's render target: its own resolution, this draw */
+            surface = true;
+            r = rsx_draw_engine_texture_unit(u);
+        }
+        if (r == 0) failed = true;
     }
-    (surface ? g_tex_draws_surface : failed ? g_tex_draws_failed : g_tex_draws_native)++;
+    (failed ? g_tex_draws_failed : surface ? g_tex_draws_surface : g_tex_draws_native)++;
 }
 
 /* ---- HDFURY_NATIVE=materials also counts the textures the scene samples ----
@@ -799,7 +802,7 @@ void texture_report()
     for (auto& [f, n] : fmts) fprintf(stderr, " %02X:%d", f, n);
     fputc('\n', stderr);
     fprintf(stderr, "[textures] native: %zu textures decoded (%.1f MB), %llu failed, %llu volumes skipped; scene draws with every "
-            "texture native %llu, needing a surface %llu, with a failed texture %llu\n",
+            "texture native %llu, with a surface the engine resolved %llu, with a texture not resolved %llu\n",
             g_ntex.size(), g_ntex_bytes / 1048576.0, g_ntex_fail, g_ntex_volume,
             g_tex_draws_native, g_tex_draws_surface, g_tex_draws_failed);
 }

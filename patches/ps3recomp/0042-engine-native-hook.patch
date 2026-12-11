@@ -133,7 +133,7 @@
      rsx_vertex_layout_plan layout;
      eng_vertex_layout(&layout);
      dc_fetch(&layout, rebuild, prim);
-@@ -4769,6 +4849,56 @@
+@@ -4769,6 +4849,70 @@
      return &g.rsx;
  }
  
@@ -148,6 +148,20 @@
 +    eng_decode_sampler(t.filter, t.wrap, t.control0, out);
 +    out->border = eng_border_class(t.format, t.border_color);
 +}
++u32 rsx_draw_engine_texture_unit(u32 unit)
++{
++    if (unit >= RSX_BE_MAX_TEXTURES) return 0;
++    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
++    const u32 n = eng_current_target_set(targets);
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    const u32 zslot = eng_zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h);
++    u32 textures[RSX_BE_MAX_TEXTURES] = { 0 };
++    rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES];
++    const u32 mask = sink_bind_textures(targets, n, zslot, 1u << unit, textures, samplers);
++    return (mask == (1u << unit)) ? textures[unit] : 0u;
++}
++
 +int rsx_draw_engine_surface_at(u32 location, u32 offset)
 +{
 +    for (u32 i = 0; i < g.n_surfaces; i++)
@@ -192,7 +206,7 @@
      if (!g.ready || !g.be->readback) return 0;
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -359,6 +359,57 @@
+@@ -359,6 +359,61 @@
  /* Register the backend the engine drives. Passing NULL unregisters it. */
  void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
  
@@ -246,6 +260,10 @@
 +rsx_be_format rsx_draw_engine_texfmt(rsx_texfmt f);
 +void rsx_draw_engine_sampler(u32 unit, rsx_be_sampler_desc* out);
 +int rsx_draw_engine_surface_at(u32 location, u32 offset);
++/* The engine's own resolution of texture unit `unit` for the current draw
++ * (a surface view, depth read as colour, a feedback copy, ...): the texture
++ * handle, or 0 when the engine would not bind it. */
++u32 rsx_draw_engine_texture_unit(u32 unit);
 +
  /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
   * "dispatch" (or the backend asked for it by default) and a backend has been
