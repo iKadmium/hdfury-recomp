@@ -100,6 +100,59 @@ variants on top of these. So the native renderer translates a few hundred
 programs once (at install, with the existing decompilers), not per draw;
 1,700 Edge segments per race are the meshes.
 
+### Zone mode
+
+A Zone run (Vineta K, laptop, 60 fps): the same skeleton with Zone's own
+passes. One 512x512 shadow map (one ship), a 512x512 colour target (2
+draws), the 640x360 pre-pass grows to 38 draws (32 from RCS site 0x5368FC,
+which draws nothing in a race), the world from 0x532820, the ship from
+0x53A63C, ~80 late draws, the same post chain, and one more full-screen
+pass on 1280x720 from 0x3DFFC before the HUD: Zone's colour treatment,
+probably.
+
+## Design (proposed)
+
+The game logic stays authoritative; the native renderer consumes what the
+game submits, at the source, and owns the GPU work for the passes it has
+taken over. The emulated path keeps every other pass and is the reference.
+
+- **Meshes.** An Edge segment is decoded once, the first time it is drawn
+  (and dropped when its level is unloaded), into resident vertex and index
+  buffers in host formats. No per-frame Edge work, no output rings, one
+  draw per segment (consecutive segments with one material may merge). The
+  per-vertex lighting term the game's Edge callback computes from the
+  lights (R+0x14C/0x150) moves into the vertex shader.
+- **Shaders.** A catalogue keyed by (vertex microcode, fragment-program
+  structure) -- a few hundred pairs -- translated by the existing
+  decompilers into native pipelines and kept in a persistent cache, built at
+  install so a first encounter never stutters. A fragment program's inline
+  constants become per-draw uniform data instead of patched microcode.
+- **Materials and textures.** Captured where the game sets them up (the
+  material setup 0x3A74C8 / 0x3A5F58 and the texture records the importers
+  load), so textures are decoded once at load, not re-checked per draw.
+- **Passes.** Each pass of the map becomes a native render pass with its
+  own targets (dynamic rendering, one pass per target run, not per draw).
+  While both paths coexist, targets are shared: the draw engine's Vulkan
+  images, found by the guest surface offset the game set.
+- **Handover.** At submission the native side records a draw list (meshes,
+  pipeline, constants, textures) and writes one marker into the command
+  segment where the RSX commands would have gone. The walker, reaching the
+  marker, hands the list to the native renderer, which records it into the
+  shared target at that point of the frame: ordering and synchronisation
+  stay the game's own.
+- **Comparison.** `HDFURY_NATIVE=<passes>` picks the passes rendered
+  natively; a compare mode renders a pass both ways into separate targets
+  and reports the difference per pass (read back), so each migration is
+  checked against the original frame.
+- **Order.** Shadow maps first (depth only, Edge from one PPU site: meshes,
+  vertex programs, the handover and comparison, no material colour); then
+  the world pass (RCS 0x532820: materials and textures); the per-ship and
+  late passes; the post chain; the HUD. The emulated path retires last.
+- **What it buys.** Per-draw translation, hashing and copying go away for
+  native passes; render resolution, anti-aliasing, anisotropic filtering
+  and frame rate become settings of our own renderer; shaders compile at
+  install, meshes and textures at load.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass
