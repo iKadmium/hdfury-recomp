@@ -212,11 +212,43 @@ formats). Plan: identity at submission, a cheap per-draw check of the
 render-state registers and the active vertex program (an upload counter),
 variants per identity.
 
-Next pieces: native pipelines in the translator's binding layout (set 0:
-the two constant buffers, textures at 16+N, samplers at 48+N); textures
-decoded once from the game's texture records; resident multi-attribute
-meshes with the Edge light term computed in the vertex shader; then the
-first world draws, checked with compare mode on the colour target.
+### Pipelines, textures, meshes, draws (`HDFURY_NATIVE=world`)
+
+- Pipelines: one per material variant (identity, then the active vertex
+  program and render state), in the translator's binding layout (set 0:
+  dynamic constant buffers 0/1, textures at 16+N as an array or per unit
+  when the program declares cubes, samplers at 48+N); 1,500-odd per race,
+  none failing. Fixed-function state from the backend
+  (`rsx_vk_native_pipeline_state`).
+- Textures (~250 a race, ~110 MB): decoded by the engine's own upload
+  (detiled; cubes and volumes) into images of our own, keyed by identity,
+  write-watched and checked once a frame while in use (hashed to confirm),
+  re-decoded in place when the game rewrites one (~100/s: there are
+  dynamic textures). Without that check ~1.5% of draws used stale data.
+  Render targets read as textures (~31% of draws touch one) are the
+  engine's resolution, per draw, all of a draw's units together
+  (`rsx_draw_engine_texture_units`).
+- Meshes: each job's vertices fetched once (the engine's vertex library, the
+  translated programs' float4 layout) into 64 MB arenas; ~3,000-3,800
+  meshes, ~130 MB.
+- Light term: still the CPU's (Edge's formula, computed at submission);
+  a per-draw stream of 4 bytes a vertex copied from the walker's attribute
+  (or the unlit constant) -- second vertex binding. Into the shader next.
+- Constants: the engine's blocks (`rsx_draw_engine_constants`), VPConst
+  rebuilt only after transform-constant uploads (method observer).
+- Draws go into the engine's targets, merged into render passes per target
+  set (~25 draws a pass). The game's pixel counter is on through the world
+  pass (about one span and two reports a frame): a native pass carries one
+  occlusion query, and ends on any counter method.
+
+Checks (`HDFURY_NATIVE=worldcmp`, `HDFURY_WC_MS` sampling interval): a
+sampled draw goes natively into mirrors of its targets while the engine
+draws the real ones. 342 samples, 20.5 M touched pixels: 0.036% differ,
+none by more than 1/255.
+
+Cost, desktop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
+12.4 ms, native world 11.6 / 11.5 ms. The walker's per-second split is in
+the `world ms/s` report line (textures, constants and recording lead).
 
 ## Next
 
