@@ -35,6 +35,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -43,6 +44,8 @@
 #include "rsx_dispatch.h"
 #include "rsx_draw_engine.h"
 #include "rsx_shader_spirv.h"
+#include "rsx_vp_decompiler.h"
+#include "rsx_fp_decompiler.h"
 #include "rsx_vulkan_backend.h"
 
 extern uint8_t* vm_base;
@@ -385,6 +388,70 @@ void report()
             g_declined.load() - g_not_depth_only - g_no_mesh, g_meshes.size(), g_mesh_bytes / 1048576.0);
 }
 
+/* ---- HDFURY_NATIVE_CENSUS=1: what the main scene draws ---------------------
+ * Every draw into an antialiased colour target (the 1280x720 2x scene),
+ * counted by its material class: vertex program (microcode hash), fragment
+ * program (structure), vertex formats (0x1740 x 16), the texture units it
+ * enables, and whether it carries an Edge marker (a job the native side can
+ * identify). Every 10 s the commonest classes, per frame. */
+extern "C" uint32_t cellGcmResolveLocated(int is_local, uint32_t offset);
+extern "C" uint64_t rsx_fp_structure_key(const uint8_t* ucode, uint32_t max_bytes, uint64_t seed);
+struct Klass { uint64_t vp, fp, fmt; uint32_t tex; bool edge; bool operator<(const Klass& o) const {
+    return std::tie(vp, fp, fmt, tex, edge) < std::tie(o.vp, o.fp, o.fmt, o.tex, o.edge); } };
+std::map<Klass, unsigned long long> g_census;
+unsigned long long g_census_draws;
+unsigned g_census_flip0;
+void census(const rsx_engine_native_draw* d, bool edge)
+{
+    static const bool on = getenv("HDFURY_NATIVE_CENSUS") != nullptr || g_mode == 3;
+    if (!on || d->sf->color_target == 0 || !d->sf->antialias) return;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    Klass k{};
+    const uint32_t start = rsx_dsp_vp_start(w);
+    if (start < RSX_DSP_VP_INSTR) {
+        const uint8_t* vp = (const uint8_t*)(w->vp + start * 4);
+        const uint32_t n = rsx_vp_program_size_instrs(vp, (RSX_DSP_VP_INSTR - start) * 16u);
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < n * 4; i++) h = (h ^ w->vp[start * 4 + i]) * 1099511628211ull;
+        k.vp = h;
+    }
+    const uint32_t fpv = rsx_dsp_reg(w, 0x08E4);
+    const uint32_t ea = cellGcmResolveLocated((fpv & 3) == 1, fpv & ~3u);
+    if (ea && ea < 0xF0000000u) {
+        const uint8_t* p = vm_base + ea;
+        const uint32_t size = rsx_fp_program_size(p, 0x8000);
+        if (size) k.fp = rsx_fp_structure_key(p, size, 0);
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 16; i++) h = (h ^ rsx_dsp_reg(w, 0x1740 + 4 * i)) * 1099511628211ull;
+    k.fmt = h;
+    for (int i = 0; i < 16; i++) if (rsx_dsp_reg(w, 0x1A0C + 32 * i) >> 31) k.tex |= 1u << i;
+    k.edge = edge;
+    g_census[k]++;
+    g_census_draws++;
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(10)) return;
+    last = now;
+    const unsigned flips = cellGcm_flip_request_count() - g_census_flip0;
+    g_census_flip0 += flips;
+    std::vector<std::pair<unsigned long long, Klass>> v;
+    std::map<uint64_t, int> vps, fps;
+    for (auto& [kk, n] : g_census) { v.push_back({ n, kk }); vps[kk.vp]++; fps[kk.fp]++; }
+    std::sort(v.rbegin(), v.rend(), [](auto& a, auto& b) { return a.first < b.first; });
+    fprintf(stderr, "[census] main scene: %.0f draws/frame in %zu classes (%zu vertex programs, %zu fragment programs)\n",
+            flips ? (double)g_census_draws / flips : 0.0, v.size(), vps.size(), fps.size());
+    unsigned long long cum = 0;
+    for (size_t i = 0; i < v.size() && i < 16; i++) {
+        cum += v[i].first;
+        fprintf(stderr, "[census]   %5.1f/frame (%3.0f%% cum) vp %016llx fp %016llx fmt %016llx tex %04x %s\n",
+                flips ? (double)v[i].first / flips : 0.0, 100.0 * cum / g_census_draws,
+                (unsigned long long)v[i].second.vp, (unsigned long long)v[i].second.fp,
+                (unsigned long long)v[i].second.fmt, v[i].second.tex, v[i].second.edge ? "edge" : "-");
+    }
+    g_census.clear(); g_census_draws = 0;
+}
+
 /* The render pass left open between native draws on one target. */
 struct Open { bool on = false; uint32_t handle = 0; rsx_vk_native_ctx ctx{}; VkPipeline pipe = VK_NULL_HANDLE; };
 Open g_open;
@@ -407,6 +474,8 @@ int native_draw(const rsx_engine_native_draw* d)
 {
     const uint32_t id = g_armed;
     g_armed = 0;
+    census(d, id != 0);
+    if (g_mode == 3) return 0;   /* census only */
     g_offered++;
     if (g_walker == std::thread::id()) g_walker = std::this_thread::get_id();
     report();
@@ -524,7 +593,7 @@ extern "C" int hdfury_native_on(void)
 {
     if (g_mode < 0) {
         const char* e = getenv("HDFURY_NATIVE");
-        g_mode = !e ? 0 : !strcmp(e, "shadow") ? 1 : !strcmp(e, "compare") ? 2 : 0;
+        g_mode = !e ? 0 : !strcmp(e, "shadow") ? 1 : !strcmp(e, "compare") ? 2 : !strcmp(e, "census") ? 3 : 0;
         if (g_mode) {
             g_prev_mobs = g_gcm_method_observer;
             g_gcm_method_observer = on_method;
