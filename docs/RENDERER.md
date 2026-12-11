@@ -134,12 +134,20 @@ taken over. The emulated path keeps every other pass and is the reference.
   own targets (dynamic rendering, one pass per target run, not per draw).
   While both paths coexist, targets are shared: the draw engine's Vulkan
   images, found by the guest surface offset the game set.
-- **Handover.** At submission the native side records a draw list (meshes,
-  pipeline, constants, textures) and writes one marker into the command
-  segment where the RSX commands would have gone. The walker, reaching the
-  marker, hands the list to the native renderer, which records it into the
-  shared target at that point of the frame: ordering and synchronisation
-  stay the game's own.
+- **Handover.** At submission the native side records each draw's
+  *identity* -- the Edge segment and job (its mesh), the material emit --
+  and writes a marker in place of the draw itself; the game's state commands
+  still go through the walker. The walker, reaching the marker, hands the
+  draw to the native renderer with its own state at that point, which is
+  exact by construction, and the native renderer draws the resident mesh
+  with a cached pipeline into the shared target. Measured (native_capture,
+  2026-12-11): state decoded at submission per context cannot be exact --
+  shader memory and constants are global and the render threads' streams
+  interleave when the main stream stitches them together (only ~9% of draws
+  matched the walker exactly, the rest differing where another context
+  wrote in between) -- while pairing records with walker draws by the
+  address of their BEGIN_END(0) is reliable. Identity at submission, state
+  at the walker.
 - **Comparison.** `HDFURY_NATIVE=<passes>` picks the passes rendered
   natively; a compare mode renders a pass both ways into separate targets
   and reports the difference per pass (read back), so each migration is
