@@ -467,6 +467,41 @@ the render context (technique, effect, inputs, flags), the vertex input
 disables and the fragment program's constants, native; and native draws
 reading the resolved state directly instead of through the walker.
 
+**The calls, native** (HDFURY_RESOLVE=native; HDFURY_RESOLVE_CALLS=game
+keeps the game's, =check runs both and compares). What 0x1C does besides
+writing commands, from the lifted code:
+- the dirty mask: 15 when the pass key changed (Rc+4 0x10000; the technique
+  is then reselected), else 3 for 0x40000 and 0xC for 0x180000; the flags
+  cleared with 0xFFE2FFFF after;
+- technique selection (0x3A73F8): the technique whose key words (+0, +4) sum
+  as the pass's two do, the last hit (Rc+0xE4) tried first; its index into
+  Rc+0xE0;
+- a new effect (T+0x20 not Rc+0xEC): Rc+0xF0.. cleared, each (attribute,
+  slot) pair of the effect stored at Rc+0xF0 + 4 slot, every other slot of 16
+  disabled (0x1740 + 4 slot = 2), Rc+0xEC the effect, Rc+0x130 the count;
+- the fragment program (mask 4, Rc+4 0x800): its code (size at header +0,
+  64-aligned) copied into a bump ring (descriptor at Rc+0xE8, first word the
+  next free address) and patched: each fragment constant binding has a
+  12-byte descriptor (F + u16(F+0x12)) whose +0xA locates a patch id per
+  vec4 (0xFFFF none); an id's slot list (header + u32(header + 24 + 4 id):
+  a count, then instruction indices) takes the vec4, each word's halves
+  swapped; 0x8E4 the copy's offset from local memory | 1;
+- texture bindings whose entry has +4 bit 0: the entry's sampler word (+0xC)
+  folded into the texture object: wrap S/T/R its 3-bit fields + 1, max
+  anisotropy bits 9..11 (and an on flag, address bit 5), gamma bits 13..16
+  (kept 0 for format 0x1A with the default remap and no signed channels).
+
+0x1D only clears its dirty bit (0x20000) once the state is written.
+
+Checked (=check, 410 k calls of a race): render context, every fragment
+program copy (byte for byte), texture object words, input disables: no
+difference. Per draw on the PPU: 0.6 us + 0.02 us native against the
+game's 3.6 + 0.5, plus 0.85 us resolving: about 2.6 us less. Laptop A-B-B-A
+(clocks 178/175/167/157%: 57.7 / 57.0 / 55.6 / 52.8 fps): no change in frame
+rate beyond the clock's, and none in the walker's time -- injecting (1.5 us,
+55 words a draw) costs what parsing the game's 174 did. That part goes when
+native draws read the resolved state themselves instead of the walker's.
+
 So the native renderer can take an RCS draw's whole state from these
 records: programs and inputs from E, constants and textures from the
 bindings, the fragment program from T, render state from the state record.

@@ -174,6 +174,8 @@ extern "C" void hdfury_resolve_material(uint32_t Rc, int after);
 extern "C" int hdfury_resolve_native(void);
 extern "C" void hdfury_resolve_output(uint32_t begin, uint32_t end);
 extern "C" uint32_t hdfury_resolve_mark(void);
+extern "C" int hdfury_resolve_call(int op, uint32_t Rc, uint32_t toc);
+extern "C" void hdfury_resolve_call_after(int op, uint32_t Rc, uint32_t toc, uint32_t out_begin, uint32_t out_end);
 extern "C" void hdfury_resolve_game_ns(int op, uint64_t ns);   /* native_resolve.cpp: what the game's own calls cost */
 extern "C" uint32_t hdfury_resolve_stream_mark(int end);
 extern "C" int hdfury_gcm_put2(ppu_context* ctx, uint32_t gcm, uint32_t w0, uint32_t w1);   /* edge_submit.cpp */
@@ -280,12 +282,19 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         static const int only = getenv("HDFURY_RESOLVE_OPS") ? (int)strtol(getenv("HDFURY_RESOLVE_OPS"), nullptr, 16) : 0;   /* diagnostics: one opcode only */
         const bool this_op = !only || (only == 0x1C) == (fn == func_003A5F58);
         if (!redirect || at >= last_draw || !this_op) { timed(fn, op); return; }
+        const uint32_t toc = (uint32_t)ctx->gpr[2];
+        {   /* natively (native_resolve.cpp), when it can */
+            const auto t0 = std::chrono::steady_clock::now();
+            const int done = hdfury_resolve_call(op, Rc, toc);
+            if (done) { hdfury_resolve_game_ns(op | 0x100, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); return; }
+        }
         const uint32_t real = rd32(Rc + 0x154);
         wr32(sctx, sbuf); wr32(sctx + 4, sbuf + 0x1FFFC); wr32(sctx + 8, sbuf); wr32(sctx + 12, 0);
         wr32(Rc + 0x154, sctx);
         timed(fn, op);
         wr32(Rc + 0x154, real);
         hdfury_resolve_output(sbuf, rd32(sctx + 8));
+        hdfury_resolve_call_after(op, Rc, toc, sbuf, rd32(sctx + 8));
     };
     if (!shadow) { hdfury_framemap_rcs_begin(ctx); hdfury_resolve_stream(); }
     hdfury_native_capture_rcs(1);

@@ -359,7 +359,7 @@ NTally g_nt;
 /* time spent here, ns: resolving (PPU threads), reading the redirected output (PPU), giving the walker the state */
 std::atomic<unsigned long long> g_ns_resolve{0}, g_ns_output{0};
 unsigned long long g_ns_inject;
-std::atomic<unsigned long long> g_ns_game[2], g_n_game[2];   /* opcodes 0x1C, 0x1D: the game's calls */
+std::atomic<unsigned long long> g_ns_game[4], g_n_game[4];   /* opcodes 0x1C, 0x1D: the game's calls; then the same, native */
 inline uint64_t tick() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 std::map<uint32_t, unsigned long long> g_unknown;   /* redirected output the resolver does not account for, by method */
 std::atomic<unsigned long long> g_out_words{0}, g_unknown_n{0};
@@ -428,6 +428,8 @@ extern "C" void hdfury_resolve_apply(uint32_t id)
                 g_ns_resolve.load() / d / 1000.0, g_ns_output.load() / d / 1000.0, g_ns_inject / d / 1000.0);
         fprintf(stderr, "[resolve] native: the game's own calls, per draw: material (0x1C) %.2f us in %.2f calls, render state (0x1D) %.2f us in %.2f calls\n",
                 g_ns_game[0].load() / d / 1000.0, g_n_game[0].load() / d, g_ns_game[1].load() / d / 1000.0, g_n_game[1].load() / d);
+        fprintf(stderr, "[resolve] native: the same done here, per draw: material %.2f us in %.2f calls, render state %.2f us in %.2f calls\n",
+                g_ns_game[2].load() / d / 1000.0, g_n_game[2].load() / d, g_ns_game[3].load() / d / 1000.0, g_n_game[3].load() / d);
         std::string u;
         {
             std::lock_guard<std::mutex> lk(g_unknown_mu);
@@ -486,8 +488,9 @@ extern "C" void hdfury_resolve_output(uint32_t begin, uint32_t end)
 extern "C" void hdfury_resolve_game_ns(int op, uint64_t ns)
 {
     if (mode() != 3) return;
-    g_ns_game[op == 0x1D] += ns;
-    g_n_game[op == 0x1D]++;
+    const int i = ((op & 0xFF) == 0x1D) + ((op & 0x100) ? 2 : 0);
+    g_ns_game[i] += ns;
+    g_n_game[i]++;
 }
 /* live_rcs.cpp, at opcode 0x30 (native only): the marker that gives the walker the draw's state. */
 extern "C" uint32_t hdfury_resolve_mark(void)
@@ -564,4 +567,297 @@ extern "C" void hdfury_resolve_marker(uint32_t v)
         if (g_taint) g_mt.ends_tainted++;
         if (mdiff(w, g_mreg_end)) g_mt.ends_clean++;
     }
+}
+
+/* ---- the game's material and render-state calls, native ----------------------
+ * What opcodes 0x1C and 0x1D do besides writing commands (notes in
+ * docs/RENDERER.md): select the technique for the pass, keep the effect's
+ * vertex inputs in the render context, copy the fragment program into a ring
+ * with the material's constants patched in, fold the bindings' sampler words
+ * into their texture objects, clear the context's dirty flags. Done here from
+ * the same data, so the calls need not run.
+ *
+ * HDFURY_RESOLVE_CALLS (with HDFURY_RESOLVE=native): unset, native; "game",
+ * the game's calls into the scratch buffer; "check", both: the native version
+ * dry (on a copy of the render context, the program into a host buffer),
+ * then the game's, and the two compared. */
+extern "C" uint32_t sys_memory_host_allocate(uint32_t size);
+namespace {
+uint32_t calls_mode()   /* 0 native, 1 game, 2 check */
+{
+    static const uint32_t m = [] {
+        const char* e = getenv("HDFURY_RESOLVE_CALLS");
+        const uint32_t v = e && !strcmp(e, "game") ? 1 : e && !strcmp(e, "check") ? 2 : 0;
+        if (mode() == 3) fprintf(stderr, "[resolve] the game's material and render-state calls: %s\n", v == 0 ? "native" : v == 1 ? "the game's" : "both, compared");
+        return v;
+    }();
+    return m;
+}
+void wr32(uint32_t ea, uint32_t v) { uint8_t* p = vm_base + ea; p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+/* The technique of the material for the pass (Rc+0xD0, +0xD4): the one whose
+ * two key words (+0, +4) sum as the pass's do; the last hit (Rc+0xE4) first.
+ * ~0u if none. */
+uint32_t select_technique(uint32_t Rc, uint32_t mat, bool dry, uint32_t* hint_out)
+{
+    const uint32_t list = rd32(mat + 0xC), n = rd32(list), arr = rd32(list + 4);
+    const uint32_t want = rd32(Rc + 0xD0) + rd32(Rc + 0xD4), hint = rd32(Rc + 0xE4);
+    auto key = [&](uint32_t j) { return rd32(arr + 64 * j) + rd32(arr + 64 * j + 4); };
+    *hint_out = hint;
+    if (hint < n && key(hint) == want) return hint;
+    for (uint32_t j = 0; j < n; j++)
+        if (key(j) == want) { *hint_out = j; if (!dry) wr32(Rc + 0xE4, j); return j; }
+    return ~0u;
+}
+
+/* A bump allocation from the ring whose descriptor is at D (its first word
+ * the next free address), as atomic as the game's own. */
+uint32_t ring_alloc(uint32_t D, uint32_t size, uint32_t align)
+{
+    uint64_t* p = (uint64_t*)(vm_base + D);
+    uint64_t old = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint64_t be;   /* guest order: the first word is the high one */
+        memcpy(&be, &old, 8);
+        const uint8_t* b = (const uint8_t*)&old;
+        const uint32_t cur = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+        const uint32_t at = (cur + align - 1) & ~(align - 1), next = at + size;
+        uint64_t nw = old;
+        uint8_t* q = (uint8_t*)&nw;
+        q[0] = (uint8_t)(next >> 24); q[1] = (uint8_t)(next >> 16); q[2] = (uint8_t)(next >> 8); q[3] = (uint8_t)next;
+        if (__atomic_compare_exchange_n(p, &old, nw, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return at;
+    }
+}
+
+/* A texture object with its binding's sampler word s folded in (the binding
+ * entry's word +4 bit 0 set: the object takes its addressing from it): wrap S/T/R are
+ * s's 3-bit fields + 1, max anisotropy bits 9..11 (with an on flag), gamma
+ * bits 13..16 -- except for format 0x1A.. with the default remap and no
+ * signed channels, which keeps gamma 0. Words 2 and 3, or nothing. */
+bool texture_fold(uint32_t entry, uint32_t obj, uint32_t s, uint32_t* w2, uint32_t* w3)
+{
+    if (!(rd32(entry + 4) & 1u)) return false;
+    uint32_t a = rd32(obj + 8), c0 = rd32(obj + 0xC);
+    a = (a & ~0xFu) | ((s & 7u) + 1);
+    a = (a & ~0xF00u) | ((s >> 3 & 7u) + 1) << 8;
+    a = (a & ~0xF0000u) | ((s >> 6 & 7u) + 1) << 16;
+    const uint32_t aniso = s >> 9 & 7u;
+    c0 = (c0 & ~0x70u) | aniso << 4;
+    a = (a & ~0x20u) | (aniso ? 0x20u : 0u);
+    const bool plain = (rd32(obj + 0x10) & 0x1FFFFu) == 0xAAE4u && (rd32(obj + 4) >> 8 & 0x1Fu) == 0x1Au && (rd32(obj + 0x14) >> 28) == 0;
+    a = (a & ~0xF00000u) | (plain ? 0u : (s >> 13 & 0xFu) << 20);
+    *w2 = a; *w3 = c0;
+    return true;
+}
+
+struct Dry {   /* check mode: what the native version would have done */
+    std::vector<uint8_t> fp;                       /* the patched program */
+    uint32_t fp_size = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> obj; /* texture object word address, value */
+    std::vector<uint32_t> disabled;                 /* input slots */
+    bool fp_made = false, disables = false;
+};
+thread_local uint32_t t_rc_copy;   /* check mode: a guest copy of the render context */
+
+/* Opcode 0x1C, natively. false: not handled (the caller runs the game's). */
+bool material_call(uint32_t Rc, uint32_t toc, Dry* dry)
+{
+    const uint32_t c = rd32(Rc + 4);
+    if (!(c & 0x1D0000u)) return true;
+    const uint32_t table = rd32(Rc + 0xC4), index = rd32(Rc + 0xCC);
+    if (!ok_ea(table, 4 * (index + 1))) return false;
+    const uint32_t mat = rd32(table + 4 * index);
+    if (!ok_ea(mat, 0x40) || !ok_ea(rd32(mat + 0xC), 8)) return false;
+    if (!(c & 0x800u)) return false;   /* the program patched in place: not native yet */
+    uint32_t mask = (c & 0x40000u) ? 3u : 0u;
+    if (c & 0x180000u) mask |= 0xCu;
+    uint32_t tech = rd32(Rc + 0xE0), hint = 0;
+    if (c & 0x10000u) {
+        tech = select_technique(Rc, mat, dry != nullptr, &hint);
+        if (tech == ~0u) return false;
+        mask = 15;
+    }
+    const uint32_t T = rd32(rd32(mat + 0xC) + 4) + 64 * tech;
+    if (!ok_ea(T, 64)) return false;
+    const uint32_t F = rd32(T + 0x14), E = rd32(T + 0x10);
+    if (!ok_ea(E, 0x18) || !ok_ea(F, 0x18)) return false;
+    const uint32_t H = F + rd16(F + 0x16);
+    if (!ok_ea(toc - 0x38EC, 4) || !ok_ea(rd32(toc - 0x38EC), 4)) return false;
+    const uint32_t local = rd32(rd32(toc - 0x38EC));   /* the local memory base the program offset is from */
+    const uint32_t list = rd32(T + 0x28), nv = rd32(T + 8), nf = rd32(T + 0xC);
+    const uint32_t palette = rd32(Rc + 0xD8), params = rd32(mat + 0x34);
+    if (nv + nf > 512 || (nv + nf && !ok_ea(list, 4 * (nv + nf)))) return false;
+    const uint32_t size = (rd32(H) + 63) & ~63u, code = H + rd32(H + 0x10);
+    if ((mask & 4u) && (!size || size > 0x8000 || !ok_ea(code, size))) return false;
+    const uint32_t R = dry ? t_rc_copy : Rc;   /* where the context's bookkeeping goes */
+
+    if (c & 0x10000u) wr32(R + 0xE0, tech);
+    if (dry && (c & 0x10000u)) wr32(R + 0xE4, hint);
+    /* a new effect: its vertex inputs into the context, the other slots off */
+    if (rd32(T + 0x20) != rd32(Rc + 0xEC)) {
+        const uint32_t n = rd16(E + 0xA), pairs = E + rd16(E + 0x10);
+        for (uint32_t k = 0; k < 16; k++) wr32(R + 0xF0 + 4 * k, 0);
+        uint32_t used = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t id = rd32(pairs + 8 * k), slot = rd32(pairs + 8 * k + 4);
+            if (slot < 16) { wr32(R + 0xF0 + 4 * slot, id); used |= 1u << slot; }
+        }
+        for (uint32_t k = 0; k < 16; k++)
+            if (!(used >> k & 1u)) {
+                if (dry) dry->disabled.push_back(k);
+                else {
+                    bool found = false;
+                    for (auto& [m, v] : t_cap) if (m == 0x1740 + 4 * k) { v = 2; found = true; }
+                    if (!found) t_cap.push_back({ 0x1740 + 4 * k, 2 });
+                }
+            }
+        if (dry) dry->disables = true;
+        wr32(R + 0xEC, rd32(T + 0x20));
+        wr32(R + 0x130, n);
+        if (!dry) t_vp_loaded = true;
+    }
+    /* the fragment program, and the fragment bindings' sampler words */
+    if (mask & 4u) {
+        std::vector<uint8_t> host;
+        uint8_t* buf;
+        uint32_t dst = 0;
+        if (dry) { dry->fp.assign(vm_base + code, vm_base + code + size); buf = dry->fp.data(); dry->fp_size = size; dry->fp_made = true; }
+        else {
+            dst = ring_alloc(rd32(Rc + 0xE8), size, 64);
+            memcpy(vm_base + dst, vm_base + code, size);
+            buf = vm_base + dst;
+        }
+        const uint32_t descs = F + rd16(F + 0x12);
+        for (uint32_t i = nv; i < nv + nf; i++) {
+            const uint16_t a = rd16(list + 4 * i), b = rd16(list + 4 * i + 2);
+            const uint32_t entry = ((a & 0xC000u) == 0xC000u ? palette : params) + 32u * (a & 0x3FFFu);
+            if (b & 0x8000u) {   /* a texture */
+                const uint32_t obj = rd32(entry + 0x1C);
+                uint32_t w2, w3;
+                if (ok_ea(obj, 44) && texture_fold(entry, obj, rd32(entry + 0xC), &w2, &w3)) {
+                    if (dry) { dry->obj.push_back({ obj + 8, w2 }); dry->obj.push_back({ obj + 0xC, w3 }); }
+                    else { wr32(obj + 8, w2); wr32(obj + 0xC, w3); }
+                }
+                continue;
+            }
+            /* constants: each vec4 has a patch id (0xFFFF: none); an id lists
+             * the program's instruction slots that take it, halves swapped */
+            const uint32_t count = rd32(entry + 0x1C), data = rd32(entry + 0x18);
+            if (!count) continue;
+            const uint32_t ids = F + rd16(descs + 12u * (b & 0x7FFFu) + 0xA);
+            for (uint32_t j = 0; j < count; j++) {
+                const uint32_t id = rd16(ids + 2 * j);
+                if (id == 0xFFFFu) continue;
+                const uint32_t slots = H + rd32(H + 24 + 4 * id), ns = rd16(slots);
+                for (uint32_t q = 1; q <= ns; q++) {
+                    const uint32_t at = 16u * rd16(slots + 2 * q);
+                    if (at + 16 > size) return false;   /* (nothing written yet that matters: the copy is ours) */
+                    for (int w = 0; w < 4; w++) {
+                        const uint32_t v = rd32(data + 16 * j + 4 * w), sw = v << 16 | v >> 16;
+                        buf[at + 4 * w] = (uint8_t)(sw >> 24); buf[at + 4 * w + 1] = (uint8_t)(sw >> 16);
+                        buf[at + 4 * w + 2] = (uint8_t)(sw >> 8); buf[at + 4 * w + 3] = (uint8_t)sw;
+                    }
+                }
+            }
+        }
+        if (!dry) {
+            const uint32_t fpv = (dst - local) | 1u;
+            bool found = false;
+            for (auto& [m, v] : t_cap) if (m == 0x08E4) { v = fpv; found = true; }
+            if (!found) t_cap.push_back({ 0x08E4, fpv });
+        }
+    }
+    wr32(R + 4, rd32(Rc + 4) & 0xFFE2FFFFu);
+    return true;
+}
+
+/* ---- check mode ---- */
+struct CTally { unsigned long long calls = 0, declined = 0, rc_bad = 0, fp = 0, fp_bad = 0, obj = 0, obj_bad = 0, dis = 0, dis_bad = 0; };
+CTally g_ct;
+std::mutex g_ct_mu;
+thread_local Dry t_dry;
+thread_local bool t_dry_ok;
+}  // namespace
+
+/* live_rcs.cpp, opcode 0x1C or 0x1D before a draw (native only): 1 if done
+ * here, 0 if the game's call is to run (redirected). */
+extern "C" int hdfury_resolve_call(int op, uint32_t Rc, uint32_t toc)
+{
+    const uint32_t m = calls_mode();
+    if (m == 1) return 0;
+    if (op == 0x1D) {   /* its render state is resolved already (hdfury_resolve_rs): the dirty bit */
+        if (m == 2) return 0;
+        const uint32_t c = rd32(Rc + 4);
+        if (c & 0x20000u) wr32(Rc + 4, c & ~0x20000u);
+        return 1;
+    }
+    if (m == 0) return material_call(Rc, toc, nullptr) ? 1 : 0;
+    /* check: the native version dry first, on a copy of the context */
+    if (!t_rc_copy) t_rc_copy = sys_memory_host_allocate(0x200);
+    memcpy(vm_base + t_rc_copy, vm_base + Rc, 0x160);
+    t_dry = Dry{};
+    t_dry_ok = material_call(Rc, toc, &t_dry);
+    return 0;
+}
+/* ... and, in check mode, after the game's call: compare. */
+extern "C" void hdfury_resolve_call_after(int op, uint32_t Rc, uint32_t toc, uint32_t out_begin, uint32_t out_end)
+{
+    if (calls_mode() != 2 || op != 0x1C) return;
+    std::lock_guard<std::mutex> lk(g_ct_mu);
+    g_ct.calls++;
+    if (!t_dry_ok) { g_ct.declined++; return; }
+    static int logs;
+    for (uint32_t o = 4; o < 0x160; o += 4) {
+        if (o == 0x154) continue;
+        if (rd32(t_rc_copy + o) != rd32(Rc + o)) {
+            g_ct.rc_bad++;
+            if (logs++ < 8) fprintf(stderr, "[resolve] check: context +0x%X native %08X, game %08X\n", o, rd32(t_rc_copy + o), rd32(Rc + o));
+            break;
+        }
+    }
+    /* the game's output: its program address and the inputs it disabled */
+    uint32_t fpv = 0;
+    std::vector<uint32_t> dis;
+    for (uint32_t pc = out_begin; pc < out_end;) {
+        const uint32_t h = rd32(pc), count = h >> 18 & 0x7FFu, method = h & 0xFFFCu;
+        if (h & 0xA0000003u) break;
+        for (uint32_t k = 0; k < count; k++) {
+            const uint32_t mm = (h & 0x40000000u) ? method : method + 4 * k, v = rd32(pc + 4 + 4 * k);
+            if (mm == 0x08E4) fpv = v;
+            if (mm >= 0x1740 && mm < 0x1780 && v == 2) dis.push_back((mm - 0x1740) / 4);
+        }
+        pc += 4 + 4 * count;
+    }
+    if (t_dry.fp_made) {
+        g_ct.fp++;
+        const uint32_t local = rd32(rd32(toc - 0x38EC));
+        const uint32_t ea = local + (fpv & ~3u);
+        if (!fpv || memcmp(vm_base + ea, t_dry.fp.data(), t_dry.fp_size)) {
+            g_ct.fp_bad++;
+            if (logs++ < 8) {
+                uint32_t at = 0;
+                if (fpv) while (at < t_dry.fp_size && vm_base[ea + at] == t_dry.fp[at]) at++;
+                fprintf(stderr, "[resolve] check: fragment program (0x8E4 %08X) differs at byte %u of %u\n", fpv, at, t_dry.fp_size);
+            }
+        }
+    }
+    for (size_t i = 0; i < t_dry.obj.size(); i++) {
+        const auto& [ea, v] = t_dry.obj[i];
+        bool later = false;   /* an object bound twice: the last binding's sampler wins */
+        for (size_t j = i + 1; j < t_dry.obj.size() && !later; j++) later = t_dry.obj[j].first == ea;
+        if (later) continue;
+        g_ct.obj++;
+        if (rd32(ea) != v) {
+            g_ct.obj_bad++;
+            if (logs++ < 8) fprintf(stderr, "[resolve] check: texture object word %08X native %08X, game %08X\n", ea, v, rd32(ea));
+        }
+    }
+    if (t_dry.disables) {
+        g_ct.dis++;
+        if (dis != t_dry.disabled) g_ct.dis_bad++;
+    }
+    if (due())
+        fprintf(stderr, "[resolve] check: %llu material calls (%llu not native); context differs %llu; programs %llu, %llu differ; "
+                "texture object words %llu, %llu differ; input disables %llu, %llu differ\n",
+                g_ct.calls, g_ct.declined, g_ct.rc_bad, g_ct.fp, g_ct.fp_bad, g_ct.obj, g_ct.obj_bad, g_ct.dis, g_ct.dis_bad);
 }
