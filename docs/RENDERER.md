@@ -1,0 +1,68 @@
+# The native renderer
+
+The goal (see the project memory "product goals"): the game logic stays the
+original (recompiled) code, and rendering moves to a purpose-built native
+renderer fed from the game's own submissions -- meshes, materials and passes
+known at the source -- instead of translating the RSX command stream. The
+emulated path stays as the fallback and the reference: native pieces replace
+it one at a time and are compared against it in the same frame.
+
+## How the game renders (what is known)
+
+Source paths kept in the executable's assert strings name the renderer:
+`System/Render/RenderManager.cpp`, `SortRoot.cpp`, `BlockList.h`,
+`LiveHookObj.h`, `ParticleRenderer.h`, `Model.cpp`, `Pen.cpp`, `Font.cpp`,
+`Billboard.cpp`, `LensFlare.cpp`, `EngineTrail/TrailEffectManager.cpp`, and a
+family of scene importers that build the world from data: `World_Importer`,
+`Mesh_Importer.ps3`, `Transform_`, `AnimTransform_`, `Lod_`, `Section_`,
+`TrackData_`, `Skycube_`, `CloudCube_`, `CloudGroup_`, `Shadow_`, `Texture_`,
+`ParticleSystem_`, `Lensflare_`, `Airbrake_`, `EngineFire_`, `EngineFlare_`,
+`Ship*_` (muzzle, cannon flash, collision effects, wingtip vortices, absorb
+node), `SpeedupPad_`, `WeaponPad_`, `Quake_`, lights (`AmbientLight_`,
+`DirectionalLight_`), cameras, sounds. So the world is a typed node graph
+loaded at level start; a native renderer can take its meshes, textures and
+materials once, at load.
+
+Per frame the renderer sorts what is visible (SortRoot / BlockList) into
+**render command streams** (RCS: scripts of renderer calls -- material
+select, matrix-palette entries, lights, emit material state, draw an Edge
+segment; docs/SPU_JOBS.md) and draws Edge geometry, plus a few direct draw
+paths.
+
+## Frame map (HDFURY_FRAMEMAP=1, game/frame_map.cpp)
+
+A race on the laptop (2026-12-11), per frame at ~60 fps:
+
+| source | per frame | |
+|---|---|---|
+| Edge geometry through RCS streams | ~240 | site 0x532820 (pass fn 0x532470): ~8 streams, 140-300 draws; 0x534ADC and 0x53A63C: ~4-7 streams, 30-45 draws each; 0x53C584: 1 stream, 20-30 draws; 0x538724, 0x5368FC: state only |
+| Edge geometry, builder called from the PPU | ~135 | |
+| indexed draws, not Edge (0x461238) | ~106 | from 0x3A66A0 (42), 0x4514B0 (64) |
+| draw arrays (0x4613D0) | ~47 | from 0x336724 (20), 0x3D49C (14), 0x353818/0x353884/0x3595DC (4 each) |
+| begin/end draws (0x461124, 0x46119C) | 4 | from 0x39C7xx-0x39D3xx |
+| total game draw calls | ~530 | -> ~740 RSX draws (Edge segments split into pieces) |
+| set fragment program (0x460D38) | ~485 | from 0x3A7B64 (per-material setup 0x3A74C8) and 0x451618 |
+
+Those five functions (0x460D38, 0x461124, 0x46119C, 0x461238, 0x4613D0) are
+the only places in the executable that write RSX draw methods (BEGIN_END,
+DRAW_ARRAYS, DRAW_INDEX_ARRAY) besides the Edge path, found by their method
+constants. Edge is ~70% of the draw calls (the world and the ships).
+
+Materials: (material table R+0xC4, index R+0xCC) at RCS Edge draws counts
+~370-425 over a race and keeps growing, so it identifies material instances,
+not shaders. 1,264+ distinct Edge segments per race. The SPIR-V cache holds
+555 programs (vertex and fragment, with render-state variants, over every run
+so far): an upper bound on shaders.
+
+## Next
+
+- Which pass each RCS site is (its render targets and views): join the
+  submission to the draw engine's target when the walker reaches it.
+- What the non-Edge sources are (particles, trails, HUD/fonts, sky): their
+  functions against the subsystems above.
+- The material system: what a material record holds (shaders, textures,
+  state) and how many distinct shaders the game has.
+- The handover: the RCS interpreter records a native draw list and writes one
+  marker into the segment; the walker hands the marker to the native
+  renderer, which draws into the same Vulkan targets at that point of the
+  frame.

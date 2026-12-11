@@ -437,9 +437,11 @@ void hdfury_edge_submit_check(uint32_t hole, const uint32_t* w, unsigned n, cons
     if (words && tsame) g_v_same++;
 }
 
+extern "C" void hdfury_framemap_edge_call(void);   /* frame_map.cpp */
 void (func_003A6880)(ppu_context* ctx)
 {
     g_calls.fetch_add(1, std::memory_order_relaxed);
+    hdfury_framemap_edge_call();
     if (capture_call(ctx)) return;
     if (g_mode < 0) {
         const char* e = getenv("HDFURY_EDGE_SUBMIT");

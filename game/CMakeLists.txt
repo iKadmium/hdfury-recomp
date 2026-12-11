@@ -305,6 +305,7 @@ add_executable(hdfury
     ms_dsp_native.cpp
     ms_mixer_native.cpp
     frame_timeline.cpp
+    frame_map.cpp
     linux_sampler.cpp
     jm_trace.cpp
     jm_native.cpp
@@ -357,6 +358,11 @@ set(HDFURY_PPU_OWNED
     005C1500    # LibMP3 feed (mp3_native.cpp)
     005C13C8    # LibMP3 decode_frame (mp3_native.cpp)
     004521C4    # the game's poll-wait for the RSX (frame_timeline.cpp, timing only)
+    00460D38    # set fragment program (frame_map.cpp, counting only)
+    00461124    # the game's draw writers (frame_map.cpp, counting only)
+    0046119C
+    00461238
+    004613D0
 )
 execute_process(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ppu_owned.py"
