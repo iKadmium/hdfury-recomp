@@ -502,6 +502,17 @@ rate beyond the clock's, and none in the walker's time -- injecting (1.5 us,
 55 words a draw) costs what parsing the game's 174 did. That part goes when
 native draws read the resolved state themselves instead of the walker's.
 
+On the Odin it is a win already. A-B-B-A, headless, clocks the same
+(2227/2246 MHz) in all four: 59.3 / 59.3 / 59.4 / 58.5 fps (vsync-held),
+RSX work per frame p50 8.75 / 7.92 / 7.79 / 8.89 ms: about 1 ms a frame
+less, and fewer late frames (11 / 11 / 7 / 15). Parsing the game's words
+costs the ARM walker more than injecting does.
+
+Where injecting's 1.6 us a draw goes (laptop): vertex program 0.36 us,
+constants 0.52, registers 0.69. Most of it is comparing, not writing: per
+draw it compares 45 program words, 9 constants and 61 registers with the
+walker's to write 8 registers, 2 constants and 0.43 programs.
+
 So the native renderer can take an RCS draw's whole state from these
 records: programs and inputs from E, constants and textures from the
 bindings, the fragment program from T, render state from the state record.
