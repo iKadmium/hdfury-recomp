@@ -59,6 +59,8 @@ extern "C" uint32_t hdfury_resolve_current(void);         /* native_resolve.cpp 
 extern "C" void hdfury_resolve_check(uint32_t id);
 extern "C" void hdfury_resolve_marker(uint32_t v);
 extern "C" void hdfury_resolve_apply(uint32_t id);
+extern "C" const rsx_dispatch* hdfury_rcs_state(void);
+extern "C" uint64_t hdfury_rcs_state_gen(int which);
 extern "C" uint8_t g_gcm_method_dirty;
 
 extern "C" int hdfury_native_on(void);
@@ -88,6 +90,14 @@ std::atomic<uint32_t> g_rec_next{1};
 constexpr uint32_t kMarkerTag = 0x4E000000u;   /* 'N' */
 bool g_vp_dirty = true;   /* the active vertex program changed since its identity was taken */
 bool g_vc_dirty = true;   /* transform constants written since the native VPConst block was built */
+/* The state the draw being drawn reads: in an RCS stream, the native RCS
+ * state (native_resolve.cpp: the game's data, not the walker's registers;
+ * HDFURY_NATIVE_STATE=0 the walker's, =check both, compared); else null and
+ * the walker's. Its own geometry (vertex arrays, attribute constants) is
+ * always the walker's: the Edge builder's words set it. */
+const rsx_dispatch* g_ns_st;
+const rsx_dispatch* st() { return g_ns_st ? g_ns_st : rsx_draw_engine_state(); }
+int ns_mode() { static const int m = !getenv("HDFURY_NATIVE_STATE") ? 1 : !strcmp(getenv("HDFURY_NATIVE_STATE"), "check") ? 2 : *getenv("HDFURY_NATIVE_STATE") != '0'; return m; }
 void (*g_prev_mobs)(uint32_t, uint32_t, uint32_t);
 uint32_t g_armed;   /* record for the next draw (walker thread) */
 void native_close();
@@ -796,18 +806,28 @@ NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool g
  * written program words (the method observer flags it). */
 
 uint64_t g_vp_hash;
+uint64_t vp_hash(const rsx_dispatch* w);
 uint64_t active_vp()
 {
+    if (g_ns_st) {   /* the native state's: recomputed when it says its program may have changed */
+        static uint64_t gen = ~0ull, h;
+        const uint64_t g = hdfury_rcs_state_gen(0);
+        if (g != gen) { gen = g; h = vp_hash(g_ns_st); }
+        return h;
+    }
     if (!g_vp_dirty) return g_vp_hash;
     g_vp_dirty = false;
-    const rsx_dispatch* w = rsx_draw_engine_state();
+    return g_vp_hash = vp_hash(rsx_draw_engine_state());
+}
+uint64_t vp_hash(const rsx_dispatch* w)
+{
     const uint32_t start = rsx_dsp_vp_start(w);
     uint64_t h = 1469598103934665603ull ^ start;
     if (start < RSX_DSP_VP_INSTR) {
         const uint32_t n = rsx_vp_program_size_instrs((const uint8_t*)(w->vp + start * 4), (RSX_DSP_VP_INSTR - start) * 16u);
         for (uint32_t i = 0; i < n * 4; i++) h = (h ^ w->vp[start * 4 + i]) * 1099511628211ull;
     }
-    return g_vp_hash = h;
+    return h;
 }
 
 struct Variant { uint64_t vp, rs; NPipe np; uint32_t tex_used; rsx_vertex_layout_plan layout; uint32_t term; };
@@ -1720,7 +1740,8 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
 
     TICK(0);
     /* textures, as the engine would bind them */
-    const rsx_dispatch* w = rsx_draw_engine_state();
+    const rsx_dispatch* w = rsx_draw_engine_state();   /* the geometry's */
+    const rsx_dispatch* ts = st();                     /* the material's */
     if (!g_default_sampler) { rsx_be_sampler_desc z{}; g_default_sampler = rsx_vk_native_sampler(&z); }
     VkImageView views[16]; VkSampler samps[16];
     /* A unit whose registers (its 8-word block and control3) are what they
@@ -1738,8 +1759,8 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
         samps[u] = g_default_sampler;
         if (!(v.tex_used >> u & 1u)) continue;
         uint32_t key[9];
-        for (uint32_t i = 0; i < 8; i++) key[i] = rsx_dsp_reg(w, 0x1A00u + 32u * u + 4u * i);
-        key[8] = rsx_dsp_reg(w, 0x1840u + 4u * u);
+        for (uint32_t i = 0; i < 8; i++) key[i] = rsx_dsp_reg(ts, 0x1A00u + 32u * u + 4u * i);
+        key[8] = rsx_dsp_reg(ts, 0x1840u + 4u * u);
         TexMemo& tm = memo[u];
         if (tm.ok && tm.frame == frame && tm.cube == cube && !memcmp(tm.key, key, sizeof key)) {
             views[u] = tm.view; samps[u] = tm.samp;
@@ -1747,7 +1768,7 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
         }
         tm.ok = false;
         rsx_dsp_texture t;
-        rsx_dsp_get_texture(w, u, &t);
+        rsx_dsp_get_texture(ts, u, &t);
         if (!t.enabled) continue;
         static const bool eng_tex = getenv("HDFURY_NATIVE_ENGTEX") != nullptr;   /* diagnostics: every unit through the engine */
         const long long hnd = eng_tex ? -1 : native_texture(t);
@@ -1756,7 +1777,7 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
         if (VkImageView iv = rsx_vk_native_texture_view((uint32_t)hnd, cube)) {
             views[u] = iv;
             rsx_be_sampler_desc sd;
-            rsx_draw_engine_sampler(u, &sd);
+            rsx_draw_engine_sampler_of(&t, &sd);
             samps[u] = rsx_vk_native_sampler(&sd);
         }
         if (!views[u] || !samps[u]) { g_wd_tex++; return 0; }
@@ -1788,16 +1809,22 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
     uint32_t fpn = 0;
     uint64_t vo, fo;
     static const bool no_reuse = getenv("HDFURY_NATIVE_NOREUSE") != nullptr;   /* diagnostics: rebuild VPConst every draw */
-    const bool rebuild = no_reuse || g_vc_dirty || last_vp_off == ~0ull || g_ring.lap != last_lap || memcmp(d->xf, last_xf, sizeof last_xf) != 0;
+    /* built from the native state: rebuilt when it says its constants may have changed, or on a change of source */
+    static const rsx_dispatch* last_src;
+    static uint64_t last_cgen = ~0ull;
+    const uint64_t cgen = g_ns_st ? hdfury_rcs_state_gen(1) : 0;
+    const bool src_moved = g_ns_st != last_src || (g_ns_st && cgen != last_cgen);
+    const bool rebuild = no_reuse || g_vc_dirty || src_moved || last_vp_off == ~0ull || g_ring.lap != last_lap || memcmp(d->xf, last_xf, sizeof last_xf) != 0;
     if (rebuild) {
         if (!ring_alloc(RSX_ENGINE_VP_CB_BYTES, kUboAlign, &vo)) { g_wd_const++; return 0; }
-        if (rsx_draw_engine_constants(d->xf, d->rs, g_ring.p + vo, fpb, kFpRange, &fpn) != 0) { g_wd_const++; last_vp_off = ~0ull; return 0; }
+        if (rsx_draw_engine_constants_of(st(), d->xf, d->rs, g_ring.p + vo, fpb, kFpRange, &fpn) != 0) { g_wd_const++; last_vp_off = ~0ull; return 0; }
         g_vc_dirty = false;
+        last_src = g_ns_st; last_cgen = cgen;
         memcpy(last_xf, d->xf, sizeof last_xf);
         last_vp_off = vo; last_lap = g_ring.lap;
     } else {
         vo = last_vp_off;
-        if (rsx_draw_engine_constants(d->xf, d->rs, nullptr, fpb, kFpRange, &fpn) != 0) { g_wd_const++; return 0; }
+        if (rsx_draw_engine_constants_of(st(), d->xf, d->rs, nullptr, fpb, kFpRange, &fpn) != 0) { g_wd_const++; return 0; }
     }
     if (!ring_alloc(fpn, kUboAlign, &fo)) { g_wd_const++; return 0; }
     memcpy(g_ring.p + fo, fpb, fpn);
@@ -1957,7 +1984,7 @@ int late_draw(const rsx_engine_late_draw* l)
 }
 
 /* Transform constant i, as the walker holds it (f32 bit patterns). */
-const float* vc(int i) { return (const float*)rsx_draw_engine_state()->constants[i]; }
+const float* vc(int i) { return (const float*)st()->constants[i]; }
 
 #include "scene_aa.inc"
 
@@ -1990,6 +2017,65 @@ void res_log(const rsx_engine_native_draw* d)
 /* HDFURY_NATIVE_REST=1: the draws left to the engine, every 10 s, per frame:
  * by target, topology, blending, vertex program and the sampled units'
  * kinds (T a texture, R a render target). */
+/* A draw's register-borne fields (rsx_draw_engine.c fills them from the
+ * walker's registers) from the native state instead: render state, stencil
+ * reference, depth bounds, blend colour. The rest (targets, viewport,
+ * scissor, polygon offset) is the walker's as it was. */
+void of_state(const rsx_dispatch* s, const rsx_engine_native_draw& d, rsx_engine_native_draw& o, rsx_be_render_state& rs)
+{
+    o = d;
+    rsx_draw_engine_decode_render_state(s, &rs);
+    if (d.sf->color_target == 0) rs.color_mask = 0;
+    o.rs = &rs;
+    o.stencil_ref = rsx_dsp_reg(s, 0x0334) & 0xFFu;
+    const uint32_t lo = rsx_dsp_reg(s, 0x0384), hi = rsx_dsp_reg(s, 0x0388);
+    memcpy(&o.depth_bounds[0], &lo, 4);
+    memcpy(&o.depth_bounds[1], &hi, 4);
+    const uint32_t c = rsx_dsp_reg(s, 0x031C), c2 = rsx_dsp_reg(s, 0x037C);
+    float* k = o.blend_color;
+    if (rs.rt_fp16) {
+        k[0] = (float)(c & 0xFFFFu) / 65535.0f;  k[1] = (float)(c >> 16) / 65535.0f;
+        k[2] = (float)(c2 & 0xFFFFu) / 65535.0f; k[3] = (float)(c2 >> 16) / 65535.0f;
+    } else {
+        k[0] = (float)((c >> 16) & 0xFFu) / 255.0f; k[1] = (float)((c >> 8) & 0xFFu) / 255.0f;
+        k[2] = (float)(c & 0xFFu) / 255.0f;         k[3] = (float)(c >> 24) / 255.0f;
+    }
+}
+/* HDFURY_NATIVE_STATE=check: what a native draw takes from the native state
+ * against the same from the walker (equal while the walker is still given
+ * the state): render state and fields, the vertex program's identity, the
+ * constant blocks, the texture units' registers. */
+struct SCheck { unsigned long long draws = 0, rs = 0, fields = 0, vp = 0, vpc = 0, fpc = 0, tex = 0; } g_sck;
+void state_check(const rsx_engine_native_draw& w, const rsx_engine_native_draw& n)
+{
+    g_sck.draws++;
+    const rsx_dispatch* wk = rsx_draw_engine_state();
+    if (rsx_draw_engine_hash_render_state(w.rs, 1) != rsx_draw_engine_hash_render_state(n.rs, 1)) g_sck.rs++;
+    if (w.stencil_ref != n.stencil_ref || memcmp(w.depth_bounds, n.depth_bounds, sizeof w.depth_bounds) || memcmp(w.blend_color, n.blend_color, sizeof w.blend_color)) g_sck.fields++;
+    if (vp_hash(wk) != active_vp()) g_sck.vp++;
+    static uint8_t a[RSX_ENGINE_VP_CB_BYTES], b[RSX_ENGINE_VP_CB_BYTES], fa[4096], fb[4096];
+    uint32_t na = 0, nb = 0;
+    const int ea = rsx_draw_engine_constants(w.xf, w.rs, a, fa, sizeof fa, &na);
+    const int eb = rsx_draw_engine_constants_of(g_ns_st, n.xf, n.rs, b, fb, sizeof fb, &nb);
+    if (ea != eb) { g_sck.vpc++; g_sck.fpc++; }
+    else if (!ea) {
+        if (memcmp(a, b, RSX_DSP_NUM_CONSTANTS * 16u)) g_sck.vpc++;
+        if (na != nb || memcmp(fa, fb, na)) g_sck.fpc++;
+    }
+    for (uint32_t u = 0; u < 16; u++) {
+        bool same = rsx_dsp_reg(wk, 0x1840u + 4u * u) == rsx_dsp_reg(g_ns_st, 0x1840u + 4u * u);
+        for (uint32_t i = 0; i < 8 && same; i++) same = rsx_dsp_reg(wk, 0x1A00u + 32u * u + 4u * i) == rsx_dsp_reg(g_ns_st, 0x1A00u + 32u * u + 4u * i);
+        if (!same) { g_sck.tex++; break; }
+    }
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (std::chrono::steady_clock::now() >= next) {
+        next += std::chrono::seconds(10);
+        fprintf(stderr, "[native] state check: %llu draws from the native state; differ from the walker's: render state %llu, "
+                "fields %llu, vertex program %llu, transform constants %llu, fragment constants %llu, textures %llu\n",
+                g_sck.draws, g_sck.rs, g_sck.fields, g_sck.vp, g_sck.vpc, g_sck.fpc, g_sck.tex);
+    }
+}
+
 void rest_census(const rsx_engine_native_draw* d, uint32_t id)
 {
     static const bool on = getenv("HDFURY_NATIVE_REST") != nullptr;
@@ -2032,6 +2118,14 @@ int native_draw(const rsx_engine_native_draw* d)
     g_armed = 0;
     take_method_flags();
     hdfury_resolve_check(id ? g_rec[id & (kRecords - 1)].res : 0);
+    g_ns_st = ns_mode() ? hdfury_rcs_state() : nullptr;
+    rsx_engine_native_draw nd;
+    rsx_be_render_state nrs;
+    if (g_ns_st) {
+        of_state(g_ns_st, *d, nd, nrs);
+        if (ns_mode() == 2) state_check(*d, nd);
+        d = &nd;
+    }
     census(d, id != 0);
     res_log(d);
     if (g_mode == 3) return 0;   /* census only */

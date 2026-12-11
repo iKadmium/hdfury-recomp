@@ -426,6 +426,7 @@ void inject(const Resolved& r)
 namespace {
 rsx_dispatch* g_ns;     /* the walker's thread only */
 bool g_ns_on;           /* inside a stream, every draw so far resolved */
+uint64_t g_ns_gen[2];   /* changes when the vertex program [0] or the transform block's inputs [1] may have */
 struct NSTally { unsigned long long streams = 0, draws = 0, broken = 0, checked = 0, clean = 0; uint64_t ns_begin = 0, ns_apply = 0; };
 NSTally g_nst;
 std::map<uint32_t, unsigned long long> g_nsdiff;
@@ -441,6 +442,7 @@ void ns_begin(const rsx_dispatch* w)
     }
     memcpy(g_ns->vp, w->vp, sizeof g_ns->vp);
     memcpy(g_ns->constants, w->constants, sizeof g_ns->constants);
+    g_ns_gen[0]++; g_ns_gen[1]++;
     g_ns_on = true;
     g_nst.streams++;
     g_nst.ns_begin += tick() - t0;
@@ -452,7 +454,16 @@ void ns_apply(const Resolved& r)
         for (uint32_t k = 0; k < c.count && c.reg + k < RSX_DSP_NUM_CONSTANTS; k++) memcpy(g_ns->constants[c.reg + k], &r.values[c.first + 4 * k], 16);
     if (r.vp_code && r.vp_start + r.vp_count <= RSX_DSP_VP_INSTR)
         for (uint32_t i = 0; i < 4 * r.vp_count; i++) g_ns->vp[4 * r.vp_start + i] = rd32(r.vp_code + 4 * i);
-    for (auto& [m, v] : r.regs) g_ns->regs[(m >> 2) & 0x7FF] = v;
+    bool vp = r.vp_code != 0, vc = !r.consts.empty();
+    for (auto& [m, v] : r.regs) {
+        uint32_t& reg = g_ns->regs[(m >> 2) & 0x7FF];
+        if (reg == v) continue;
+        reg = v;
+        if (m == 0x1EA0) vp = true;                    /* the program's start */
+        if (m == 0x1EE0 || m == 0x1FF4) vc = true;     /* in the transform block: point state, outputs */
+    }
+    if (vp) g_ns_gen[0]++;
+    if (vc) g_ns_gen[1]++;
     g_nst.ns_apply += tick() - t0;
 }
 void ns_check()
@@ -473,6 +484,9 @@ void ns_check()
 /* For native draws: the RCS state of the stream the walker is in, or null
  * outside one (or when it cannot be trusted: a draw in it went unresolved). */
 extern "C" const rsx_dispatch* hdfury_rcs_state(void) { return g_ns_on ? g_ns : nullptr; }
+/* Changes whenever its vertex program (which 0) or what the transform
+ * constant block is built from (1) may have. */
+extern "C" uint64_t hdfury_rcs_state_gen(int which) { return g_ns_gen[which & 1]; }
 
 /* native_render.cpp, at a draw's marker (the walker's thread): the draw's
  * state, before the walker reaches the draw. */

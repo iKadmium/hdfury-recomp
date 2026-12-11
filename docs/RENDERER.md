@@ -525,8 +525,15 @@ A. a native RCS state (native_resolve.cpp, hdfury_rcs_state): the walker's
    the streams with record-less draws too, since the resolver's marker does
    not depend on a record. Cost: 0.33 us a stream (28 k streams, 15 draws
    each) and 0.14 us a draw.
-B. native draws read their render state, textures, constants and programs
-   from it instead of the walker (injection still on: pictures comparable).
+B. native draws read their render state (and stencil reference, depth
+   bounds, blend colour), texture units, vertex program identity and both
+   constant blocks from it instead of the walker (native_render.cpp st();
+   patch 0047 gives the engine's constant and sampler helpers a state to
+   read). The geometry stays the walker's (the Edge builder's words set it).
+   Rebuilds follow the state's own change counters rather than the walker's
+   method flags. HDFURY_NATIVE_STATE=check computes each from both: 597 k
+   draws, no difference in any; pictures right, no GPU errors; =0 reads the
+   walker's. Injection still on, so no saving yet.
 C. the walker given the state only at a stream's last draw (what follows the
    stream sees it as before), and on demand when a native draw declines.
 

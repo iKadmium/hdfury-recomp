@@ -1,0 +1,78 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -4935,15 +4935,24 @@
+ {
+     rsx_dsp_texture t;
+     eng_get_texture(unit, &t);
++    rsx_draw_engine_sampler_of(&t, out);
++}
++void rsx_draw_engine_sampler_of(const rsx_dsp_texture* t, rsx_be_sampler_desc* out)
++{
+     memset(out, 0, sizeof *out);
+-    eng_decode_sampler(t.filter, t.wrap, t.control0, out);
+-    out->border = eng_border_class(t.format, t.border_color);
++    eng_decode_sampler(t->filter, t->wrap, t->control0, out);
++    out->border = eng_border_class(t->format, t->border_color);
+ }
+ int rsx_draw_engine_constants(const float xf[8], const rsx_be_render_state* rs, u8* vp_out, u8* fp_out,
+                               u32 fp_cap, u32* fp_bytes)
+ {
++    return rsx_draw_engine_constants_of(&g.rsx, xf, rs, vp_out, fp_out, fp_cap, fp_bytes);
++}
++int rsx_draw_engine_constants_of(const rsx_dispatch* st, const float xf[8], const rsx_be_render_state* rs, u8* vp_out,
++                                 u8* fp_out, u32 fp_cap, u32* fp_bytes)
++{
+     if (vp_out) {
+-        memcpy(vp_out, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
++        memcpy(vp_out, st->constants, RSX_DSP_NUM_CONSTANTS * 16u);
+         memset(vp_out + RSX_DSP_NUM_CONSTANTS * 16u, 0, 3 * 16u);
+         memcpy(vp_out + RSX_DSP_NUM_CONSTANTS * 16u, xf, 8 * sizeof(float));
+         float ps[RSX_VP_POINT_SIZE_ROW_FLOATS];
+@@ -4953,9 +4962,9 @@
+     /* the fragment program, as eng_guest_programs finds it */
+     const u8* fp_uc = NULL;
+     u32 fp_size = 0;
+-    if (rsx_dsp_reg(&g.rsx, 0x08E4)) {
++    if (rsx_dsp_reg(st, 0x08E4)) {
+         u32 fp_loc = 0;
+-        const u32 fp_off = rsx_dsp_fragment_program(&g.rsx, &fp_loc);
++        const u32 fp_off = rsx_dsp_fragment_program(st, &fp_loc);
+         fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, 16);
+         const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
+         if (fp_tiled) fp_uc = eng_fetch_detiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
+@@ -4972,10 +4981,10 @@
+     if (blk.count) memcpy(fp_out, blk.values, blk.count * 16u);
+     else memset(fp_out, 0, 16u);
+     rsx_be_render_state drs;
+-    if (!rs) { rsx_draw_engine_decode_render_state(&g.rsx, &drs); rs = &drs; }
++    if (!rs) { rsx_draw_engine_decode_render_state(st, &drs); rs = &drs; }
+     float* alpha = (float*)(fp_out + nslots * 16u);
+     alpha[0] = rsx_fp_alpha_ref(rs->alpha_ref_raw, rs->alpha_ref_format);
+-    const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
++    const u32 win = rsx_dsp_reg(st, 0x1D88);
+     alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
+     alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
+     alpha[3] = 0.0f;
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -444,6 +444,8 @@
+ const rsx_draw_backend* rsx_draw_engine_backend(void);
+ rsx_be_format rsx_draw_engine_texfmt(rsx_texfmt f);
+ void rsx_draw_engine_sampler(u32 unit, rsx_be_sampler_desc* out);
++/* The same for a texture decoded from a state of the port's own. */
++void rsx_draw_engine_sampler_of(const rsx_dsp_texture* t, rsx_be_sampler_desc* out);
+ int rsx_draw_engine_surface_at(u32 location, u32 offset);
+ /* The engine's own resolution of the texture units in `units` for the
+  * current draw (surface views, depth read as colour, feedback copies, ...),
+@@ -471,6 +473,11 @@
+ #define RSX_ENGINE_VP_CB_BYTES ((512u + 3u) * 16u)
+ int rsx_draw_engine_constants(const float xf[8], const rsx_be_render_state* rs, u8* vp_out, u8* fp_out,
+                               u32 fp_cap, u32* fp_bytes);
++/* The same from a register file, program and constants of the port's own
++ * (`st`, in the walker's layout) rather than the walker's; the point-size
++ * row is still the walker's. */
++int rsx_draw_engine_constants_of(const rsx_dispatch* st, const float xf[8], const rsx_be_render_state* rs, u8* vp_out,
++                                 u8* fp_out, u32 fp_cap, u32* fp_bytes);
+ 
+ /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
+  * "dispatch" (or the backend asked for it by default) and a backend has been
