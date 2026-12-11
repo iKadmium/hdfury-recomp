@@ -241,7 +241,7 @@ variants per identity.
   mode the PPU no longer computes the term (`HDFURY_NATIVE_GPU_TERM=0`
   keeps it); worldcmp keeps the CPU's as the reference: 327 samples, 22 M
   touched pixels, 0.043% differ, at most 2/255 (GPU sqrt/pow at an
-  encoding step). A-B-B-A against the CPU term, desktop: RSX work 9.07 ->
+  encoding step). A-B-B-A against the CPU term, laptop: RSX work 9.07 ->
   8.57 ms, late frames 191 -> 171, game-thread slack 4.24 -> 4.69 ms
   (small next to the run-to-run drift of that sitting). Draws without the
   inputs fall back to the walker's attribute (none in a race).
@@ -257,7 +257,7 @@ sampled draw goes natively into mirrors of its targets while the engine
 draws the real ones. 342 samples, 20.5 M touched pixels: 0.036% differ,
 none by more than 1/255.
 
-Cost, desktop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
+Cost, laptop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
 12.4 ms, native world 11.6 / 11.5 ms. The walker's per-second split is in
 the `world ms/s` report line (textures, constants and recording lead).
 
