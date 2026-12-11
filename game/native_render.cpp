@@ -33,6 +33,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <string>
 #include <mutex>
 #include <unordered_map>
 #include <thread>
@@ -61,9 +62,14 @@ uint16_t rd16(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint16_t)(
 int g_mode = -1;   /* 0 off, 1 shadow */
 
 /* ---- records: a job's identity, filed by the Edge builder ---------------- */
-struct Record { uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant, term_slot; };
+struct Record {
+    uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant, term_slot;
+    /* the light term's inputs, as the CPU path takes them at submission (lit: present) */
+    bool lit; uint32_t edge_ea, edge_stride, edge_nv, light_ea, light_n; bool world; float sc[3], of[3], M[12];
+};
 constexpr uint32_t kRecords = 1u << 16;
 Record g_rec[kRecords];
+bool gpu_term_on() { static const bool on = !(getenv("HDFURY_NATIVE_GPU_TERM") && *getenv("HDFURY_NATIVE_GPU_TERM") == '0'); return on; }
 std::atomic<uint32_t> g_rec_next{1};
 
 /* ---- the marker, seen by the walker -------------------------------------- */
@@ -486,6 +492,7 @@ struct NPipe {
     uint32_t cube = 0;      /* TextureCube units (the backend's rule: these need the split layout) */
     int term_s = -1;        /* the light term's input location (binding 1), -1 if the program has none */
     bool dbounds = false;   /* depth bounds is a dynamic state of this pipeline */
+    bool gpu_term = false;  /* the light term computed in the vertex shader (binding 1: Edge's records) */
 };
 struct NVk {
     bool ready = false;
@@ -524,23 +531,25 @@ bool nvk_init(const rsx_vk_native_ctx* c)
      * textures, each draw's constants at their own ring offsets */
     const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     {   /* textures as an array */
-        VkDescriptorSetLayoutBinding b[4] = {
+        VkDescriptorSetLayoutBinding b[5] = {
             { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr },
             { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr },
             { 16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-            { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr } };
+            { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr } };   /* the light block */
         VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        li.bindingCount = 4; li.pBindings = b;
+        li.bindingCount = 5; li.pBindings = b;
         if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_nvk.set_array) != VK_SUCCESS) return false;
     }
     {   /* a binding per texture unit */
-        VkDescriptorSetLayoutBinding b[3 + 16];
+        VkDescriptorSetLayoutBinding b[4 + 16];
         b[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr };
         b[1] = { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, nullptr };
         b[2] = { 48, VK_DESCRIPTOR_TYPE_SAMPLER, 16, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
-        for (uint32_t u = 0; u < 16; u++) b[3 + u] = { 16 + u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+        b[3] = { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr };   /* the light block */
+        for (uint32_t u = 0; u < 16; u++) b[4 + u] = { 16 + u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
         VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        li.bindingCount = 3 + 16; li.pBindings = b;
+        li.bindingCount = 4 + 16; li.pBindings = b;
         if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_nvk.set_split) != VK_SUCCESS) return false;
     }
     VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -592,16 +601,93 @@ VkShaderModule module_from(const char* hlsl, int stage)
     return m;
 }
 
+/* Edge's per-vertex point-light term in the vertex shader (the formula of
+ * game/edge_inventory.cpp's hdfury_edge_light, reconstructed from the job
+ * module), encoded as the CPU encodes it -- shared exponent, rgb in bytes,
+ * a = exponent + 2, ff ff ff 00 when unlit -- and read as the program reads
+ * its attribute (unsigned bytes / 255). The light block is binding 2. */
+const char* kEdgeTermHLSL =
+    "[[vk::binding(2, 0)]] cbuffer EdgeL { float4 el_m[3]; float4 el_info; float4 el_l[128]; };\n"
+    "float4 edge_term(float4 P0, float4 N0) {\n"
+    "    float3 P = P0.xyz, N = N0.xyz;\n"
+    "    if (el_info.x != 0.0) {\n"
+    "        float3 o, n;\n"
+    "        [unroll] for (int r = 0; r < 3; r++) {\n"
+    "            o[r] = el_m[r].x * P.x + el_m[r].y * P.y + el_m[r].z * P.z + el_m[r].w;\n"
+    "            n[r] = el_m[r].x * N.x + el_m[r].y * N.y + el_m[r].z * N.z;\n"
+    "        }\n"
+    "        float l2 = n.x * n.x + n.y * n.y + n.z * n.z;\n"
+    "        float k = l2 > 0.0 ? 1.0 / sqrt(l2) : 0.0;\n"
+    "        P = o; N = n * k;\n"
+    "    }\n"
+    "    float3 acc = float3(0.0, 0.0, 0.0);\n"
+    "    int nl = (int)el_info.y;\n"
+    "    for (int i = 0; i < nl; i++) {\n"
+    "        float4 L = el_l[2 * i], C = el_l[2 * i + 1];\n"
+    "        float dx = L.x - P.x, dy = L.y - P.y, dz = L.z - P.z;\n"
+    "        float d2 = dx * dx + dy * dy + dz * dz;\n"
+    "        if (!(d2 > 0.0)) continue;\n"
+    "        float d = sqrt(d2);\n"
+    "        float att = 1.0 - C.w * d;\n"
+    "        if (att <= 0.0) continue;\n"
+    "        float ndl;\n"
+    "        if (L.w == 1.0) {\n"
+    "            ndl = (N.x * dx + N.y * dy + N.z * dz) / d;\n"
+    "        } else {\n"
+    "            float dw = L.w - 1.0, w2 = dw * dw;\n"
+    "            float sx = dx * dx, sy = dy * dy, sz = dz * dz;\n"
+    "            ndl = N.x * dx / sqrt(sx + sy + sz) + N.y * dy / sqrt(sy + sz + w2) + N.z * dz / sqrt(sz + w2 + sx);\n"
+    "            att = pow(att, L.w);\n"
+    "        }\n"
+    "        if (ndl <= 0.0) continue;\n"
+    "        acc += C.xyz * (ndl * att);\n"
+    "    }\n"
+    "    float m = max(acc.x, max(acc.y, acc.z));\n"
+    "    if (!(m > 1e-10)) return float4(1.0, 1.0, 1.0, 0.0);\n"
+    "    uint e = (asuint(m) >> 23) & 0xFFu;\n"
+    "    float s = asfloat((261u - e) << 23);\n"   /* 256 * 2^(126 - e), exactly */
+    "    float3 v = acc * s + 0.5;\n"
+    "    float3 b = float3(v.x >= 255.0 ? 255.0 : (v.x <= 0.0 ? 0.0 : floor(v.x)),\n"
+    "                      v.y >= 255.0 ? 255.0 : (v.y <= 0.0 ? 0.0 : floor(v.y)),\n"
+    "                      v.z >= 255.0 ? 255.0 : (v.z <= 0.0 ? 0.0 : floor(v.z)));\n"
+    "    return float4(b, (float)min(e + 2u, 255u)) / 255.0;\n"
+    "}\n";
+
+/* The translated vertex program with its light-term attribute T computed:
+ * two inputs appended (Edge's position and normal: the next locations), and
+ * `v[T]=input.aT;` reading edge_term instead. Empty if the program does not
+ * read it that way. */
+std::string with_edge_term(const char* vs, uint32_t T)
+{
+    std::string s(vs);
+    const size_t a = s.find("struct VSInput {\n");
+    if (a == std::string::npos) return {};
+    const size_t b = s.find("};\n", a);
+    if (b == std::string::npos) return {};
+    s.insert(b, "    float4 e_p:EDGEP;\n    float4 e_n:EDGEN;\n");
+    const std::string from = "v[" + std::to_string(T) + "]=input.a" + std::to_string(T) + ";";
+    const size_t p = s.find(from);
+    if (p == std::string::npos) return {};
+    s.replace(p, from.size(), "v[" + std::to_string(T) + "]=edge_term(input.e_p, input.e_n);");
+    const size_t mp = s.find("VSOutput main(");
+    if (mp == std::string::npos) return {};
+    s.insert(mp, kEdgeTermHLSL);
+    return s;
+}
+
 /* A native pipeline for a translated material (triangle lists, the engine's
  * float4 vertex layout: attribute s at s * 16). */
-NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr)
+NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool gpu)
 {
     NPipe np;
     rsx_vk_native_pstate S;
     if (rsx_vk_native_pipeline_state(&t.rs, t.rt_fmt, t.rt_count, &S) != 0) return np;
     VkRenderPass rp = scene_pass(S.color_format, S.rt_count, S.depth_format);
     if (!rp || t.layout.count > 16 || !t.layout.stride) return np;
-    VkShaderModule vs = module_from(t.vs_hlsl, RSX_SHADER_STAGE_VERTEX), fs = module_from(t.ps_hlsl, RSX_SHADER_STAGE_FRAGMENT);
+    std::string vsrc;
+    if (gpu && term_attr < 16 && t.layout.slot_by_attr[term_attr] >= 0) vsrc = with_edge_term(t.vs_hlsl, term_attr);
+    np.gpu_term = !vsrc.empty();
+    VkShaderModule vs = module_from(np.gpu_term ? vsrc.c_str() : t.vs_hlsl, RSX_SHADER_STAGE_VERTEX), fs = module_from(t.ps_hlsl, RSX_SHADER_STAGE_FRAGMENT);
     if (!vs || !fs) {
         if (vs) g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
         if (fs) g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
@@ -621,15 +707,23 @@ NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr)
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
     /* binding 0: the resident mesh; binding 1: the light term, per draw */
+    /* (with the term in the shader: binding 1 is Edge's decoded records, read
+     * at the two locations after the program's own; the term attribute itself
+     * reads the mesh, where it is zero, and is ignored) */
     VkVertexInputBindingDescription vb[2] = { { 0, t.layout.stride, VK_VERTEX_INPUT_RATE_VERTEX },
-                                              { 1, 4, VK_VERTEX_INPUT_RATE_VERTEX } };
-    VkVertexInputAttributeDescription va[16];
+                                              { 1, np.gpu_term ? 32u : 4u, VK_VERTEX_INPUT_RATE_VERTEX } };
+    VkVertexInputAttributeDescription va[18];
+    uint32_t nva = 0;
     for (uint32_t s = 0; s < t.layout.count; s++)
-        va[s] = (int)s == np.term_s ? VkVertexInputAttributeDescription{ s, 1, VK_FORMAT_R8G8B8A8_UNORM, 0 }
-                                    : VkVertexInputAttributeDescription{ s, 0, VK_FORMAT_R32G32B32A32_SFLOAT, s * 16u };
+        va[nva++] = (int)s == np.term_s && !np.gpu_term ? VkVertexInputAttributeDescription{ s, 1, VK_FORMAT_R8G8B8A8_UNORM, 0 }
+                                                       : VkVertexInputAttributeDescription{ s, 0, VK_FORMAT_R32G32B32A32_SFLOAT, s * 16u };
+    if (np.gpu_term) {
+        va[nva++] = { (uint32_t)t.layout.count, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 };
+        va[nva++] = { (uint32_t)t.layout.count + 1u, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16 };
+    }
     VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     vi.vertexBindingDescriptionCount = np.term_s >= 0 ? 2 : 1; vi.pVertexBindingDescriptions = vb;
-    vi.vertexAttributeDescriptionCount = t.layout.count; vi.pVertexAttributeDescriptions = va;
+    vi.vertexAttributeDescriptionCount = nva; vi.pVertexAttributeDescriptions = va;
     VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo vps{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
@@ -716,8 +810,11 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
     m.uses++;
     /* the per-draw check: the active vertex program and the render state */
     const uint64_t vp = active_vp(), rs = rsx_draw_engine_hash_render_state(d->rs, 1469598103934665603ull);
+    /* the term in the shader: world draws whose job brought its inputs */
+    const bool gpu = (g_mode == 5 || g_mode == 6) && gpu_term_on() && r.lit && r.term_slot < 16;
+    const uint32_t tkey = r.term_slot | (gpu ? 0x100u : 0u);
     for (const Variant& v : m.variants)
-        if (v.vp == vp && v.rs == rs && v.term == r.term_slot) {
+        if (v.vp == vp && v.rs == rs && v.term == tkey) {
             g_var_hits++;
             if (count) { resolve_textures(v.tex_used); world_mesh(r, v.layout); }
             return v.np.pipe ? &v : nullptr;
@@ -730,7 +827,7 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
     rsx_engine_translation t;
     if (rsx_draw_engine_translate(&t) != 0) { g_mat_fail_tr++; return nullptr; }
     g_mat_engine_keys[t.key]++;
-    Variant v{ vp, rs, build_pipeline(t, r.term_slot), t.tex_used, t.layout, r.term_slot };
+    Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey };
     if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
     m.variants.push_back(v);
@@ -857,7 +954,12 @@ void resolve_textures(uint32_t tex_used)
  * indices as u16. The Edge light-term attribute is left at zero: it changes
  * every frame and is computed in the vertex shader (step 3b). Keyed by the
  * job's data (positions, indices) and the layout. */
-struct WMesh { VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE; uint64_t vo = 0, io = 0; uint32_t nidx = 0, nv = 0; bool ok = false; };
+struct WMesh {
+    VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE; uint64_t vo = 0, io = 0; uint32_t nidx = 0, nv = 0; bool ok = false;
+    /* the light term's inputs: Edge's records decoded (position, normal: float4 each), their box */
+    VkBuffer eb = VK_NULL_HANDLE; uint64_t eo = 0; uint32_t edge_ea = 0; bool edge_ok = false, edge_tried = false;
+    float lo[3], hi[3];
+};
 std::unordered_map<uint64_t, WMesh> g_wmeshes;
 unsigned long long g_wmesh_bytes, g_wmesh_fail;
 
@@ -921,6 +1023,92 @@ const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
     m.nidx = r.nidx; m.nv = nv; m.ok = true;
     g_wmesh_bytes += (unsigned long long)nv * layout.stride + r.nidx * 2;
     return &m;
+}
+
+/* A job's Edge records (int16 position at +0, packed x11y11z10 normal at +6,
+ * big-endian), decoded once as the CPU path decodes them: position = int16 *
+ * scale + offset, the normal by the PS3's snorm rule. The vertex shader
+ * lights them (edge_term). Vertex i of the draw is record i. */
+inline float snorm_ps3(uint32_t c, int bits)
+{
+    int v = (int)c; if (v & (1 << (bits - 1))) v -= 1 << bits;
+    return (2.0f * (float)v + 1.0f) / (float)((1 << bits) - 1);
+}
+unsigned long long g_edge_built, g_edge_fail, g_edge_moved;
+bool edge_data(WMesh& m, const Record& r)
+{
+    if (m.edge_tried) {
+        if (m.edge_ok && m.edge_ea != r.edge_ea) { g_edge_moved++; return false; }   /* not the records it was built from */
+        return m.edge_ok;
+    }
+    m.edge_tried = true;
+    if (!r.lit || r.edge_stride < 10 || r.edge_nv < m.nv || !r.edge_ea || r.edge_ea >= 0xF0000000u) { g_edge_fail++; return false; }
+    uint8_t* p = nullptr;
+    if (!arena_alloc((uint64_t)m.nv * 32, &m.eb, &m.eo, &p)) { g_edge_fail++; return false; }
+    float* o = (float*)p;
+    for (int a = 0; a < 3; a++) { m.lo[a] = 3e38f; m.hi[a] = -3e38f; }
+    for (uint32_t i = 0; i < m.nv; i++) {
+        const uint8_t* v = vm_base + r.edge_ea + (size_t)r.edge_stride * i;
+        for (int a = 0; a < 3; a++) {
+            const int16_t q = (int16_t)(v[2 * a] << 8 | v[2 * a + 1]);
+            o[8 * i + a] = (float)q * r.sc[a] + r.of[a];
+            m.lo[a] = std::min(m.lo[a], o[8 * i + a]); m.hi[a] = std::max(m.hi[a], o[8 * i + a]);
+        }
+        o[8 * i + 3] = 1.0f;
+        const uint32_t w = (uint32_t)v[6] << 24 | (uint32_t)v[7] << 16 | (uint32_t)v[8] << 8 | v[9];
+        o[8 * i + 4] = snorm_ps3(w & 0x7FF, 11); o[8 * i + 5] = snorm_ps3((w >> 11) & 0x7FF, 11); o[8 * i + 6] = snorm_ps3(w >> 22, 10);
+        o[8 * i + 7] = 0.0f;
+    }
+    m.edge_ea = r.edge_ea;
+    m.edge_ok = true;
+    g_edge_built++;
+    return true;
+}
+
+/* The draw's light block (binding 2): the instance matrix rows, (world, count),
+ * then per light (x, y, z, p), (r, g, b, 1/R) -- the lights whose sphere
+ * reaches the mesh's box (in world space when world: the box's corners
+ * transformed), as the CPU path keeps those reaching its vertices' box. */
+constexpr uint32_t kLightRange = (4 + 2 * 64) * 16;
+float be_f(uint32_t ea) { const uint8_t* q = vm_base + ea; uint32_t u = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]; float f; memcpy(&f, &u, 4); return f; }
+uint32_t light_block(const WMesh& m, const Record& r, float* blk)   /* bytes; blk holds 4 * 4 + 64 * 8 floats */
+{
+    float lo[3], hi[3];
+    if (r.world) {
+        for (int a = 0; a < 3; a++) { lo[a] = 3e38f; hi[a] = -3e38f; }
+        for (int c = 0; c < 8; c++) {
+            const float P[3] = { c & 1 ? m.hi[0] : m.lo[0], c & 2 ? m.hi[1] : m.lo[1], c & 4 ? m.hi[2] : m.lo[2] };
+            for (int a = 0; a < 3; a++) {
+                const float* M = r.M + 4 * a;
+                const float x = M[0] * P[0] + M[1] * P[1] + M[2] * P[2] + M[3];
+                lo[a] = std::min(lo[a], x); hi[a] = std::max(hi[a], x);
+            }
+        }
+    } else {
+        memcpy(lo, m.lo, sizeof lo); memcpy(hi, m.hi, sizeof hi);
+    }
+    memcpy(blk, r.M, 12 * sizeof(float));
+    uint32_t nl = 0;
+    if (r.light_ea && r.light_n && r.light_n <= 64 && r.light_ea < 0x40000000u) {
+        for (uint32_t k = 0; k < r.light_n; k++) {
+            const uint32_t e = r.light_ea + 32 * k;
+            float l[8];
+            for (int j = 0; j < 8; j++) l[j] = be_f(e + 4 * j);
+            const float R = l[7];
+            if (!(R > 0)) continue;
+            float d2 = 0;
+            for (int a = 0; a < 3; a++) {
+                const float q = fabsf(l[a] - (lo[a] + hi[a]) * 0.5f) - (hi[a] - lo[a]) * 0.5f;
+                if (q > 0) d2 += q * q;
+            }
+            if (d2 > R * R) continue;
+            l[7] = 1.0f / R;
+            memcpy(blk + 16 + 8 * nl, l, sizeof l);
+            nl++;
+        }
+    }
+    blk[12] = r.world ? 1.0f : 0.0f; blk[13] = (float)nl; blk[14] = blk[15] = 0.0f;
+    return (16 + 8 * nl) * 4;
 }
 
 /* ---- HDFURY_NATIVE=materials also counts the textures the scene samples ----
@@ -1022,7 +1210,7 @@ bool ring_alloc(uint64_t n, uint64_t align, uint64_t* off)
     return true;
 }
 
-unsigned long long g_world_draws, g_world_passes, g_wd_no_var, g_wd_state, g_wd_tex, g_wd_mesh, g_wd_const, g_wd_targets, g_wd_term_slow;
+unsigned long long g_world_draws, g_world_passes, g_wd_no_var, g_wd_state, g_wd_tex, g_wd_mesh, g_wd_const, g_wd_targets, g_wd_term_slow, g_wd_term_cpu;
 uint32_t g_gen_seen;
 unsigned long long g_gen_changes;
 /* Descriptor sets and framebuffers, each with the views it names: when the
@@ -1092,7 +1280,7 @@ VkDescriptorSet descriptor_set(const NPipe& np, const VkImageView* v, const VkSa
     VkDescriptorSet set = VK_NULL_HANDLE;
     ai.descriptorPool = g_pools.empty() ? VK_NULL_HANDLE : g_pools.back();
     if (!ai.descriptorPool || g_nvk.AllocateDescriptorSets(g_vk.dev, &ai, &set) != VK_SUCCESS) {
-        VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * 1024 },
+        VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3 * 1024 },
                                        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16 * 1024 },
                                        { VK_DESCRIPTOR_TYPE_SAMPLER, 16 * 1024 } };
         VkDescriptorPoolCreateInfo pi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -1104,13 +1292,13 @@ VkDescriptorSet descriptor_set(const NPipe& np, const VkImageView* v, const VkSa
         ai.descriptorPool = pool;
         if (g_nvk.AllocateDescriptorSets(g_vk.dev, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
     }
-    VkDescriptorBufferInfo bi[2] = { { g_ring.buf, 0, RSX_ENGINE_VP_CB_BYTES }, { g_ring.buf, 0, kFpRange } };
+    VkDescriptorBufferInfo bi[3] = { { g_ring.buf, 0, RSX_ENGINE_VP_CB_BYTES }, { g_ring.buf, 0, kFpRange }, { g_ring.buf, 0, kLightRange } };
     VkDescriptorImageInfo ii[16], si[16];
     for (int u = 0; u < 16; u++) {
         ii[u] = { VK_NULL_HANDLE, v[u], VK_IMAGE_LAYOUT_GENERAL };
         si[u] = { s[u], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
     }
-    VkWriteDescriptorSet w[3 + 16];
+    VkWriteDescriptorSet w[4 + 16];
     uint32_t n = 0;
     auto write = [&](uint32_t binding, uint32_t count, VkDescriptorType ty) -> VkWriteDescriptorSet& {
         VkWriteDescriptorSet& x = w[n++];
@@ -1120,6 +1308,7 @@ VkDescriptorSet descriptor_set(const NPipe& np, const VkImageView* v, const VkSa
     };
     write(0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC).pBufferInfo = &bi[0];
     write(1, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC).pBufferInfo = &bi[1];
+    write(2, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC).pBufferInfo = &bi[2];
     write(48, 16, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = si;
     if (np.split) for (uint32_t u = 0; u < 16; u++) write(16 + u, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &ii[u];
     else write(16, 16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = ii;
@@ -1394,7 +1583,17 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
      * engine's vertex library, then to bytes */
     uint64_t to = 0;
     int term_kind = 0;   /* 1 the array, 2 a constant, 3 the library */
-    if (np.term_s >= 0) {
+    uint64_t lo_off = 0;   /* the light block (binding 2), when the term is computed in the shader */
+    if (np.gpu_term) {
+        if (!edge_data(*const_cast<WMesh*>(m), r)) { g_wd_mesh++; return 0; }
+        static float blk[4 * 4 + 64 * 8];
+        const uint32_t bytes = light_block(*m, r, blk);
+        if (!ring_alloc(bytes, kUboAlign, &lo_off)) { g_wd_const++; return 0; }
+        memcpy(g_ring.p + lo_off, blk, bytes);
+        to = m->eo;
+        term_kind = 4;
+    } else if (np.term_s >= 0) {
+        g_wd_term_cpu++;   /* the walker's attribute: the CPU's term (or, when the CPU leaves it to the shader, unlit) */
         if (!ring_alloc((uint64_t)m->nv * 4, 16, &to)) { g_wd_mesh++; return 0; }
         uint8_t* out = g_ring.p + to;
         rsx_dsp_vertex_attr a;
@@ -1502,9 +1701,9 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
     g_nvk.CmdSetBlendConstants(cb, d->blend_color);
     if (np.dbounds) g_nvk.CmdSetDepthBounds(cb, d->depth_bounds[0], d->depth_bounds[1]);
     g_vk.CmdSetDepthBias(cb, d->depth_bits == 16u ? d->bias_units * 256.0f : d->bias_units, 0.0f, d->bias_slope);
-    const uint32_t dyn[2] = { (uint32_t)vo, (uint32_t)fo };
-    g_nvk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.layout, 0, 1, &set, 2, dyn);
-    const VkBuffer bufs[2] = { m->vb, g_ring.buf };
+    const uint32_t dyn[3] = { (uint32_t)vo, (uint32_t)fo, (uint32_t)lo_off };
+    g_nvk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.layout, 0, 1, &set, 3, dyn);
+    const VkBuffer bufs[2] = { m->vb, np.gpu_term ? m->eb : g_ring.buf };
     const VkDeviceSize offs[2] = { m->vo, to };
     g_vk.CmdBindVertexBuffers(cb, 0, np.term_s >= 0 ? 2 : 1, bufs, offs);
     g_vk.CmdBindIndexBuffer(cb, m->ib, m->io, VK_INDEX_TYPE_UINT16);
@@ -1560,9 +1759,10 @@ int native_draw(const rsx_engine_native_draw* d)
         if (std::chrono::steady_clock::now() >= next) {
             next += std::chrono::seconds(5);
             fprintf(stderr, "[native] %llu world draws native in %llu passes; declined: no variant %llu, state %llu, "
-                    "texture %llu, mesh %llu, constants %llu, targets %llu; %zu sets (%llu view drops, %llu sets freed), %zu meshes, %zu textures (%llu refreshed, %llu rehashed unchanged, %llu unwatched), %llu slow terms\n",
+                    "texture %llu, mesh %llu, constants %llu, targets %llu; %zu sets (%llu view drops, %llu sets freed), %zu meshes, %zu textures (%llu refreshed, %llu rehashed unchanged, %llu unwatched); terms: walker's %llu (slow %llu), edge records built %llu, failed %llu, moved %llu\n",
                     g_world_draws, g_world_passes, g_wd_no_var, g_wd_state, g_wd_tex, g_wd_mesh, g_wd_const, g_wd_targets,
-                    g_sets.size(), g_gen_changes, g_sets_freed, g_wmeshes.size(), g_ntex.size(), g_ntex_refresh, g_ntex_rehash, g_ntex_unwatched, g_wd_term_slow);
+                    g_sets.size(), g_gen_changes, g_sets_freed, g_wmeshes.size(), g_ntex.size(), g_ntex_refresh, g_ntex_rehash, g_ntex_unwatched,
+                    g_wd_term_cpu, g_wd_term_slow, g_edge_built, g_edge_fail, g_edge_moved);
             /* walker time per second, by part (making meshes and textures within mesh and textures) */
             fprintf(stderr, "[native] world ms/s: mesh %.1f (making %.1f), textures %.1f (making %.1f), constants %.1f, "
                     "term %.1f, set %.1f, record %.1f\n",
@@ -1716,7 +1916,25 @@ extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint
     if (!id) return 0;
     Record& r = g_rec[id & (kRecords - 1)];
     r.pos_ea = cellGcm_io_to_ea(pos_io); r.pos_fmt = pos_fmt; r.idx_ea = cellGcm_io_to_ea(idx_io); r.nidx = nidx;
-    r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant; r.term_slot = term_slot;
+    r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant; r.term_slot = term_slot; r.lit = false;
     if (!r.pos_ea || !r.idx_ea) return 0;
     return kMarkerTag | id;
 }
+
+/* edge_submit.cpp: the light term's inputs for the job just recorded. */
+#include "edge_light.h"
+extern "C" void hdfury_native_record_light(uint32_t mark, const EdgeLightIn* in)
+{
+    if ((mark & 0xFF000000u) != kMarkerTag) return;
+    Record& r = g_rec[(mark & 0xFFFFFFu) & (kRecords - 1)];
+    r.edge_ea = (uint32_t)(in->verts - vm_base); r.edge_stride = in->stride; r.edge_nv = in->nv;
+    r.light_ea = in->light_ea; r.light_n = in->light_n; r.world = in->world;
+    for (int a = 0; a < 3; a++) { r.sc[a] = in->scale[a]; r.of[a] = in->offset[a]; }
+    for (int i = 0; i < 12; i++) r.M[i] = in->M[i / 4][i % 4];
+    r.lit = true;
+}
+
+/* edge_submit.cpp: native world draws compute the light term in their vertex
+ * shader, so the CPU need not (HDFURY_NATIVE=world; HDFURY_NATIVE_GPU_TERM=0
+ * keeps the CPU's). worldcmp keeps the CPU's term: it is the reference. */
+extern "C" int hdfury_native_gpu_term(void) { return hdfury_native_on() == 5 && gpu_term_on(); }

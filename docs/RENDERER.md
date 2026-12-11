@@ -231,9 +231,20 @@ variants per identity.
 - Meshes: each job's vertices fetched once (the engine's vertex library, the
   translated programs' float4 layout) into 64 MB arenas; ~3,000-3,800
   meshes, ~130 MB.
-- Light term: still the CPU's (Edge's formula, computed at submission);
-  a per-draw stream of 4 bytes a vertex copied from the walker's attribute
-  (or the unlit constant) -- second vertex binding. Into the shader next.
+- Light term: in the vertex shader. Each job's Edge records (int16
+  position, packed normal) are decoded once into a resident buffer (second
+  vertex binding, two inputs appended to the translated program, whose
+  `v[T]=input.aT` reads `edge_term` instead); per draw, a light block
+  (binding 2: the instance matrix captured at submission, the lights
+  reaching the mesh's box). Edge's formula and the CPU's shared-exponent
+  byte encoding, so the material's program sees the same values. In world
+  mode the PPU no longer computes the term (`HDFURY_NATIVE_GPU_TERM=0`
+  keeps it); worldcmp keeps the CPU's as the reference: 327 samples, 22 M
+  touched pixels, 0.043% differ, at most 2/255 (GPU sqrt/pow at an
+  encoding step). A-B-B-A against the CPU term, desktop: RSX work 9.07 ->
+  8.57 ms, late frames 191 -> 171, game-thread slack 4.24 -> 4.69 ms
+  (small next to the run-to-run drift of that sitting). Draws without the
+  inputs fall back to the walker's attribute (none in a race).
 - Constants: the engine's blocks (`rsx_draw_engine_constants`), VPConst
   rebuilt only after transform-constant uploads (method observer).
 - Draws go into the engine's targets, merged into render passes per target

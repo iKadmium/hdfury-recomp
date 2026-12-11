@@ -44,6 +44,8 @@ void func_003A6880_lifted(ppu_context* ctx);
 /* native_render.cpp: a job's identity; the marker word to write before its draw, or 0 */
 extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx,
                                         uint32_t mat_table, uint32_t mat_index, uint32_t variant, uint32_t term_slot);
+extern "C" int hdfury_native_gpu_term(void);   /* native_render.cpp: world draws compute the light term */
+extern "C" void hdfury_native_record_light(uint32_t mark, const EdgeLightIn* in);
 
 namespace {
 constexpr uint32_t kQueue[2] = { 0x00DBDD00u, 0x00DCDD00u };   /* EdgeGeom workload data */
@@ -224,12 +226,12 @@ void read_call(const ppu_context* ctx, Call& c)
 
 /* What the job would put in job j's hole: n words into w, and the term bytes
  * (if any) at *term. */
-struct HoleOut { uint32_t w[96]; unsigned n; uint32_t term_ea, term_bytes; int term_slot; };
+struct HoleOut { uint32_t w[96]; unsigned n; uint32_t term_ea, term_bytes; int term_slot; EdgeLightIn in; bool have_in; };
 std::atomic<unsigned long long> g_no_slot{0};
 
 void hole_words(const Call& c, uint32_t H, HoleOut& o)
 {
-    o.n = 0; o.term_ea = o.term_bytes = 0; o.term_slot = -1;
+    o.n = 0; o.term_ea = o.term_bytes = 0; o.term_slot = -1; o.have_in = false;
     const uint32_t lea = rd32(c.R + 0x14C), ln = rd32(c.R + 0x150);
     if (lea) {
         int slot = -1;
@@ -251,10 +253,14 @@ void hole_words(const Call& c, uint32_t H, HoleOut& o)
                 for (int r = 0; r < 3; r++) for (int k = 0; k < 4; k++) in.M[r][k] = rdf(m + 16 * k + 4 * r);
             }
             in.verts = vm_base + rd32(H + 0x18);
+            o.in = in; o.have_in = true;
             static thread_local std::vector<uint8_t> tb;
             tb.resize((size_t)nv * 4 + 16);
             uint32_t tio = 0, tea = 0;
-            if (nv && hdfury_edge_light(in, tb.data()) && (tea = hdfury_edge_term_alloc(nv * 4, &tio)) != 0) {
+            /* native world draws compute the term in their vertex shader: the
+             * CPU's is only the engine's fallback, the constant (unlit) */
+            static const bool gpu = hdfury_native_gpu_term() != 0;
+            if (!gpu && nv && hdfury_edge_light(in, tb.data()) && (tea = hdfury_edge_term_alloc(nv * 4, &tio)) != 0) {
                 memcpy(vm_base + tea, tb.data(), (size_t)nv * 4);
                 o.term_ea = tea; o.term_bytes = nv * 4;
                 o.w[o.n++] = (1u << 18) | (0x1740u + 4u * (uint32_t)slot); o.w[o.n++] = 0x444;
@@ -345,6 +351,7 @@ void build_native(ppu_context* ctx, const Call& c)
             for (unsigned i = 0; i < c.nfmt; i++)
                 if (c.fmt_slot[i] == 0) pos_fmt = c.fmt_word[i];
             const uint32_t mark = pos_io && pos_fmt ? hdfury_native_record(pos_io, pos_fmt, rd32(H + 0x74), rd16(H + 0xA), rd32(c.R + 0xC4), rd32(c.R + 0xCC), layout_variant(c), term_slot(c)) : 0;
+            if (mark && o.have_in) hdfury_native_record_light(mark, &o.in);
             if (mark) {
                 const uint32_t q = reserve(ctx, c.gcm, 2);
                 if (!q) { g_native_fail++; return; }
