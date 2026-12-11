@@ -315,6 +315,29 @@ The GPU's maximum is 1,100 MHz. The first native run in a mode has long
 frames from pipeline creation (337 ms over the race, 41 ms worst, against
 57 ms and 1.5 ms once the driver's cache is warm).
 
+## Every other draw (2026-12-12)
+
+The HUD, particles, trails, effects and post-processing: ~150 draws a frame
+(`HDFURY_NATIVE_REST=1` lists what is left to the engine early), in ~23 runs
+on the same targets. The engine still decodes their geometry, which changes
+every frame, resolves their textures and builds their constants; it then
+offers the draw again (`g_rsx_engine_late`, patch 0046), and `late_draw`
+records it, with a pipeline of ours, into the render pass the world draws
+share. None are refused. `HDFURY_NATIVE_LATE=0` gives them back.
+
+The pixel counter no longer ends a pass (27 times a frame): queries are reset
+before a pass begins and taken inside it. `HDFURY_NATIVE_CLOSES=1` counts
+what does end them.
+
+Compare mode: 268 of these draws (126 drew anything, 1.8 M pixels), all equal
+to the engine's. It now says when the GPU has not run a copy it is comparing.
+
+Odin, Balanced, 1080p, A-B-B-A off / on / on / off: 58.8 / 58.8 / 59.2 / 59.3
+fps; RSX work p50 8.8 / 8.6 / 8.8 / 8.7 ms (no change); GPU ~331 / 275 / 270 /
+316 Mcycles a second (16% less). Where the RSX thread's time goes now, in ms
+a second: command parsing 210, world and shadow draws 157, the engine's part
+of these draws 70, recording them 32, the rest 30.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass

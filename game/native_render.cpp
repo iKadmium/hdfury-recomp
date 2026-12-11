@@ -57,6 +57,7 @@ extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint3
 extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
 extern "C" uint8_t g_gcm_method_dirty;
 
+extern "C" int hdfury_native_on(void);
 namespace {
 uint32_t rd32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 uint16_t rd16(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint16_t)(p[0] << 8 | p[1]); }
@@ -85,6 +86,7 @@ bool g_vc_dirty = true;   /* transform constants written since the native VPCons
 void (*g_prev_mobs)(uint32_t, uint32_t, uint32_t);
 uint32_t g_armed;   /* record for the next draw (walker thread) */
 void native_close();
+void count_end();
 void on_method(uint32_t ea, uint32_t m, uint32_t v)
 {
     if (g_prev_mobs) g_prev_mobs(ea, m, v);
@@ -93,10 +95,10 @@ void on_method(uint32_t ea, uint32_t m, uint32_t v)
         const uint32_t mm = m & 0x1FFFCu;
         if ((mm >= 0x0B80u && mm < 0x0C00u) || mm == 0x1E9Cu || mm == 0x1EA0u) g_vp_dirty = true;
         /* The pixel counter (about one enable span and two cleared reports a
-         * frame, around ~140 scene draws): a native pass carries one query
-         * for the whole pass, so it ends before the counter is enabled,
-         * cleared or reported. */
-        if (mm == 0x17CCu || mm == 0x17C8u || mm == 0x1800u) native_close();
+         * frame, around ~140 scene draws, and more around the ships): a run
+         * of counted native draws shares a query, which ends before the
+         * counter is enabled, cleared or reported. The pass goes on. */
+        if (mm == 0x17CCu || mm == 0x17C8u || mm == 0x1800u) count_end();
         /* transform constants (load slot, data) and point state: the VPConst block changes */
         if ((mm >= 0x1EFCu && mm < 0x1F80u) || mm == 0x1EE0u || mm == 0x1FF4u) g_vc_dirty = true;
     }
@@ -539,6 +541,7 @@ struct NVk {
     PFN_vkCmdSetDepthBounds CmdSetDepthBounds;
     PFN_vkCmdBeginQuery CmdBeginQuery;
     PFN_vkCmdEndQuery CmdEndQuery;
+    PFN_vkCmdDraw CmdDraw;
     PFN_vkFreeDescriptorSets FreeDescriptorSets;
     PFN_vkDestroyFramebuffer DestroyFramebuffer;
     VkDescriptorSetLayout set_array = VK_NULL_HANDLE, set_split = VK_NULL_HANDLE;
@@ -557,7 +560,7 @@ bool nvk_init(const rsx_vk_native_ctx* c)
     if (!g_nvk.CreateDescriptorSetLayout || !g_nvk.DestroyShaderModule) return false;
 #define NLOAD(n) g_nvk.n = (PFN_vk##n)gdpa(c->device, "vk" #n); if (!g_nvk.n) return false;
     NLOAD(CreateDescriptorPool) NLOAD(AllocateDescriptorSets) NLOAD(UpdateDescriptorSets) NLOAD(CmdBindDescriptorSets)
-    NLOAD(CmdSetStencilReference) NLOAD(CmdSetBlendConstants) NLOAD(CmdSetDepthBounds) NLOAD(CmdBeginQuery) NLOAD(CmdEndQuery) NLOAD(FreeDescriptorSets) NLOAD(DestroyFramebuffer)
+    NLOAD(CmdSetStencilReference) NLOAD(CmdSetBlendConstants) NLOAD(CmdSetDepthBounds) NLOAD(CmdBeginQuery) NLOAD(CmdEndQuery) NLOAD(FreeDescriptorSets) NLOAD(DestroyFramebuffer) NLOAD(CmdDraw)
 #undef NLOAD
     /* the constant buffers are dynamic: one set serves every draw with the same
      * textures, each draw's constants at their own ring offsets */
@@ -1229,12 +1232,29 @@ struct Open { bool on = false; uint32_t handle = 0; rsx_vk_native_ctx ctx{}; VkP
 Open g_open;
 std::thread::id g_walker;
 unsigned long long g_passes;
+/* The pixel counter's query in the open pass: ended; begun, if the guest is
+ * counting, for the draw about to be recorded. */
+void count_end()
+{
+    if (g_open.zq < 0 || std::this_thread::get_id() != g_walker) return;
+    g_nvk.CmdEndQuery(g_open.ctx.cmd, g_open.qpool, (uint32_t)g_open.zq);
+    g_open.zq = -1;
+}
+void count_begin(VkCommandBuffer cb)
+{
+    if (g_open.zq >= 0) return;
+    g_open.zq = rsx_vk_native_zpass_take(&g_open.qpool);
+    if (g_open.zq >= 0) g_nvk.CmdBeginQuery(cb, g_open.qpool, (uint32_t)g_open.zq, VK_QUERY_CONTROL_PRECISE_BIT);
+}
+/* HDFURY_NATIVE_CLOSES=1: what ends native passes, by return address (module-relative). */
+bool g_count_closes = getenv("HDFURY_NATIVE_CLOSES") != nullptr;
+std::map<uint64_t, unsigned> g_closes;
 /* The backend's VK_NATIVE_CLOSE: before it records anything else. */
 void native_close()
 {
     if (!g_open.on || std::this_thread::get_id() != g_walker) return;
-    if (g_open.zq >= 0) g_nvk.CmdEndQuery(g_open.ctx.cmd, g_open.qpool, (uint32_t)g_open.zq);
-    g_open.zq = -1;
+    count_end();
+    if (g_count_closes) g_closes[(uint64_t)__builtin_return_address(0)]++;
     g_vk.CmdEndRenderPass(g_open.ctx.cmd);
     g_open.on = false;
 }
@@ -1256,7 +1276,8 @@ bool ring_alloc(uint64_t n, uint64_t align, uint64_t* off)
     if (!g_ring.buf) {
         if (g_ring.failed) return false;
         VkDeviceMemory mem; void* p = nullptr;
-        if (rsx_vk_native_host_buffer(kRing, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        if (rsx_vk_native_host_buffer(kRing, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                                       &g_ring.buf, &mem, &p)) { g_ring.failed = true; return false; }
         g_ring.p = (uint8_t*)p;
     }
@@ -1492,6 +1513,7 @@ WcPend g_wc_cur;            /* sampled: waiting for the engine's draw */
 VkImage g_wc_real = VK_NULL_HANDLE, g_wc_mirror = VK_NULL_HANDLE;
 std::vector<WcPend> g_wc_pending;
 std::chrono::steady_clock::time_point g_wc_next;
+int g_wc_skip;
 unsigned long long g_wc_samples, g_wc_skipped;
 double g_wc_sum_bad;        /* over samples: fraction of touched pixels off by > 2/255 */
 
@@ -1499,6 +1521,7 @@ void* host_copy(VkCommandBuffer cb, VkImage img, uint32_t w, uint32_t h)
 {
     void* p = nullptr; VkBuffer b; VkDeviceMemory mem;
     if (rsx_vk_native_host_buffer((unsigned long long)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &b, &mem, &p)) return nullptr;
+    memset(p, 0x7F, (size_t)w * h * 4);   /* what an unfinished copy leaves */
     VkBufferImageCopy r{};
     r.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     r.imageExtent = { w, h, 1 };
@@ -1569,12 +1592,114 @@ void world_compare_check()
             for (int c = 0; c < 4; c++) dm = std::max(dm, std::abs((int)e[4 * i + c] - (int)n[4 * i + c]));
             d0 += dm > 0; d2 += dm > 2; d8 += dm > 8; mx = std::max(mx, dm);
         }
+        if (*(const uint32_t*)b == 0x7F7F7F7Fu || *(const uint32_t*)e == 0x7F7F7F7Fu || *(const uint32_t*)n == 0x7F7F7F7Fu) {
+            fprintf(stderr, "[native] world compare: NOT COPIED (the GPU has not run it)%c", 10);
+            g_wc_pending.erase(g_wc_pending.begin() + k);
+            continue;
+        }
         const double frac = touched ? (double)d2 / touched : 0.0;
         g_wc_sum_bad += frac;
         fprintf(stderr, "[native] world compare %ux%u: engine touched %zu px, native %zu; differ %zu, >2/255 %zu (%.2f%%), >8/255 %zu, max %d | %s\n",
                 p.w, p.h, touched, touched_nat, d0, d2, 100.0 * frac, d8, mx, p.info);
         g_wc_pending.erase(g_wc_pending.begin() + k);
     }
+}
+
+/* descriptor_set, or the last draw's when nothing changed. */
+VkDescriptorSet pick_set(const NPipe& np, const VkImageView (&views)[16], const VkSampler (&samps)[16])
+{
+    static VkImageView last_v[16]; static VkSampler last_s[16];
+    static VkDescriptorSet last_set; static bool last_split; static uint32_t last_gen;
+    VkDescriptorSet set;
+    static unsigned last_epoch;
+    if (last_set && last_epoch == g_sets_epoch && last_gen == g_gen_seen && last_split == np.split &&
+        !memcmp(last_v, views, sizeof views) && !memcmp(last_s, samps, sizeof samps)) {
+        set = last_set;
+        if (g_last_entry) g_last_entry->used = cellGcm_flip_request_count();
+    } else {
+        set = descriptor_set(np, views, samps);
+        memcpy(last_v, views, sizeof views); memcpy(last_s, samps, sizeof samps);
+        last_set = set; last_split = np.split; last_gen = g_gen_seen; last_epoch = g_sets_epoch;
+    }
+    return set;
+}
+
+/* What a draw draws: its vertex buffers, and its indices (or, with none, its
+ * vertices in order). */
+struct Geometry {
+    VkBuffer bufs[2]{}; VkDeviceSize offs[2]{}; uint32_t nb = 1;
+    VkBuffer ib = VK_NULL_HANDLE; VkDeviceSize io = 0; VkIndexType it = VK_INDEX_TYPE_UINT16;
+    uint32_t count = 0;
+};
+/* A draw resolved by the caller, into its targets: in the render pass still
+ * open on them, or a fresh one. vo, fo, lo: the ring offsets of its constant
+ * blocks. 1 if drawn (in compare mode, into mirrors: 0, and the engine draws
+ * it too). */
+int record_draw(const rsx_engine_native_draw* d, const NPipe& np, VkDescriptorSet set, uint64_t vo, uint64_t fo,
+                uint64_t lo_off, const Geometry& ge)
+{
+    /* into the pass still open on these targets, or a fresh one */
+    const bool cmp = g_mode == 6;
+    const bool cont = !cmp && g_open.on && g_open.world && g_open.handle == d->depth_handle && g_open.ncol == d->n_colors &&
+                      !memcmp(g_open.colors, d->colors, d->n_colors * 4) &&
+                      (g_open.zq >= 0 || rsx_vk_native_zpass_left() > 0);
+    rsx_vk_native_ctx cx;
+    if (cont) cx = g_open.ctx;
+    else if (const int e = rsx_vk_native_begin_targets(d->colors, d->n_colors, d->depth_handle, &cx)) {
+        g_wd_targets++;
+        static int logs; if (logs++ < 4) fprintf(stderr, "[native] world targets refused: %d (%u colours, first %u, depth %u)\n", e, d->n_colors, d->colors[0], d->depth_handle);
+        return 0;
+    }
+    const uint32_t fw = std::min(cx.w, cx.depth_w), fh = std::min(cx.h, cx.depth_h);
+    VkRenderPass rp = scene_pass(cx.color_format, cx.n_color, cx.depth_format);
+    VkCommandBuffer cb = cx.cmd;
+    rsx_vk_native_ctx fbx = cx;
+    if (cmp) {   /* into mirrors of the targets, as they are before this draw */
+        if (!rp || !world_compare_begin(cx, fbx)) { rsx_vk_native_done(); return 0; }
+    }
+    VkFramebuffer fb = rp ? world_framebuffer(rp, fbx, fw, fh) : VK_NULL_HANDLE;
+    if (!fb) { g_wd_targets++; rsx_vk_native_done(); return 0; }
+    if (!cont) {
+        barrier_all(cb);   /* after whatever rendered what this samples */
+        rsx_vk_native_zpass_arm(cb);
+        VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { fw, fh } };
+        g_vk.CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        g_open.ctx = cx; g_open.zq = -1;
+        g_open.pipe = VK_NULL_HANDLE;
+        g_world_passes++;
+    }
+    if (!cmp) count_begin(cb);   /* a mirror draw counts no pixels */
+    if (np.pipe != g_open.pipe) g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.pipe);
+    const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
+    g_vk.CmdSetViewport(cb, 0, 1, &vpt);
+    const uint32_t x0 = std::min(d->scissor[0], fw), y0 = std::min(d->scissor[1], fh);
+    const uint32_t x1 = std::min(d->scissor[0] + d->scissor[2], fw), y1 = std::min(d->scissor[1] + d->scissor[3], fh);
+    const VkRect2D sc{ { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
+    g_vk.CmdSetScissor(cb, 0, 1, &sc);
+    g_nvk.CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, d->stencil_ref & 0xFFu);
+    g_nvk.CmdSetBlendConstants(cb, d->blend_color);
+    if (np.dbounds) g_nvk.CmdSetDepthBounds(cb, d->depth_bounds[0], d->depth_bounds[1]);
+    g_vk.CmdSetDepthBias(cb, d->depth_bits == 16u ? d->bias_units * 256.0f : d->bias_units, 0.0f, d->bias_slope);
+    const uint32_t dyn[3] = { (uint32_t)vo, (uint32_t)fo, (uint32_t)lo_off };
+    g_nvk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.layout, 0, 1, &set, 3, dyn);
+    g_vk.CmdBindVertexBuffers(cb, 0, ge.nb, ge.bufs, ge.offs);
+    if (ge.ib) {
+        g_vk.CmdBindIndexBuffer(cb, ge.ib, ge.io, ge.it);
+        g_vk.CmdDrawIndexed(cb, ge.count, 1, 0, 0, 0);
+    } else {
+        g_nvk.CmdDraw(cb, ge.count, 1, 0, 0);
+    }
+    if (cmp) {   /* the engine draws the real targets next; read back at the next hook call */
+        g_vk.CmdEndRenderPass(cb);
+        rsx_vk_native_done();
+        return 0;
+    }
+    g_open.on = true; g_open.world = true; g_open.handle = d->depth_handle; g_open.ctx = cx; g_open.pipe = np.pipe;
+    g_open.ncol = d->n_colors;
+    memcpy(g_open.colors, d->colors, d->n_colors * 4);
+    rsx_vk_native_done();   /* may flush the batch, which closes the pass first */
+    return 1;
 }
 
 int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& v)
@@ -1733,88 +1858,95 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
         }
     }
     TICK(3);
-    static VkImageView last_v[16]; static VkSampler last_s[16];
-    static VkDescriptorSet last_set; static bool last_split; static uint32_t last_gen;
-    VkDescriptorSet set;
-    static unsigned last_epoch;
-    if (last_set && last_epoch == g_sets_epoch && last_gen == g_gen_seen && last_split == np.split &&
-        !memcmp(last_v, views, sizeof views) && !memcmp(last_s, samps, sizeof samps)) {
-        set = last_set;
-        if (g_last_entry) g_last_entry->used = cellGcm_flip_request_count();
-    } else {
-        set = descriptor_set(np, views, samps);
-        memcpy(last_v, views, sizeof views); memcpy(last_s, samps, sizeof samps);
-        last_set = set; last_split = np.split; last_gen = g_gen_seen; last_epoch = g_sets_epoch;
-    }
+    VkDescriptorSet set = pick_set(np, views, samps);
     TICK(4);
     if (!set) { g_wd_tex++; return 0; }
 
-    /* into the pass still open on these targets, or a fresh one */
-    const bool cmp = g_mode == 6;
-    const bool cont = !cmp && g_open.on && g_open.world && g_open.handle == d->depth_handle && g_open.ncol == d->n_colors &&
-                      !memcmp(g_open.colors, d->colors, d->n_colors * 4);
-    rsx_vk_native_ctx cx;
-    if (cont) cx = g_open.ctx;
-    else if (const int e = rsx_vk_native_begin_targets(d->colors, d->n_colors, d->depth_handle, &cx)) {
-        g_wd_targets++;
-        static int logs; if (logs++ < 4) fprintf(stderr, "[native] world targets refused: %d (%u colours, first %u, depth %u)\n", e, d->n_colors, d->colors[0], d->depth_handle);
-        return 0;
-    }
-    const uint32_t fw = std::min(cx.w, cx.depth_w), fh = std::min(cx.h, cx.depth_h);
-    VkRenderPass rp = scene_pass(cx.color_format, cx.n_color, cx.depth_format);
-    VkCommandBuffer cb = cx.cmd;
-    rsx_vk_native_ctx fbx = cx;
-    if (cmp) {   /* into mirrors of the targets, as they are before this draw */
+    if (g_mode == 6)
         snprintf(g_wc_info, sizeof g_wc_info, "mat %08X:%u var %08X tex %04X rt %04X blend %u atest %u term %d nv %u",
                  r.mat_table, r.mat_index, r.variant, v.tex_used, surf_mask, d->rs->blend_enable, d->rs->alpha_test_enable,
                  term_kind, m->nv);
-        if (!rp || !world_compare_begin(cx, fbx)) { rsx_vk_native_done(); return 0; }
-    }
-    VkFramebuffer fb = rp ? world_framebuffer(rp, fbx, fw, fh) : VK_NULL_HANDLE;
-    if (!fb) { g_wd_targets++; rsx_vk_native_done(); return 0; }
-    if (!cont) {
-        barrier_all(cb);   /* after whatever rendered what this samples */
-        VkQueryPool qp = VK_NULL_HANDLE;
-        const int zq = cmp ? -1 : rsx_vk_native_zpass_begin(cb, &qp);   /* a mirror draw counts no pixels */
-        VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-        rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { fw, fh } };
-        g_vk.CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        if (zq >= 0) g_nvk.CmdBeginQuery(cb, qp, (uint32_t)zq, VK_QUERY_CONTROL_PRECISE_BIT);
-        g_open.zq = zq; g_open.qpool = qp;
-        g_open.pipe = VK_NULL_HANDLE;
-        g_world_passes++;
-    }
-    if (np.pipe != g_open.pipe) g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.pipe);
-    const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
-    g_vk.CmdSetViewport(cb, 0, 1, &vpt);
-    const uint32_t x0 = std::min(d->scissor[0], fw), y0 = std::min(d->scissor[1], fh);
-    const uint32_t x1 = std::min(d->scissor[0] + d->scissor[2], fw), y1 = std::min(d->scissor[1] + d->scissor[3], fh);
-    const VkRect2D sc{ { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
-    g_vk.CmdSetScissor(cb, 0, 1, &sc);
-    g_nvk.CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, d->stencil_ref & 0xFFu);
-    g_nvk.CmdSetBlendConstants(cb, d->blend_color);
-    if (np.dbounds) g_nvk.CmdSetDepthBounds(cb, d->depth_bounds[0], d->depth_bounds[1]);
-    g_vk.CmdSetDepthBias(cb, d->depth_bits == 16u ? d->bias_units * 256.0f : d->bias_units, 0.0f, d->bias_slope);
-    const uint32_t dyn[3] = { (uint32_t)vo, (uint32_t)fo, (uint32_t)lo_off };
-    g_nvk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.layout, 0, 1, &set, 3, dyn);
-    const VkBuffer bufs[2] = { m->vb, np.gpu_term ? m->eb : g_ring.buf };
-    const VkDeviceSize offs[2] = { m->vo, to };
-    g_vk.CmdBindVertexBuffers(cb, 0, np.term_s >= 0 ? 2 : 1, bufs, offs);
-    g_vk.CmdBindIndexBuffer(cb, m->ib, m->io, VK_INDEX_TYPE_UINT16);
-    g_vk.CmdDrawIndexed(cb, m->nidx, 1, 0, 0, 0);
-    if (cmp) {   /* the engine draws the real targets next; read back at the next hook call */
-        g_vk.CmdEndRenderPass(cb);
-        rsx_vk_native_done();
-        g_world_draws++;
-        return 0;
-    }
-    g_open.on = true; g_open.world = true; g_open.handle = d->depth_handle; g_open.ctx = cx; g_open.pipe = np.pipe;
-    g_open.ncol = d->n_colors;
-    memcpy(g_open.colors, d->colors, d->n_colors * 4);
-    rsx_vk_native_done();   /* may flush the batch, which closes the pass first */
+    Geometry ge;
+    ge.bufs[0] = m->vb; ge.offs[0] = m->vo;
+    ge.bufs[1] = np.gpu_term ? m->eb : g_ring.buf; ge.offs[1] = to;
+    ge.nb = np.term_s >= 0 ? 2 : 1;
+    ge.ib = m->ib; ge.io = m->io; ge.it = VK_INDEX_TYPE_UINT16; ge.count = m->nidx;
+    const int drawn = record_draw(d, np, set, vo, fo, lo_off, ge);
     TICK(5);
-    g_world_draws++;
-    return 1;
+    if (drawn) g_world_draws++;
+    return drawn;
+}
+
+/* ---- every other draw ------------------------------------------------------
+ * The HUD, particles, trails, effects: dynamic geometry, which the engine
+ * decodes (g_rsx_engine_late, patch 0046), drawn with a pipeline of ours for
+ * the engine's program pair, in the same render passes as the world.
+ * HDFURY_NATIVE_LATE=0 leaves them to the engine. */
+struct LPipe { NPipe np; uint32_t tex_used = 0; };
+std::unordered_map<uint64_t, LPipe> g_lpipes;
+unsigned long long g_late_draws, g_late_pipe, g_late_other;
+int late_draw(const rsx_engine_late_draw* l)
+{
+    const rsx_engine_native_draw* d = l->d;
+    if (!d->n_colors || d->rs->depth_bounds_test || l->fp_bytes > kFpRange || !l->count || !l->stride) { g_late_other++; return 0; }
+    if (g_mode == 6) {   /* compare: a sample now and then */
+        if (d->n_colors != 1) return 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < g_wc_next || g_wc_cur.before || g_wc_skip-- > 0) return 0;
+        g_wc_skip = rand() % 700;
+        static const int wc_ms = getenv("HDFURY_WC_MS") ? atoi(getenv("HDFURY_WC_MS")) : 500;
+        g_wc_next = now + std::chrono::milliseconds(wc_ms);
+    }
+    sync_views();
+    if (!g_nvk.ready) {
+        rsx_vk_native_ctx c;
+        if (rsx_vk_native_begin(d->depth_handle, &c) != 0 || !nvk_init(&c)) return 0;
+    }
+    auto it = g_lpipes.find(l->key);
+    if (it == g_lpipes.end()) {
+        it = g_lpipes.emplace(l->key, LPipe{}).first;
+        rsx_engine_translation t;
+        if (rsx_draw_engine_translate(&t) == 0 && t.key == l->key && t.layout.stride == l->stride) {
+            it->second.np = build_pipeline(t, 0xFFu, false);
+            it->second.tex_used = t.tex_used;
+        }
+    }
+    const NPipe& np = it->second.np;
+    if (!np.pipe) { g_late_pipe++; return 0; }
+    if (!g_default_sampler) { rsx_be_sampler_desc z{}; g_default_sampler = rsx_vk_native_sampler(&z); }
+    VkImageView views[16]; VkSampler samps[16];
+    for (uint32_t u = 0; u < 16; u++) {
+        const int cube = (np.cube >> u) & 1;
+        VkImageView iv = VK_NULL_HANDLE;
+        if (l->tex_mask >> u & 1u) iv = rsx_vk_native_texture_view(l->textures[u], cube);
+        views[u] = iv ? iv : rsx_vk_native_unbound_view(cube);
+        samps[u] = iv ? rsx_vk_native_sampler(&l->samplers[u]) : g_default_sampler;
+        if (!views[u] || !samps[u]) { g_late_other++; return 0; }
+    }
+    const uint32_t vbytes = (l->indices ? l->n_verts : l->count) * l->stride;
+    uint64_t vo, fo, vb, ib = 0;
+    if (!ring_alloc(RSX_ENGINE_VP_CB_BYTES, kUboAlign, &vo)) { g_late_other++; return 0; }
+    memcpy(g_ring.p + vo, l->vp_cb, RSX_ENGINE_VP_CB_BYTES);
+    if (!ring_alloc(l->fp_bytes, kUboAlign, &fo)) { g_late_other++; return 0; }
+    memcpy(g_ring.p + fo, l->fp_cb, l->fp_bytes);
+    if (vbytes > kRing / 8 || !ring_alloc(vbytes, 16, &vb)) { g_late_other++; return 0; }
+    memcpy(g_ring.p + vb, l->verts, vbytes);
+    Geometry ge;
+    ge.bufs[0] = g_ring.buf; ge.offs[0] = vb;
+    ge.count = l->count;
+    if (l->indices) {
+        if (l->count > kRing / 32 || !ring_alloc((uint64_t)l->count * 4, 4, &ib)) { g_late_other++; return 0; }
+        memcpy(g_ring.p + ib, l->indices, (size_t)l->count * 4);
+        ge.ib = g_ring.buf; ge.io = ib; ge.it = VK_INDEX_TYPE_UINT32;
+    }
+    VkDescriptorSet set = pick_set(np, views, samps);
+    if (!set) { g_late_other++; return 0; }
+    if (g_mode == 6)
+        snprintf(g_wc_info, sizeof g_wc_info, "late key %08X into %08X %ux%u tex %04X blend %u count %u",
+                 (uint32_t)l->key, d->sf->color_offset[0], d->sf->clip_w, d->sf->clip_h, l->tex_mask, d->rs->blend_enable, l->count);
+    const int drawn = record_draw(d, np, set, vo, fo, 0, ge);
+    if (drawn) g_late_draws++;
+    return drawn;
 }
 
 /* Transform constant i, as the walker holds it (f32 bit patterns). */
@@ -1848,6 +1980,43 @@ void res_log(const rsx_engine_native_draw* d)
     }
 }
 
+/* HDFURY_NATIVE_REST=1: the draws left to the engine, every 10 s, per frame:
+ * by target, topology, blending, vertex program and the sampled units'
+ * kinds (T a texture, R a render target). */
+void rest_census(const rsx_engine_native_draw* d, uint32_t id)
+{
+    static const bool on = getenv("HDFURY_NATIVE_REST") != nullptr;
+    if (!on) return;
+    static auto t0 = std::chrono::steady_clock::now();
+    static unsigned flip0 = cellGcm_flip_request_count();
+    static std::map<std::string, unsigned> n;
+    static unsigned runs; static std::string last; static std::map<std::string, unsigned> run_n;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    std::string tex;
+    for (uint32_t u = 0; u < 16; u++) {
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(w, u, &t);
+        tex += !t.enabled ? "" : rsx_draw_engine_surface_at(t.location, t.offset) ? "R" : "T";
+    }
+    char tgt[96], key[256];
+    snprintf(tgt, sizeof tgt, "%s%08X %ux%u", d->sf->color_target ? "" : "depth ", d->sf->color_target ? d->sf->color_offset[0] | d->sf->color_location[0] << 31 : d->sf->zeta_offset,
+             d->sf->clip_w, d->sf->clip_h);
+    snprintf(key, sizeof key, "%-26s %s topo %d blend %u depth %u%u vp %04X units %s", tgt, id ? "EDGE" : "    ", (int)d->topology,
+             d->rs->blend_enable, d->rs->depth_test, d->rs->depth_write, (unsigned)(active_vp() & 0xFFFF), tex.c_str());
+    n[key]++;
+    if (last != tgt) { runs++; run_n[tgt]++; last = tgt; }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - t0 < std::chrono::seconds(10)) return;
+    const double f = std::max(1u, cellGcm_flip_request_count() - flip0);
+    std::vector<std::pair<unsigned, std::string>> v;
+    unsigned total = 0;
+    for (auto& [k, c] : n) { v.push_back({ c, k }); total += c; }
+    std::sort(v.rbegin(), v.rend());
+    fprintf(stderr, "[rest] %.1f draws a frame left to the engine, in %.1f target runs, %zu kinds\n", total / f, runs / f, v.size());
+    for (size_t i = 0; i < v.size() && i < 45; i++) fprintf(stderr, "[rest] %6.1f  %s\n", v[i].first / f, v[i].second.c_str());
+    n.clear(); runs = 0; run_n.clear(); t0 = now; flip0 = cellGcm_flip_request_count();
+}
+
 /* The engine's native hook (patch 0042): before the engine fetches the
  * geometry or looks up a pipeline. */
 int native_draw(const rsx_engine_native_draw* d)
@@ -1870,7 +2039,8 @@ int native_draw(const rsx_engine_native_draw* d)
         world_compare_check();
         if (!id || d->sf->color_target == 0 || d->n_colors != 1) return 0;
         const auto now = std::chrono::steady_clock::now();
-        if (now < g_wc_next) return 0;
+        if (now < g_wc_next || g_wc_skip-- > 0) return 0;
+        g_wc_skip = rand() % 700;   /* any draw of a frame, not the first */
         const Record r = g_rec[id & (kRecords - 1)];
         const Variant* v = material(d, r);
         if (!v) return 0;
@@ -1887,6 +2057,15 @@ int native_draw(const rsx_engine_native_draw* d)
                     g_world_draws, g_world_passes, g_wd_no_var, g_wd_state, g_wd_tex, g_wd_mesh, g_wd_const, g_wd_targets,
                     g_sets.size(), g_gen_changes, g_sets_freed, g_wmeshes.size(), g_ntex.size(), g_ntex_refresh, g_ntex_rehash, g_ntex_unwatched,
                     g_wd_term_cpu, g_wd_term_slow, g_edge_built, g_edge_fail, g_edge_moved);
+            fprintf(stderr, "[native] %llu other draws native, %zu pipelines; left to the engine: no pipeline %llu, other %llu\n",
+                    g_late_draws, g_lpipes.size(), g_late_pipe, g_late_other);
+            if (g_count_closes) {
+                static unsigned f0; const unsigned f = cellGcm_flip_request_count();
+                const uint64_t base = (uint64_t)&hdfury_native_on;
+                fprintf(stderr, "[closes] %u frames; native_on at %llx\n", f - f0, (unsigned long long)base);
+                for (auto& [a, c] : g_closes) fprintf(stderr, "[closes] %lld %.2f\n", (long long)(a - base), (double)c / std::max(1u, f - f0));
+                g_closes.clear(); f0 = f;
+            }
             /* walker time per second, by part (making meshes and textures within mesh and textures) */
             fprintf(stderr, "[native] world ms/s: mesh %.1f (making %.1f), textures %.1f (making %.1f), constants %.1f, "
                     "term %.1f, set %.1f, record %.1f\n",
@@ -1902,15 +2081,17 @@ int native_draw(const rsx_engine_native_draw* d)
             fprintf(stderr, "[native] first use ms: edge %s, texture %s; worst world hook %.1f ms\n",
                     c(g_c_edge), c(g_c_tex), g_c_draw.worst / 1e6);
         }
-        if (!id) return 0;
+        if (!id) { rest_census(d, id); return 0; }
         static const bool shadows = !(getenv("HDFURY_NATIVE_SHADOW") && *getenv("HDFURY_NATIVE_SHADOW") == '0');   /* 0: the engine's (A/B) */
         if (d->sf->color_target == 0 && shadows) goto shadow;
         if (d->sf->color_target == 0) return 0;
         const Record r = g_rec[id & (kRecords - 1)];
         struct T0 { uint64_t t = clk_ns(); ~T0() { g_c_draw.add(clk_ns() - t); } } timer0;
         const Variant* v = material(d, r);
-        if (!v) { g_wd_no_var++; return 0; }
-        return world_draw(d, r, *v);
+        if (!v) { g_wd_no_var++; rest_census(d, id); return 0; }
+        const int drawn = world_draw(d, r, *v);
+        if (!drawn) rest_census(d, id);
+        return drawn;
     }
 shadow:
     sync_views();
@@ -1931,7 +2112,8 @@ shadow:
     /* Into the render pass still open on this target (no other recording since:
      * the backend would have closed it), or a fresh one. */
     static const bool merge = !(getenv("HDFURY_NATIVE_MERGE") && *getenv("HDFURY_NATIVE_MERGE") == '0');   /* 0: a pass per draw (A/B) */
-    const bool cont = merge && !cmp && g_open.on && !g_open.world && g_open.handle == d->depth_handle;
+    const bool cont = merge && !cmp && g_open.on && !g_open.world && g_open.handle == d->depth_handle &&
+                      (g_open.zq >= 0 || rsx_vk_native_zpass_left() > 0);
     rsx_vk_native_ctx cx;
     if (cont) cx = g_open.ctx;
     else if (rsx_vk_native_begin(d->depth_handle, &cx)) { g_declined++; return 0; }   /* closes an open pass */
@@ -1993,16 +2175,15 @@ shadow:
 
     if (!cont) {
         barrier_all(c->cmd);   /* a native world pass may have sampled this map */
-        VkQueryPool qp = VK_NULL_HANDLE;
-        g_open.zq = cmp ? -1 : rsx_vk_native_zpass_begin(c->cmd, &qp);   /* as for world passes */
-        g_open.qpool = qp;
+        rsx_vk_native_zpass_arm(c->cmd);
+        g_open.ctx = cx; g_open.zq = -1;
         VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
         rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = { { 0, 0 }, { c->depth_w, c->depth_h } };
         g_vk.CmdBeginRenderPass(c->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        if (g_open.zq >= 0) g_nvk.CmdBeginQuery(c->cmd, qp, (uint32_t)g_open.zq, VK_QUERY_CONTROL_PRECISE_BIT);
         g_open.pipe = VK_NULL_HANDLE;
         g_passes++;
     }
+    if (!cmp) count_begin(c->cmd);
     if (pipe != g_open.pipe) g_vk.CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
     g_vk.CmdSetViewport(c->cmd, 0, 1, &vpt);
@@ -2018,8 +2199,7 @@ shadow:
     g_vk.CmdBindIndexBuffer(c->cmd, m->ib, m->io, VK_INDEX_TYPE_UINT16);
     g_vk.CmdDrawIndexed(c->cmd, m->nidx, 1, 0, 0, 0);
     if (cmp || !merge) {
-        if (g_open.zq >= 0) g_nvk.CmdEndQuery(c->cmd, g_open.qpool, (uint32_t)g_open.zq);
-        g_open.zq = -1;
+        count_end();
         g_vk.CmdEndRenderPass(c->cmd);
     } else {   /* left open for the next native draw on this target; the backend closes it */
         g_open.on = true; g_open.handle = d->depth_handle; g_open.ctx = cx; g_open.pipe = pipe; g_open.world = false;
@@ -2047,6 +2227,8 @@ extern "C" int hdfury_native_on(void)
             /* another observer needs every method; nor for an A/B */
             if (!g_prev_mobs && !(getenv("HDFURY_NATIVE_BITS") && *getenv("HDFURY_NATIVE_BITS") == '0')) method_table();
             g_rsx_engine_native = native_draw;
+            if ((g_mode == 5 || g_mode == 6) && !(getenv("HDFURY_NATIVE_LATE") && *getenv("HDFURY_NATIVE_LATE") == '0'))
+                g_rsx_engine_late = late_draw;
             g_rsx_vk_native_close = native_close;
             fprintf(stderr, "[native] HDFURY_NATIVE=%s\n", e);
         }

@@ -1,0 +1,175 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1751,6 +1751,8 @@
+ void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
+ /* A port's native draw (local patch; rsx_draw_engine.h). */
+ int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
++int (*volatile g_rsx_engine_late)(const rsx_engine_late_draw* l);
++static u64 s_pipeline_key;   /* eng_pipeline_get's last (local patch) */
+ u32 (*volatile g_rsx_engine_scene_read)(u32 handle, u32 tw, u32 th, u32 w, u32 h, u64 serial,
+                                         const rsx_dsp_surface* sf);
+ /* The walker's register file and transform program/constants, read-only,
+@@ -2769,6 +2771,7 @@
+      * a host API matches the two against each other. */
+     key = eng_fnv1a(&rt_count, sizeof rt_count, key);
+     key = rsx_draw_engine_hash_render_state(rs, key);
++    s_pipeline_key = key;
+ 
+     u32 slot = eng_pipeline_slot(key);
+     if (!s_translate.on) {   /* translate-only (rsx_draw_engine_translate): no cache, no pipeline */
+@@ -3021,7 +3024,7 @@
+  * one mapping, a component not aligned to its size within the record. */
+ static int dc_raw_plan(const rsx_vertex_layout_plan* layout)
+ {
+-    if (s_raw_off || s_raw_force_off || !g.be->draw_raw || !dc.range_remapped ||
++    if (s_raw_off || s_raw_force_off || g_rsx_engine_late || !g.be->draw_raw || !dc.range_remapped ||
+         dc.inl || dc.n_immediate)
+         return 0;
+     const rsx_vertex_fetch_plan* p = &dc.fetch_plan;
+@@ -3116,7 +3119,7 @@
+                             const rsx_dsp_index_array* ia, u32 ia_loc, u32 esz, u32 base_index,
+                             int restart_en, u32 restart_val)
+ {
+-    if (s_raw_off || s_raw_idx_off || s_raw_force_off || s_remap_range_off || !allow_remap ||
++    if (s_raw_off || s_raw_idx_off || s_raw_force_off || g_rsx_engine_late || s_remap_range_off || !allow_remap ||
+         prim != RSX_PRIMITIVE_TRIANGLES || dc.n_idx != 1 || dc.n_arr || dc.inl ||
+         dc.n_immediate || !g.be->draw_raw)
+         return 0;
+@@ -4139,6 +4142,8 @@
+      * the port draws it, only the bookkeeping the rest of the engine relies on
+      * remains: the depth target's first-bind clear, the draw count and its
+      * "written" serial. */
++    rsx_engine_native_draw late_nd;
++    int late = 0;
+     if (g_rsx_engine_native) {
+         rsx_be_render_state nrs;
+         rsx_draw_engine_decode_render_state(&g.rsx, &nrs);
+@@ -4213,6 +4218,8 @@
+                 }
+                 return;
+             }
++            late_nd = nd;
++            late = 1;
+         }
+     }
+ 
+@@ -4358,6 +4365,25 @@
+         g.zdepths[zslot].had_write = 0;
+     }
+ 
++    /* A port's native draw, offered again (local patch, rsx_draw_engine.h). */
++    if (late && g_rsx_engine_late && !dc.raw && !pipeline_is_fixed && !s_dbz.unit && !vtex_mask &&
++        topology == RSX_TOPOLOGY_TRIANGLES) {
++        late_nd.rs = &rs;
++        const rsx_engine_late_draw l = {
++            .d = &late_nd, .key = s_pipeline_key, .verts = dc.verts, .stride = layout.stride, .n_verts = dc.n_verts,
++            .indices = indexed ? g.indices : NULL, .count = n_draw, .textures = textures, .samplers = samplers,
++            .tex_mask = tex_mask, .vp_cb = g.vp_cb, .fp_cb = g.fp_cb, .fp_bytes = fp_bytes };
++        if (g_rsx_engine_late(&l)) {
++            g.guest_draws++;
++            if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
++            if (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) {
++                g.zdepths[zslot].had_write = 1;
++                eng_zdepth_wrote(zslot, &sf);
++            }
++            return;
++        }
++    }
++
+     u32 handles[RSX_BE_MAX_COLOR_TARGETS];
+     for (u32 i = 0; i < n_targets; i++) handles[i] = g.surfaces[targets[i]].handle;
+     g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -386,6 +386,27 @@
+     float depth_bounds[2];
+ } rsx_engine_native_draw;
+ extern int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
++/* A port's native draw, offered again (local patch) when the hook above
++ * declined it and the engine has done its own work up to recording it: the
++ * geometry decoded (a triangle list, indexed or not, float4 attributes in the
++ * layout rsx_draw_engine_translate reports), the textures resolved, the
++ * constant blocks built. Non-zero: drawn. Installing it turns the engine's raw
++ * vertex streams off. Walker thread. */
++typedef struct rsx_engine_late_draw {
++    const rsx_engine_native_draw* d;
++    u64 key;                         /* the engine's pipeline identity */
++    const u8* verts;
++    u32 stride, n_verts;
++    const u32* indices;              /* NULL: the vertices in order */
++    u32 count;                       /* indices, or vertices */
++    const u32* textures;             /* [16] handles, for the units in tex_mask */
++    const rsx_be_sampler_desc* samplers;
++    u32 tex_mask;
++    const u8* vp_cb;                 /* RSX_ENGINE_VP_CB_BYTES */
++    const u8* fp_cb;
++    u32 fp_bytes;
++} rsx_engine_late_draw;
++extern int (*volatile g_rsx_engine_late)(const rsx_engine_late_draw* l);
+ /* A port's hand in what a draw reads (local patch): the draw, into *sf, samples
+  * the top-left w x h of render target `handle` (tw x th), last written at
+  * `serial`. The engine target to sample, whole, instead (it stays the port's),
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -5800,18 +5800,30 @@
+     VK_LOG("zpass: pixel counts measured\n");
+ }
+ 
+-/* A port's native pass while the counter is on (local patch): one query
+- * around the whole pass, reset here (outside it). A report sums every query
+- * since the clear, so the count is the same as a query per draw. -1 if the
+- * counter is off. */
+-int rsx_vk_native_zpass_begin(VkCommandBuffer cb, VkQueryPool* pool)
++/* A port's native passes and the counter (local patch): the next few queries
++ * are reset before a pass begins, to be taken inside it, one for each run of
++ * draws the guest counts. A report sums every query since the clear, so the
++ * count is the same as a query per draw. */
++#define VK_ZP_ARM 16u
++static u32 s_zp_armed_end;
++void rsx_vk_native_zpass_arm(VkCommandBuffer cb)
+ {
+     vk_zp_setup();
+-    if (!s_zp.enabled || s_zp.on != 1) return -1;
+-    const u32 q = s_zp.next++ % VK_ZP_QUERIES;
+-    pvkCmdResetQueryPool(cb, s_zp.pool, q, 1);
++    if (s_zp.on != 1) return;
++    const u32 at = s_zp.next % VK_ZP_QUERIES;
++    const u32 n = VK_ZP_QUERIES - at < VK_ZP_ARM ? VK_ZP_QUERIES - at : VK_ZP_ARM;   /* not across the ring's end */
++    pvkCmdResetQueryPool(cb, s_zp.pool, at, n);
++    s_zp_armed_end = s_zp.next + n;
++}
++int rsx_vk_native_zpass_left(void)
++{
++    return s_zp.on == 1 && s_zp.enabled ? (int)(s_zp_armed_end - s_zp.next) : 1;
++}
++int rsx_vk_native_zpass_take(VkQueryPool* pool)
++{
++    if (s_zp.on != 1 || !s_zp.enabled || (int)(s_zp_armed_end - s_zp.next) <= 0) return -1;
+     *pool = s_zp.pool;
+-    return (int)q;
++    return (int)(s_zp.next++ % VK_ZP_QUERIES);
+ }
+ 
+ /* A port's native draws (hdfury-recomp local patch; rsx_vulkan_backend.h). */
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -191,11 +191,14 @@
+  * still use such objects: let them finish before freeing any. */
+ u32 rsx_vk_native_generation(void);
+ VkImageView rsx_vk_native_dead_view(u32 i);
+-/* While the guest's pixel counter is on: a query (in *pool), reset in `cb`
+- * outside any render pass, to begin after a native pass begins and end
+- * before it ends; -1 while the counter is off. A port ends its pass when the
+- * guest enables, clears or reports the counter. */
+-int rsx_vk_native_zpass_begin(VkCommandBuffer cb, VkQueryPool* pool);
++/* The guest's pixel counter and native passes: _arm before each pass begins
++ * (outside any), then, inside it, _take a query to begin before a draw while
++ * the counter is on (-1 while it is off); end it before the pass ends and
++ * when the guest enables, clears or reports the counter. _left: how many more
++ * this pass may take (end it at 0). */
++void rsx_vk_native_zpass_arm(VkCommandBuffer cb);
++int rsx_vk_native_zpass_left(void);
++int rsx_vk_native_zpass_take(VkQueryPool* pool);
+ /* A host-visible, mapped buffer from the backend's allocator. 0 on success. */
+ int rsx_vk_native_host_buffer(unsigned long long size, unsigned usage, VkBuffer* buf,
+                               VkDeviceMemory* mem, void** ptr);
