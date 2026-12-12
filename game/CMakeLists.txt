@@ -354,6 +354,7 @@ set(HDFURY_PPU_OWNED
     003AC430    # did the last flip keep up (dynres.cpp: HDFURY_DYNRES)
     003A6880    # Edge submission builder (edge_submit.cpp)
     0004DF2C    # ship reflection maps from light probes (light_probes.cpp)
+    00479C50    # the Wws job queue barrier: a batch returned (light_probes.cpp)
     003A8190    # draw list to the SPU (LiveRcsBlackBox) (live_rcs.cpp)
     0051C9E4    # the game's printf (autosave_probe.cpp, diagnostics)
     0051C974    # the game's other printf (autosave_probe.cpp, diagnostics)

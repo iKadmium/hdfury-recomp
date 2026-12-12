@@ -17,7 +17,27 @@ command line GET into LS 0xD00 (16 commands `0x00C00001` + descriptor EA per
 line); its module is the code GET into LS 0x4000, matched against the lifted
 module manifest.
 
-## Race, 2 s, 6 SPU worker threads (2026-12-08)
+## Race, 2 s (2026-12-12): what is left
+
+After the native Edge builder, the native RCS interpreter, native MP3 and
+the native reflection maps, no EdgeGeom, LiveRcsBlackBox or LibMP3 job runs
+in a race, nor the first LightProbes module. What does (laptop, Release,
+`HDFURY_JM_TRACE`, a 2 s window in a race):
+
+| Queue (workload) | Module | Jobs/s | Host µs/job | Core % | In bytes/job | Out bytes/job | Notes |
+|---|---|---|---|---|---|---|---|
+| RayMesh | 6a9bbdb29c7f | 3,321 | 111 | 41.8 | 52 K | 176 | Gameplay: ray casts against collision meshes. |
+| Trails | 28740c17410f | 476 | 158 | 11.1 | 12 K | 16 K | Ship trails; output to RSX local memory too. |
+| SweepVolume | a9e29d81b8f6 | 476 | 65 | 3.6 | 22 K | 1 K | Gameplay: swept-volume collision. |
+| LightProbes | 3e9c2e337ef0 | 68 | 253 | 3.0 | 3.8 K | 20 K | Streams probes into the 32 slots the reflection maps blend (8 KB out from 1.5 KB in). |
+| MaintParticles | not lifted (code at 0x6B3000) | 266 | 70 | 2.5 | 18 K | 9.7 K | Runs interpreted. |
+| MagstripWake | 531d754cc81f | 348 | 50 | 2.0 | 26 K | 26 K | |
+| MaintParticles | b35e9862e6d5 | 93 | 40 | 1.0 | 14 K | 7 K | |
+| SingleSpu (own SPURS instance) | 565d16c56e0a | 59 | 132 | 0.8 | 16 K | 128 | |
+
+About 66% of a core of job time, plus the job manager's own.
+
+## Race, 2 s, 6 SPU worker threads (2026-12-08, before the native Edge builder and RCS interpreter)
 
 Host time is per job, including the job manager's own work for it (code and
 input DMA, context switch, bookkeeping). Core % = share of one host core.
@@ -139,7 +159,10 @@ Race results (2026-12-08):
 - workload (SPURS_ADMIT_STATS, A-B-B-A, last-second samples): EdgeGeom
   ~129% -> ~88% of a core; all SPU jobs ~356% -> ~296%.
 
-### Still on the SPU
+### Still on the SPU (as of 2026-12-08; since gone)
+
+The SPU-side submissions below stopped with the native RCS interpreter
+(LiveRcsBlackBox, next section): a 2026-12-12 race runs no EdgeGeom job.
 
 - The rest of Edge (~11k jobs/s in a race) is queued by the SPU: the
   LiveRcsBlackBox job module (c94c11297c60) PUTs Edge job commands (8 bytes,
@@ -326,6 +349,50 @@ clocks, the last 30 s of a race): process CPU 2.39 / 2.81 / 2.80 / 2.58
 cores busy, about 0.3 cores (11%) less; RSX work p50 5.13 / 5.29 / 5.13 /
 5.24 ms, the same; 59.5 fps (vsync) throughout, no GPU errors.
 
-Next: the job manager's completion done natively (no job at all); the
+No job at all (the job queue, clean-room notes). The queue's command line
+(128 bytes, e.g. 0x00794C80) takes 16 commands of 8 bytes: run a job
+(0x00600001 / 0x00800001 + the descriptor's address; the submit 0x0047A1A4
+via 0x00479F18) or sync (0x00000002 + a sync object; via 0x00479FC4). The
+game's barrier (0x00479C50, every queue's; r3 the queue object) waits until
+the job manager's workers have consumed the queue up to its latest sync: a
+row of u16 read positions, one per worker, against the queue's write
+position. A submit also wakes the workers (0x004794C0: cellSpursReadyCount
+Store with the queue's SPURS and workload id, +4 and +8 of the queue
+object); a sync does not. With no job submitted, nothing woke the workers,
+they never reached the sync, and the barrier spun for ever (the hang; found
+by sampling the stuck run, PS3_SAMPLE). So the port now owns the barrier as
+well: for the LightProbes queue (the builder's: a global at TOC-0x6CF4, +
+0x10), when maps were filed since its last barrier and no job went in, it
+makes the game's own wake-up call first; the workers wake, pass the sync,
+and the barrier returns. Race: 9,041 maps, 0 jobs, 565 wake-ups (one a
+batch), pictures right. HDFURY_LIGHT_PROBES_KICK=0: one token job a batch
+instead; HDFURY_LIGHT_PROBES=nojob (diagnostics): the hang.
+
+The same applies to any queue whose jobs the port does itself (see "what
+is left" above; Edge needs none of it: its jobs are already not submitted).
+
+Next for reflections: the
 probe streaming (likely the second module) natively too; better looks, e.g.
 the probes as prefiltered cube maps rather than a 64x32 blur.
+
+## Headroom: what bounds an uncapped frame (Odin, 2026-12-12)
+
+Uncapped (HDFURY_VBLANK_HZ=240, PS3RECOMP_GCM_FLIP_PACING=beat,
+GCM_FLIP_VSYNC_STALL=0; headless, same clocks): 95-106 fps. The game's main
+thread is the limit (it never waits on the RSX: "game waiting" 0.02-0.08
+ms); the RSX thread works 4.5-5.6 ms a frame. Profile of the main thread
+(HDFURY_LSAMPLE): ~40% inclusive in the Wws job-queue barrier
+(0x0047A090 -> 0x00479C50), spinning until SPU jobs finish. By workload
+(HDFURY_BARRIER_STATS, ms of waiting per second over all threads, three
+10 s windows): RayMesh 97-455, SweepVolume ~62, MaintParticles 0-189,
+everything else < 0.1. So the gameplay jobs the main thread waits on
+(RayMesh above all) are on the critical path: each ms a frame they cost is
+~10 fps at this rate. The rest of the main thread is the lifted game code
+itself, with the runtime's memory-access helpers (vm_*_mm) prominent.
+
+The laptop, uncapped the same way (headless, CPU clock 181-190%): 106-111
+fps, also bound by the main thread, but waiting on jobs is only ~7-15% of
+it there (SweepVolume 50-63 ms/s, MaintParticles 0-97, RayMesh 2-29): with
+more and faster cores for the SPU workers, the jobs finish sooner. So native
+gameplay jobs pay off most on the Odin and weaker devices; past ~110-120 fps
+on either, the limit is the recompiled game code itself.
