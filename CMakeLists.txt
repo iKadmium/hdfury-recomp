@@ -26,6 +26,10 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# The menus' libraries (SDL3, FreeType, RmlUi) and the menus.
+include(cmake/UiDeps.cmake)
+add_subdirectory(ui)
+
 # The setup tool: the user's disc and the game's updates to a data root
 # (needs no game data to build).
 add_subdirectory(setup)
