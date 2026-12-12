@@ -211,7 +211,7 @@ const S = {
   dev: 'odin', pad: 'xbox', input: 'pad',
   screen: 'welcome', stack: [], focus: {}, modal: null, toast: null,
   tab: 0, dlFail: false, savesPicked: null,
-  set: { res: 0, mode: 0, fps: 0, aa: 0, vsync: 0, vib: 0, prompts: 0, swap: 0, touchc: 0, master: 100, music: 80, fx: 100, lang: 0, intro: 0, start: 0 },
+  set: { res: 0, mode: 0, fps: 0, aa: 0, vsync: 0, ctl: 0, vib: 0, prompts: 0, swap: 0, touchc: 0, master: 100, music: 80, fx: 100, lang: 0, intro: 0, start: 0 },
   timers: [],
 };
 const os = () => DEVICES[S.dev].os;
@@ -227,7 +227,12 @@ const TABS = () => [
     desktop() && { k: 'vsync', lab: 'VSync', vals: ['On', 'Off'], d: 'Waits for the display before showing each frame. Off can tear, but responds a little sooner.' },
   ]},
   { name: 'Controls', rows: [
-    { k: 'remap', lab: 'Remap buttons', act: 'remap', d: 'Choose which button does each action: accelerate, air brakes, fire, absorb, look behind.' },
+    { k: 'ctl', lab: 'Control style', vals: ['Original', 'Modern', 'Custom'], d: () => [
+      'The layout the game shipped with on the PS3.',
+      'R2 accelerates and L2 brakes: the air brakes are worked for you, on the side the corner needs. Trigger driving, like most racing games today.',
+      'Your own layout, set up in Customise buttons.',
+    ][S.set.ctl] },
+    { k: 'remap', lab: 'Customise buttons', act: 'remap', d: 'Choose which button does each action: accelerate, air brakes, fire, absorb, look behind. Changing a button switches Control style to Custom, starting from the style you had.' },
     { k: 'vib', lab: 'Vibration', vals: ['On', 'Off'], d: 'Rumble on impacts and weapon hits, on controllers that have it.' },
     { k: 'prompts', lab: 'Button prompts', vals: ['Automatic', 'Xbox', 'PlayStation', 'Nintendo'], d: 'The button labels these menus show. Automatic follows the connected controller. The game\'s own screens always show PlayStation buttons.' },
     { k: 'swap', lab: 'Swap confirm and back', vals: ['Off', 'On'], d: 'Off: the bottom face button confirms and the right one goes back. On: the other way round.' },
@@ -491,7 +496,7 @@ function updateDesc() {
   const r = t.rows[S.focus[fkey()] || 0];
   if (!r) return;
   const live = r.k === 'res' || r.k === 'lang' ? (S.stack.includes('pause') ? 'Applies when you go back to the launcher.' : 'Applies when the game starts.') : (r.act ? '' : 'Changes straight away.');
-  d.innerHTML = `<h3>${esc(r.lab)}</h3><p>${esc(r.d)}</p>${live ? `<span class="tag">${esc(live)}</span>` : ''}`;
+  d.innerHTML = `<h3>${esc(r.lab)}</h3><p>${esc(typeof r.d === 'function' ? r.d() : r.d)}</p>${live ? `<span class="tag">${esc(live)}</span>` : ''}`;
 }
 function axis() { if (S.modal) return MODALS[S.modal]().h ? 'h' : 'v'; return SCREENS[S.screen].axis; }
 
@@ -541,7 +546,7 @@ const ACTS = {
   quit: () => toast('Quits the game'),
   quitask: () => openModal('quit'),
   licences: () => toast('A scrolling page of each library\'s licence'),
-  remap: () => toast('The remap screen: each action, press a button to change it'),
+  remap: () => { S.set.ctl = 2; toast('The remap screen: each action, press a button to change it'); },
   opendir: () => toast('Opens ' + saveDir()),
   savedir: () => openModal('savedir'),
   saveA: () => { S.savesPicked = 'Documents/WipEout HD/saves'; openModal('copysaves'); },

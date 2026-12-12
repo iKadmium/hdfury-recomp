@@ -131,7 +131,8 @@ needs a restart.
 | | Frame rate | 60 fps, 30 fps (battery saver) |
 | | Edge smoothing | On, Off |
 | | VSync | On, Off (desktop only) |
-| Controls | Remap buttons | a screen: each action, its button, press to change |
+| Controls | Control style | Original, Modern, Custom. Original: the PS3 layout. Modern: R2 accelerates, L2 brakes with the air brakes worked automatically for the corner (details to be workshopped). Custom: the player's own layout |
+| | Customise buttons | a screen: each action, its button, press to change; changing one switches Control style to Custom, starting from the current style |
 | | Vibration | On, Off |
 | | Button prompts | Automatic, Xbox, PlayStation, Nintendo |
 | | Swap confirm and back | Off, On |
@@ -216,3 +217,6 @@ The game's name appears as text. No Sony or Studio Liverpool logos or art.
 - Remapping: map SDL gamepad buttons to the PS3 pad, so the game's own
   prompts keep making sense. The game always shows PlayStation glyphs in its
   own menus.
+- The Modern control style: how the automatic air brake reads the corner
+  (track direction ahead, steering input, or both), how strong it is, and
+  what L2 does on a straight. To be workshopped.
