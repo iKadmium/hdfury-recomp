@@ -36,4 +36,10 @@ struct InstallReport {
 /* Throws Error with a message meant for the user. */
 InstallReport install(const InstallOptions& opt, Progress& progress);
 
+/* The game's executable alone, as the build needs it: USRDIR/EBOOT.BIN out
+ * of the 02.51 update package, decrypted and checked against kEbootSha256,
+ * written to out_elf. No disc needed (the build reads only the executable;
+ * the package is the one Sony's update server gives anyone). Throws Error. */
+void extract_eboot(const std::filesystem::path& pkg_0251, const std::filesystem::path& out_elf);
+
 }  // namespace hdfury::setup

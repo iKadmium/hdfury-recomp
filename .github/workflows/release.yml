@@ -1,0 +1,121 @@
+# Release builds: the full game for Windows x64, Linux x64 and Linux arm64.
+#
+# The game's code is recompiled from its 02.51 executable, which the build
+# needs and the repository never holds. It comes from where any player's
+# install gets it: Sony's update server hands out the 02.51 update package to
+# anyone, and `hdfury-setup eboot` downloads it (checked against the SHA-1
+# the server lists), decrypts its EBOOT.BIN and checks the result against
+# the one executable this port is built from. No disc image is involved.
+# Only the finished executables are uploaded; the executable, the update
+# package and the lifted source stay on the runner and go with it.
+#
+# Run by hand (Actions > release > Run workflow) or by pushing a v* tag, which
+# also makes a draft GitHub release with the packages.
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+    # Temporary (this PR): one full run before merging; removed after.
+    branches: [ci/release-build]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [windows-x64-release, linux-x64-release, linux-arm64-release]
+    env:
+      HDFURY_SKIP_IMAGE_BUILD: "1"
+    steps:
+      # The lifted source is ~1.9 GB and each build tree 2-4 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build dev container
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .devcontainer/Dockerfile
+          tags: hdfury/dev:latest
+          load: true
+          cache-from: type=gha,scope=dev-image
+          cache-to: type=gha,scope=dev-image,mode=max
+
+      - name: Make checkout writable
+        run: chmod -R a+rwX .
+
+      - name: The game's executable, from Sony's update server
+        run: |
+          tools/dev.sh cmake --preset linux-x64-release
+          tools/dev.sh cmake --build --preset linux-x64-release --target hdfury-setup
+          tools/dev.sh build/linux-x64-release/setup/hdfury-setup eboot --out data/elf/EBOOT.elf --dir data/updates
+
+      # Configure lifts the executable (a few minutes).
+      - name: Configure
+        run: tools/dev.sh cmake --preset ${{ matrix.preset }}
+
+      # Each lifted file is large (~45 MB of C++): three at a time keeps the
+      # compiler within the runner's memory.
+      - name: Build
+        run: tools/dev.sh cmake --build --preset ${{ matrix.preset }} --target hdfury hdfury-setup -j 3
+
+      - name: Package
+        run: |
+          mkdir -p pkg
+          docker run --rm -v hdfury-recomp-build:/b:ro -v "$PWD/pkg:/out" --user root hdfury/dev sh -c '
+            set -e
+            p=${{ matrix.preset }}
+            case $p in
+              windows-*) cp /b/$p/game/hdfury.exe /b/$p/setup/hdfury-setup.exe /out/ ;;
+              linux-arm64-*) cp /b/$p/game/hdfury /b/$p/setup/hdfury-setup /out/
+                             llvm-strip --strip-debug /out/hdfury /out/hdfury-setup ;;
+              *) cp /b/$p/game/hdfury /b/$p/setup/hdfury-setup /out/
+                 llvm-strip --strip-debug /out/hdfury /out/hdfury-setup ;;
+            esac'
+          cp LICENSE README.md pkg/
+          ls -la pkg
+          name=hdfury-recomp-${{ matrix.preset }}
+          case ${{ matrix.preset }} in
+            windows-*) (cd pkg && zip -9 -r ../$name.zip .) ;;
+            *) tar -C pkg -czf $name.tar.gz . ;;
+          esac
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hdfury-recomp-${{ matrix.preset }}
+          path: |
+            hdfury-recomp-*.zip
+            hdfury-recomp-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --draft --title "${GITHUB_REF_NAME}" --notes "Draft: write the notes before publishing."
