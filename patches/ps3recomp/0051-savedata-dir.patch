@@ -1,0 +1,17 @@
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -62,6 +62,14 @@
+     static int s_done = 0;
+     if (s_done) return;
+     s_done = 1;
++    /* $PS3_SAVEDATA_DIR (local patch): the save directories straight in that
++     * directory, no dev_hdd0/home/... levels: a folder a player can point a
++     * sync tool at. It wins over $PS3_GAMEDATA_ROOT. */
++    const char* dir = getenv("PS3_SAVEDATA_DIR");
++    if (dir && *dir) {
++        snprintf(s_save_root, sizeof(s_save_root), "%s", dir);
++        return;
++    }
+     const char* env = getenv("PS3_GAMEDATA_ROOT");
+     if (env && *env)
+         snprintf(s_save_root, sizeof(s_save_root), "%s/dev_hdd0/home/00000001/savedata", env);

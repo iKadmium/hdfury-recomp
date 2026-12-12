@@ -873,6 +873,13 @@ int main(int argc, char** argv)
             if (!(h && *h)) set_env("PS3_HDD0_ROOT", gd.hdd0.c_str());
         }
     }
+    /* The player's saves and trophies: their own folder (data_paths.h), not
+     * the working directory -- read before anything touches a save. */
+    {
+        std::string note;
+        hdfury_use_save_dir(&note);
+        printf("[boot] %s\n", note.c_str());
+    }
     if (display_1080()) cellVideoOut_set_resolution(1);   /* CELL_VIDEO_OUT_RESOLUTION_1080 */
     /* The audio mixer SPU task relocates DSP plugins into local store at run
      * time and calls them (LS 0x37xxx-0x39xxx). No lift can exist for those,
