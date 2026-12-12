@@ -17,7 +17,27 @@ command line GET into LS 0xD00 (16 commands `0x00C00001` + descriptor EA per
 line); its module is the code GET into LS 0x4000, matched against the lifted
 module manifest.
 
-## Race, 2 s, 6 SPU worker threads (2026-12-08)
+## Race, 2 s (2026-12-12): what is left
+
+After the native Edge builder, the native RCS interpreter, native MP3 and
+the native reflection maps, no EdgeGeom, LiveRcsBlackBox or LibMP3 job runs
+in a race, nor the first LightProbes module. What does (laptop, Release,
+`HDFURY_JM_TRACE`, a 2 s window in a race):
+
+| Queue (workload) | Module | Jobs/s | Host µs/job | Core % | In bytes/job | Out bytes/job | Notes |
+|---|---|---|---|---|---|---|---|
+| RayMesh | 6a9bbdb29c7f | 3,321 | 111 | 41.8 | 52 K | 176 | Gameplay: ray casts against collision meshes. |
+| Trails | 28740c17410f | 476 | 158 | 11.1 | 12 K | 16 K | Ship trails; output to RSX local memory too. |
+| SweepVolume | a9e29d81b8f6 | 476 | 65 | 3.6 | 22 K | 1 K | Gameplay: swept-volume collision. |
+| LightProbes | 3e9c2e337ef0 | 68 | 253 | 3.0 | 3.8 K | 20 K | Streams probes into the 32 slots the reflection maps blend (8 KB out from 1.5 KB in). |
+| MaintParticles | not lifted (code at 0x6B3000) | 266 | 70 | 2.5 | 18 K | 9.7 K | Runs interpreted. |
+| MagstripWake | 531d754cc81f | 348 | 50 | 2.0 | 26 K | 26 K | |
+| MaintParticles | b35e9862e6d5 | 93 | 40 | 1.0 | 14 K | 7 K | |
+| SingleSpu (own SPURS instance) | 565d16c56e0a | 59 | 132 | 0.8 | 16 K | 128 | |
+
+About 66% of a core of job time, plus the job manager's own.
+
+## Race, 2 s, 6 SPU worker threads (2026-12-08, before the native Edge builder and RCS interpreter)
 
 Host time is per job, including the job manager's own work for it (code and
 input DMA, context switch, bookkeeping). Core % = share of one host core.
@@ -139,7 +159,10 @@ Race results (2026-12-08):
 - workload (SPURS_ADMIT_STATS, A-B-B-A, last-second samples): EdgeGeom
   ~129% -> ~88% of a core; all SPU jobs ~356% -> ~296%.
 
-### Still on the SPU
+### Still on the SPU (as of 2026-12-08; since gone)
+
+The SPU-side submissions below stopped with the native RCS interpreter
+(LiveRcsBlackBox, next section): a 2026-12-12 race runs no EdgeGeom job.
 
 - The rest of Edge (~11k jobs/s in a race) is queued by the SPU: the
   LiveRcsBlackBox job module (c94c11297c60) PUTs Edge job commands (8 bytes,
@@ -345,8 +368,8 @@ and the barrier returns. Race: 9,041 maps, 0 jobs, 565 wake-ups (one a
 batch), pictures right. HDFURY_LIGHT_PROBES_KICK=0: one token job a batch
 instead; HDFURY_LIGHT_PROBES=nojob (diagnostics): the hang.
 
-The same applies to any queue whose jobs the port does itself: Edge's
-(38 k jobs a second, its cost almost all dispatch) is next.
+The same applies to any queue whose jobs the port does itself (see "what
+is left" above; Edge needs none of it: its jobs are already not submitted).
 
 Next for reflections: the
 probe streaming (likely the second module) natively too; better looks, e.g.
