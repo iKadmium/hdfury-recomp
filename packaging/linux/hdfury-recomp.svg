@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- hdfury-recomp's own icon (no game art): the menus' ground and accent,
+       two chevrons pointing ahead. -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#0b1017"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="none" stroke="#223042" stroke-width="6"/>
+  <path d="M64 168 L128 104 L192 168" fill="none" stroke="#f4b740" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M84 120 L128 76 L172 120" fill="none" stroke="#e9eef5" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>
+</svg>

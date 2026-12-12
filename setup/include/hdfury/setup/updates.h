@@ -28,6 +28,9 @@ std::vector<UpdatePackage> fetch_update_list(Http& http, Progress& progress, con
  * <name>.part, checked, then renamed. The paths, in version order. */
 std::vector<std::filesystem::path> download_updates(Http& http, const std::filesystem::path& dir, Progress& progress);
 
+/* One package from the list, the same way (kept if already right). */
+std::filesystem::path download_update(Http& http, const UpdatePackage& package, const std::filesystem::path& dir, Progress& progress);
+
 /* A package's SHA-1 as the update list gives it (lower-case hex): of all
  * but its last 32 bytes, which hold the same digest (checked too). Empty if
  * the file cannot be read or its own digest disagrees. */

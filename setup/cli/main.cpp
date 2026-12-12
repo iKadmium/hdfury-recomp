@@ -5,6 +5,7 @@
  *   hdfury-setup install --iso <disc.iso> --updates <dir | pkg...> [--out <data root>]
  *   hdfury-setup iso-ls <disc.iso>
  *   hdfury-setup pkg-ls <update.pkg>
+ *   hdfury-setup eboot [--out <EBOOT.elf>] [--dir <dir>]   (the executable alone, for builds)
  *
  * --out defaults to the per-user data directory the game looks in
  * (%LOCALAPPDATA%\hdfury-recomp; $XDG_DATA_HOME/hdfury-recomp, by default
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -74,6 +76,9 @@ int usage()
     std::printf("usage:\n"
                 "  hdfury-setup install --iso <disc.iso> (--download | --updates <dir | pkg...>) [--out <data root>]\n"
                 "  hdfury-setup updates [--dir <dir>]     download the four updates from Sony (or check them)\n"
+                "  hdfury-setup eboot [--out <EBOOT.elf>] [--dir <dir>]\n"
+                "                                         the game's executable alone, from Sony's 02.51 update\n"
+                "                                         (what a build needs; no disc)\n"
                 "  hdfury-setup iso-ls <disc.iso>\n"
                 "  hdfury-setup pkg-ls <update.pkg>\n"
                 "  hdfury-setup self <EBOOT.BIN> <EBOOT.elf>\n"
@@ -143,6 +148,31 @@ int cmd_updates(int argc, char** argv)
     return 0;
 }
 
+/* The game's executable alone, from Sony's update server: what the build
+ * needs (CI makes the game this way, with no disc). */
+int cmd_eboot(int argc, char** argv)
+{
+    fs::path out = default_data_root() / "elf" / "EBOOT.elf";
+    fs::path dir = default_data_root() / "updates";
+    for (int i = 2; i < argc; i++) {
+        const std::string a = argv[i];
+        if (a == "--out" && i + 1 < argc) out = argv[++i];
+        else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
+        else return usage();
+    }
+    const auto http = make_http();
+    TermProgress tp;
+    const auto list = fetch_update_list(*http, tp);
+    tp.end_line();
+    const auto it = std::find_if(list.begin(), list.end(), [](const UpdatePackage& p) { return p.version == "02.51"; });
+    if (it == list.end()) throw Error("Sony's update list has no 02.51 for this game");
+    const fs::path pkg = download_update(*http, *it, dir, tp);
+    tp.end_line();
+    extract_eboot(pkg, out);
+    std::printf("%s: the 02.51 executable, decrypted and checked (sha256 %s)\n", out.string().c_str(), kEbootSha256);
+    return 0;
+}
+
 int cmd_iso_ls(const char* path)
 {
     const auto src = open_file(path);
@@ -184,6 +214,7 @@ int main(int argc, char** argv)
     try {
         if (cmd == "install") return cmd_install(argc, argv);
         if (cmd == "updates") return cmd_updates(argc, argv);
+        if (cmd == "eboot") return cmd_eboot(argc, argv);
         if (cmd == "iso-ls" && argc == 3) return cmd_iso_ls(argv[2]);
         if (cmd == "pkg-ls" && argc == 3) return cmd_pkg_ls(argv[2]);
         if (cmd == "self" && argc == 4) return cmd_self(argv[2], argv[3]);

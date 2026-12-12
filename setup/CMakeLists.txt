@@ -40,3 +40,6 @@ target_compile_features(hdfury_setup PUBLIC cxx_std_20)
 
 add_executable(hdfury-setup cli/main.cpp)
 target_link_libraries(hdfury-setup PRIVATE hdfury_setup)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")   # needs only glibc from the host (see game/CMakeLists.txt)
+    target_link_options(hdfury-setup PRIVATE -static-libstdc++ -static-libgcc)
+endif()

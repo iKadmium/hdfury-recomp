@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WipEout HD Fury (recomp)
+Comment=A native port of WipEout HD Fury; needs your own copy of the game
+Exec=hdfury
+Icon=hdfury-recomp
+Categories=Game;ArcadeGame;
+Terminal=false

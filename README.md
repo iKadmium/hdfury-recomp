@@ -49,6 +49,22 @@ executable, checked against the one this port was built from. `--out <dir>`
 picks where; the default is the per-user data directory the game looks in.
 `tools/prepare-game.sh` (Docker, RPCS3) does the same for development.
 
+### Building the game without the disc
+
+The build itself needs only the game's 02.51 executable: its code is
+recompiled from it. `hdfury-setup eboot` fetches the 02.51 update from Sony's
+update server, decrypts its EBOOT.BIN and checks it against the one this port
+is built from, writing `data/elf/EBOOT.elf`:
+
+```sh
+hdfury-setup eboot --out data/elf/EBOOT.elf --dir data/updates
+```
+
+That is how releases are built (`tools/release.sh`, docs/RELEASING.md): the
+game for Windows x64, Linux x64 and Linux arm64, on a build machine of our own
+over SSH. Playing still needs your disc image (the game's data) and the four updates, through
+`hdfury-setup install`.
+
 ## Running
 
 The game reads its files from a *data root*: the layout `tools/prepare-game.sh`

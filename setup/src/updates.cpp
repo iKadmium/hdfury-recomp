@@ -101,46 +101,48 @@ std::string package_sha1(const std::filesystem::path& path)
     return hex(h, sizeof h);
 }
 
+std::filesystem::path download_update(Http& http, const UpdatePackage& p, const std::filesystem::path& dir, Progress& progress)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string name = p.file_name();
+    if (name.empty() || name.find("..") != std::string::npos || name.find('\\') != std::string::npos)
+        throw Error("odd package name in the update list: " + name);
+    const std::filesystem::path out = dir / name;
+    if (std::filesystem::exists(out, ec) && (!p.size || std::filesystem::file_size(out, ec) == p.size) &&
+        package_sha1(out) == p.sha1)
+        return out;   /* already here and right */
+    const std::filesystem::path part = out.string() + ".part";
+    progress.stage("Downloading update " + p.version, p.size);
+    {
+        std::ofstream f(part, std::ios::binary | std::ios::trunc);
+        if (!f) throw Error("cannot create " + part.string());
+        uint64_t got = 0;
+        http.get(p.url, [](uint64_t) {}, [&](const uint8_t* d, size_t n) {
+            f.write((const char*)d, (std::streamsize)n);
+            if (!f) throw Error("cannot write " + part.string());
+            got += n;
+            progress.advance(n);
+        }, progress);
+        f.close();
+        if (p.size && got != p.size) throw Error("update " + p.version + " downloaded short (" + std::to_string(got) + " of " + std::to_string(p.size) + " bytes)");
+    }
+    if (package_sha1(part) != p.sha1) throw Error("update " + p.version + " downloaded damaged (its SHA-1 does not match the list)");
+    std::filesystem::rename(part, out, ec);
+    if (ec) throw Error("cannot rename " + part.string());
+    return out;
+}
+
 std::vector<std::filesystem::path> download_updates(Http& http, const std::filesystem::path& dir, Progress& progress)
 {
     const std::vector<UpdatePackage> list = fetch_update_list(http, progress);
     for (const char* v : kUpdateChain)
         if (std::none_of(list.begin(), list.end(), [&](const UpdatePackage& p) { return p.version == v; }))
             throw Error(std::string("Sony's update list has no ") + v + " for this game");
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
     std::vector<std::filesystem::path> paths;
-    for (const UpdatePackage& p : list) {
-        if (std::none_of(std::begin(kUpdateChain), std::end(kUpdateChain), [&](const char* v) { return p.version == v; })) continue;
-        const std::string name = p.file_name();
-        if (name.empty() || name.find("..") != std::string::npos || name.find('\\') != std::string::npos)
-            throw Error("odd package name in the update list: " + name);
-        const std::filesystem::path out = dir / name;
-        if (std::filesystem::exists(out, ec) && (!p.size || std::filesystem::file_size(out, ec) == p.size) &&
-            package_sha1(out) == p.sha1) {
-            paths.push_back(out);   /* already here and right */
-            continue;
-        }
-        const std::filesystem::path part = out.string() + ".part";
-        progress.stage("Downloading update " + p.version, p.size);
-        {
-            std::ofstream f(part, std::ios::binary | std::ios::trunc);
-            if (!f) throw Error("cannot create " + part.string());
-            uint64_t got = 0;
-            http.get(p.url, [](uint64_t) {}, [&](const uint8_t* d, size_t n) {
-                f.write((const char*)d, (std::streamsize)n);
-                if (!f) throw Error("cannot write " + part.string());
-                got += n;
-                progress.advance(n);
-            }, progress);
-            f.close();
-            if (p.size && got != p.size) throw Error("update " + p.version + " downloaded short (" + std::to_string(got) + " of " + std::to_string(p.size) + " bytes)");
-        }
-        if (package_sha1(part) != p.sha1) throw Error("update " + p.version + " downloaded damaged (its SHA-1 does not match the list)");
-        std::filesystem::rename(part, out, ec);
-        if (ec) throw Error("cannot rename " + part.string());
-        paths.push_back(out);
-    }
+    for (const UpdatePackage& p : list)
+        if (std::any_of(std::begin(kUpdateChain), std::end(kUpdateChain), [&](const char* v) { return p.version == v; }))
+            paths.push_back(download_update(http, p, dir, progress));
     return paths;
 }
 

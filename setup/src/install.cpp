@@ -109,4 +109,26 @@ InstallReport install(const InstallOptions& opt, Progress& progress)
     return rep;
 }
 
+void extract_eboot(const std::filesystem::path& pkg_0251, const std::filesystem::path& out_elf)
+{
+    const auto src = open_file(pkg_0251);
+    const Pkg pkg(*src);
+    if (pkg.title_id() != kTitleId) throw Error(pkg_0251.string() + " is not an update for " + kTitleId);
+    const PkgItem* item = pkg.find("USRDIR/EBOOT.BIN");
+    if (!item) throw Error(pkg_0251.string() + " has no USRDIR/EBOOT.BIN (not the 02.51 update?)");
+    const std::vector<uint8_t> elf = decrypt_self(pkg.read_all(*item));
+    if (sha256_hex(elf) != kEbootSha256)
+        throw Error("the decrypted executable is not the one this port was built from (not the 02.51 update?)");
+    std::error_code ec;
+    /* Already there and right: left alone, so its date does not make a build redo work. */
+    if (std::filesystem::exists(out_elf, ec)) {
+        const auto cur = open_file(out_elf);
+        std::vector<uint8_t> have((size_t)cur->size());
+        cur->read(0, have.data(), have.size());
+        if (have == elf) return;
+    }
+    if (out_elf.has_parent_path()) std::filesystem::create_directories(out_elf.parent_path(), ec);
+    write_file(out_elf, elf.data(), elf.size());
+}
+
 }  // namespace hdfury::setup
