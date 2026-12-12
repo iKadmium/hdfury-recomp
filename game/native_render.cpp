@@ -76,6 +76,7 @@ int g_mode = -1;   /* 0 off, 1 shadow */
 struct Record {
     uint32_t pos_ea, pos_fmt, idx_ea, nidx, mat_table, mat_index, variant, term_slot;
     uint32_t res;   /* native_resolve.cpp: what the game's data says about this draw (0: nothing) */
+    uint32_t arr_mask, arr[16];   /* a job drawn from its record: its vertex arrays (0x1680 words), not the walker's */
     /* the light term's inputs, as the CPU path takes them at submission (lit: present) */
     bool lit; uint32_t edge_ea, edge_stride, edge_nv, light_ea, light_n; bool world; float sc[3], of[3], M[12];
 };
@@ -104,10 +105,27 @@ void (*g_prev_mobs)(uint32_t, uint32_t, uint32_t);
 uint32_t g_armed;   /* record for the next draw (walker thread) */
 void native_close();
 void count_end();
+/* A job the Edge builder wrote as a record (edge_submit.cpp, build_record):
+ * drawn here, in the walker's current state; if it is not, the JUMP over its
+ * commands (the word after this marker's) is cleared, and the walker draws
+ * them. */
+unsigned long long g_rec_drawn, g_rec_fallback;
+void on_record(uint32_t ea, uint32_t id)
+{
+    static const bool fallback = getenv("HDFURY_NATIVE_RECORDS") && !strcmp(getenv("HDFURY_NATIVE_RECORDS"), "fallback");   /* diagnostics: every job through its commands */
+    g_armed = id;
+    if (!fallback && rsx_draw_engine_offer_native()) g_rec_drawn++;
+    else {
+        g_rec_fallback++;
+        if (ea) memset(vm_base + ea + 8, 0, 4);   /* a NOP in place of the JUMP */
+    }
+    g_armed = 0;
+}
 void on_method(uint32_t ea, uint32_t m, uint32_t v)
 {
     if (g_prev_mobs) g_prev_mobs(ea, m, v);
     if ((m & 0x1FFFCu) == 0x0100u && (v & 0xFF000000u) == kMarkerTag) g_armed = v & 0xFFFFFFu;
+    if ((m & 0x1FFFCu) == 0x0100u && (v >> 24) == 0x44u) on_record(ea, v & 0xFFFFFFu);   /* a job with no commands */
     if ((m & 0x1FFFCu) == 0x0100u && ((v >> 24) == 0x52u || (v >> 24) == 0x4Cu)) hdfury_resolve_apply_at(v & 0xFFFFFFu, (v >> 24) == 0x4Cu);   /* HDFURY_RESOLVE=native: a draw's state ('L': the stream's last) */
     if ((m & 0x1FFFCu) == 0x0100u && ((v >> 24) == 0x53u || (v >> 24) == 0x45u)) hdfury_resolve_marker(v);   /* a stream's ends */
     {   /* the active vertex program changed: its identity is recomputed at the next draw */
@@ -1087,6 +1105,12 @@ const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
     for (uint32_t i = 0; i < r.nidx; i++) maxi = std::max<uint32_t>(maxi, rd16(r.idx_ea + 2 * i));
     const uint32_t nv = maxi + 1;
     const rsx_dispatch* w = rsx_draw_engine_state();
+    if (r.arr_mask) {   /* its arrays are the record's: the walker's state with them in */
+        static rsx_dispatch* sd = (rsx_dispatch*)calloc(1, sizeof *sd);
+        memcpy(sd->regs, w->regs, 0x800 * 4);
+        for (int s = 0; s < 16; s++) if (r.arr_mask >> s & 1u) sd->regs[(0x1680u >> 2) + s] = r.arr[s];
+        w = sd;
+    }
     std::vector<rsx_vertex_ref> refs(nv);
     const uint32_t base = rsx_dsp_vertex_data_base_index(w);
     for (uint32_t i = 0; i < nv; i++) refs[i] = { i, base };
@@ -2176,6 +2200,7 @@ int native_draw_inner(const rsx_engine_native_draw* d)
                     g_wd_term_cpu, g_wd_term_slow, g_edge_built, g_edge_fail, g_edge_moved);
             fprintf(stderr, "[native] %llu other draws native, %zu pipelines; left to the engine: no pipeline %llu, other %llu\n",
                     g_late_draws, g_lpipes.size(), g_late_pipe, g_late_other);
+            fprintf(stderr, "[native] jobs as records: %llu drawn from the record, %llu through their commands\n", g_rec_drawn, g_rec_fallback);
             if (g_count_closes) {
                 static unsigned f0; const unsigned f = cellGcm_flip_request_count();
                 const uint64_t base = (uint64_t)&hdfury_native_on;
@@ -2367,8 +2392,19 @@ extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint
     r.pos_ea = cellGcm_io_to_ea(pos_io); r.pos_fmt = pos_fmt; r.idx_ea = cellGcm_io_to_ea(idx_io); r.nidx = nidx;
     r.mat_table = mat_table; r.mat_index = mat_index; r.variant = variant; r.term_slot = term_slot; r.lit = false;
     r.res = hdfury_resolve_current();
+    r.arr_mask = 0;
     if (!r.pos_ea || !r.idx_ea) return 0;
     return kMarkerTag | id;
+}
+
+/* edge_submit.cpp: the vertex arrays of a job written as a record (the walker
+ * does not see them): 0x1680 + 4 slot words, for the slots in mask. */
+extern "C" void hdfury_native_record_arrays(uint32_t mark, uint32_t mask, const uint32_t* words)
+{
+    if ((mark & 0xFF000000u) != kMarkerTag) return;
+    Record& r = g_rec[(mark & 0xFFFFFFu) & (kRecords - 1)];
+    for (int s = 0; s < 16; s++) if (mask >> s & 1u) r.arr[s] = words[s];
+    r.arr_mask = mask & 0xFFFFu;
 }
 
 /* edge_submit.cpp: the light term's inputs for the job just recorded. */
@@ -2388,3 +2424,9 @@ extern "C" void hdfury_native_record_light(uint32_t mark, const EdgeLightIn* in)
  * shader, so the CPU need not (HDFURY_NATIVE=world; HDFURY_NATIVE_GPU_TERM=0
  * keeps the CPU's). worldcmp keeps the CPU's term: it is the reference. */
 extern "C" int hdfury_native_gpu_term(void) { return hdfury_native_on() == 5 && gpu_term_on(); }
+/* edge_submit.cpp: jobs as records with no commands, drawn at their marker
+ * (HDFURY_NATIVE=world; HDFURY_NATIVE_RECORDS=0 keeps every job's commands). */
+extern "C" int hdfury_native_records(void)
+{
+    return hdfury_native_on() == 5 && !(getenv("HDFURY_NATIVE_RECORDS") && *getenv("HDFURY_NATIVE_RECORDS") == '0');
+}

@@ -550,6 +550,24 @@ C. lazy (HDFURY_RESOLVE_LAZY, on; =0 gives every draw its state as
    Odin 1.45 + 0.32 -> 0.25 + 0.67: about 0.85 us a draw less, ~0.2 ms a
    frame. Odin A-B-B-A (lazy / per draw / per draw / lazy, same clocks):
    RSX work p50 8.17 / 7.63 / 8.10 / 8.10 ms: within the runs' spread.
+D. jobs as records with no commands (HDFURY_NATIVE_RECORDS, on with
+   HDFURY_NATIVE=world; =0 every job's commands; =fallback every job through
+   them, a diagnostic). The Edge builder writes, per job, a 'D' marker, a
+   JUMP over the job's commands, then the commands as before (array
+   offsets, 'N' marker, the draw). At the marker the native renderer draws
+   the job in the walker's current state (patch 0049:
+   rsx_draw_engine_offer_native, the engine's hook path with no geometry);
+   if it declines, it clears the JUMP and the walker draws the commands.
+   The record carries the job's vertex arrays (the mesh is fetched from
+   them, not from the walker's registers: without that every mesh built
+   with records came out as garbage). Only for jobs whose light term the
+   renderer computes (or that have none). The JUMP word cost nothing:
+   publishing get at it is what the hardware does too.
+   Laptop: all 839 k jobs of a race from the record, pictures right; with
+   =fallback all through their commands, pictures right. Odin A-B-B-A
+   (records / commands / commands / records, same clocks): RSX work p50
+   7.91 / 8.50 / 8.04 / 7.04 ms, p90 9.95 / 10.69 / 10.60 / 9.94: about
+   0.8 ms (10%) a frame less; 1.6-1.7 M jobs from the record, none declined.
 
 So the native renderer can take an RCS draw's whole state from these
 records: programs and inputs from E, constants and textures from the
