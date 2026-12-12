@@ -1,6 +1,6 @@
 # hdfury-recomp
 
-A static recomp of Wipeout HD / Fury. WIP.
+A static recomp of Wipeout HD / Fury. WIP. Licensed under the GNU GPL v3 (LICENSE).
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). See [docs/PLAN.md](docs/PLAN.md)
 for decisions and progress.
