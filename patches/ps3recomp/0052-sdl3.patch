@@ -1,0 +1,997 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -188,28 +188,33 @@
+         ole32       # COM for WASAPI audio
+         bcrypt      # BCryptGenRandom for SSL RNG
+     )
++endif()
++
++# SDL3 (local patch; was SDL2 off Windows): the Vulkan window and cellPad on
++# every platform, cellAudio off Windows. A port that builds SDL3 itself
++# (target SDL3::SDL3-static or SDL3::SDL3) is used as it is; otherwise an
++# installed SDL3 is found.
++if(TARGET SDL3::SDL3-static)
++    set(PS3RECOMP_SDL3_TARGET SDL3::SDL3-static)
++elseif(TARGET SDL3::SDL3)
++    set(PS3RECOMP_SDL3_TARGET SDL3::SDL3)
+ else()
+-    # cellPad and cellAudio select their SDL2 backends unconditionally off
+-    # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
+-    # here -- docs/BUILDING.md already lists it as the Linux/macOS dependency.
+-    find_package(SDL2 QUIET)
+-    if(SDL2_FOUND)
+-        if(TARGET SDL2::SDL2)
+-            target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
+-        else()
+-            target_include_directories(ps3recomp_runtime PRIVATE ${SDL2_INCLUDE_DIRS})
+-            target_link_libraries(ps3recomp_runtime PRIVATE ${SDL2_LIBRARIES})
+-        endif()
+-        message(STATUS "  SDL2:         found (input + audio backends enabled)")
++    find_package(SDL3 QUIET)
++    if(TARGET SDL3::SDL3)
++        set(PS3RECOMP_SDL3_TARGET SDL3::SDL3)
+     else()
+         message(FATAL_ERROR
+-            "SDL2 not found. It provides the cellPad and cellAudio backends on "
+-            "non-Windows hosts.\n"
+-            "  macOS:  brew install sdl2\n"
+-            "  Debian: apt install libsdl2-dev\n"
+-            "If SDL2 is installed in a non-standard prefix, pass "
+-            "-DCMAKE_PREFIX_PATH=<prefix>.")
++            "SDL3 not found. It provides the window, cellPad and (off Windows) cellAudio.\n"
++            "  macOS:  brew install sdl3\n"
++            "  Debian: apt install libsdl3-dev\n"
++            "or add_subdirectory() SDL3 before this project.")
+     endif()
++endif()
++target_link_libraries(ps3recomp_runtime PRIVATE ${PS3RECOMP_SDL3_TARGET})
++set(SDL2_FOUND TRUE)   # the tests below that wanted SDL2 now take SDL3
++message(STATUS "  SDL3:         ${PS3RECOMP_SDL3_TARGET} (window, input, audio backends)")
++
++if(NOT WIN32)
+ 
+     find_package(Threads REQUIRED)
+     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
+@@ -921,12 +926,7 @@
+                 "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/include"
+             )
+-            if(TARGET SDL2::SDL2)
+-                target_link_libraries(test_vulkan_direct_present PRIVATE SDL2::SDL2)
+-            else()
+-                target_include_directories(test_vulkan_direct_present PRIVATE ${SDL2_INCLUDE_DIRS})
+-                target_link_libraries(test_vulkan_direct_present PRIVATE ${SDL2_LIBRARIES})
+-            endif()
++            target_link_libraries(test_vulkan_direct_present PRIVATE ${PS3RECOMP_SDL3_TARGET})
+             target_link_libraries(test_vulkan_direct_present PRIVATE
+                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+             if(TARGET glslang::glslang-default-resource-limits)
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -85,7 +85,7 @@
+ #endif
+ 
+ #if AUDIO_BACKEND_SDL2
+-  #include <SDL2/SDL.h>
++  #include <SDL3/SDL.h>   /* SDL3 (local patch) */
+ #endif
+ 
+ /* Portable threading */
+@@ -176,69 +176,60 @@
+ 
+ #if AUDIO_BACKEND_SDL2
+ 
+-static SDL_AudioDeviceID s_sdl_audio_dev = 0;
++/* SDL3 (local patch): an audio stream on the default playback device, fed
++ * the way SDL2's queue was. */
++static SDL_AudioStream* s_sdl_audio = NULL;
+ 
+ static int audio_backend_init(void)
+ {
+     if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
+-        if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
++        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+             printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
+             return -1;
+         }
+     }
+-
+-    SDL_AudioSpec want, have;
+-    memset(&want, 0, sizeof(want));
+-    want.freq     = CELL_AUDIO_SAMPLE_RATE;
+-    want.format   = AUDIO_F32SYS;
+-    want.channels = 2;
+-    want.samples  = CELL_AUDIO_BLOCK_SAMPLES;
+-    want.callback = NULL; /* We'll use SDL_QueueAudio */
+-
+-    s_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+-    if (s_sdl_audio_dev == 0) {
+-        printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
++    /* A device buffer of one PS3 block, as SDL2 was asked for (want.samples). */
++    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");
++    const SDL_AudioSpec spec = { SDL_AUDIO_F32, 2, CELL_AUDIO_SAMPLE_RATE };
++    s_sdl_audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
++    if (!s_sdl_audio) {
++        printf("[cellAudio] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
+         return -1;
+     }
+-
+-    SDL_PauseAudioDevice(s_sdl_audio_dev, 0); /* Start playback */
++    SDL_ResumeAudioStreamDevice(s_sdl_audio);   /* start playback */
+     return 0;
+ }
+ 
+ static void audio_backend_shutdown(void)
+ {
+-    if (s_sdl_audio_dev) {
+-        SDL_CloseAudioDevice(s_sdl_audio_dev);
+-        s_sdl_audio_dev = 0;
++    if (s_sdl_audio) {
++        SDL_DestroyAudioStream(s_sdl_audio);   /* also closes its device */
++        s_sdl_audio = NULL;
+     }
+ }
+ 
+ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+ {
+-    if (s_sdl_audio_dev) {
+-        SDL_QueueAudio(s_sdl_audio_dev, stereo_samples,
+-                       num_samples * 2 * sizeof(float));
+-    }
++    if (s_sdl_audio)
++        SDL_PutAudioStreamData(s_sdl_audio, stereo_samples, (int)(num_samples * 2 * sizeof(float)));
+ }
+ 
+-/* SDL queues without bound: keep about four blocks ahead of the device. */
+-static int audio_backend_room(void)
++static u32 audio_backend_queued_samples(void)
+ {
+-    if (!s_sdl_audio_dev) return -1;
+-    return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
+-           CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
++    if (!s_sdl_audio) return 0;
++    const int q = SDL_GetAudioStreamQueued(s_sdl_audio);
++    return q > 0 ? (u32)q / (2 * sizeof(float)) : 0;
+ }
+ 
+-static void audio_backend_wait(void) { SDL_Delay(1); }
+-
+-static u32 audio_backend_queued_samples(void)
++/* The stream queues without bound: keep about four blocks ahead of the device. */
++static int audio_backend_room(void)
+ {
+-    if (s_sdl_audio_dev) {
+-        return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float));
+-    }
+-    return 0;
++    if (!s_sdl_audio) return -1;
++    return audio_backend_queued_samples() < CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+ }
+ 
++static void audio_backend_wait(void) { SDL_Delay(1); }
++
+ #endif /* AUDIO_BACKEND_SDL2 */
+ 
+ #if AUDIO_BACKEND_WASAPI
+--- a/libs/audio/cellAudio.h
++++ b/libs/audio/cellAudio.h
+@@ -2,7 +2,7 @@
+  * ps3recomp - cellAudio HLE
+  *
+  * Audio output: port management, mixing thread, event notification.
+- * Backend: WASAPI on Windows, SDL2 audio elsewhere.
++ * Backend: WASAPI on Windows, SDL3 audio elsewhere (local patch: was SDL2).
+  */
+ 
+ #ifndef PS3RECOMP_CELL_AUDIO_H
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -38,10 +38,11 @@
+  * Backend selection
+  * -----------------------------------------------------------------------*/
+ 
+-#if defined(PS3RECOMP_PAD_USE_SDL2)
+-  #define PAD_BACKEND_SDL2  1
+-  #define PAD_BACKEND_XINPUT 0
+-#elif defined(_WIN32)
++/* SDL3 (local patch): the SDL backend on every platform, Windows included
++ * (XInput only reached Xbox pads; SDL3 also reads PlayStation and Switch
++ * pads, and says which kind is connected). PS3RECOMP_PAD_USE_XINPUT keeps
++ * the XInput backend on Windows. The macro keeps its old name. */
++#if defined(_WIN32) && defined(PS3RECOMP_PAD_USE_XINPUT)
+   #define PAD_BACKEND_SDL2  0
+   #define PAD_BACKEND_XINPUT 1
+ #else
+@@ -62,7 +63,7 @@
+ #endif
+ 
+ #if PAD_BACKEND_SDL2
+-  #include <SDL2/SDL.h>
++  #include <SDL3/SDL.h>
+ #endif
+ 
+ /* ---------------------------------------------------------------------------
+@@ -100,12 +101,17 @@
+ /* Per-port "a report has arrived since your last read" flag; see cellPadGetData. */
+ static int s_data_fresh[PAD_MAX_HOST_PORTS];
+ 
++/* The host can hold the game's pads at rest while a menu over the game is
++ * open (local patch): nothing pressed, sticks centred, keyboard ignored. */
++static volatile int s_pad_held;
++void cellPad_hold_input(int hold) { s_pad_held = hold; }
++
+ #if PAD_BACKEND_SDL2
+ /* PS3 port i's controller, by SDL instance id (-1 = none); the port keeps the
+  * GUID of the last one it had so that pad gets the same port back. */
+-static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
+-static SDL_JoystickID      s_sdl_ids[PAD_MAX_HOST_PORTS] = { -1, -1, -1, -1 };
+-static SDL_JoystickGUID    s_sdl_last_guid[PAD_MAX_HOST_PORTS];
++static SDL_Gamepad*       s_sdl_controllers[PAD_MAX_HOST_PORTS];
++static SDL_JoystickID      s_sdl_ids[PAD_MAX_HOST_PORTS];   /* 0 = none (SDL3) */
++static SDL_GUID            s_sdl_last_guid[PAD_MAX_HOST_PORTS];
+ static int                 s_sdl_had[PAD_MAX_HOST_PORTS];
+ static unsigned long long  s_sdl_scan_ms;   /* last device-list scan (pad_now_ms) */
+ static int s_sdl_inited = 0;
+@@ -508,6 +514,10 @@
+ 
+ #if PAD_BACKEND_SDL2
+ 
++/* SDL3 (local patch): SDL's gamepad API. Its face buttons are named by
++ * position (south, east, west, north) whatever the pad prints on them, which
++ * is what a PS3 title wants: the bottom button is Cross on every pad. */
++
+ static u8 pad_sdl_axis_to_u8(int raw)
+ {
+     /* SDL axis: -32768..32767 -> 0..255 with center at 128 */
+@@ -529,38 +539,28 @@
+ /* Send port i's rumble state to its controller, with a fresh duration. */
+ static void pad_sdl_rumble_send(int i)
+ {
+-    SDL_GameController* gc = s_sdl_controllers[i];
++    SDL_Gamepad* gc = s_sdl_controllers[i];
+     if (!gc) return;
+     PadRumble* r = &s_rumble[i];
+     const int on = r->lo || r->hi;
+-    SDL_GameControllerRumble(gc, r->lo, r->hi, on ? PAD_RUMBLE_HOLD_MS : 0);
++    SDL_RumbleGamepad(gc, r->lo, r->hi, on ? PAD_RUMBLE_HOLD_MS : 0);
+     r->sent_ms = on ? pad_now_ms() : 0;
+ }
+ 
+ /* ---- hot-plug ------------------------------------------------------------
+  * A DualSense over Bluetooth drops off when it is switched off or idles, and
+- * comes back as a NEW SDL device (a new instance id, maybe another index).
+- * This used to open controllers by device index == PS3 port and ask
+- * SDL_IsGameController(port) again on every poll. With Homebrew's SDL2, which
+- * is sdl2-compat over SDL3, a device index is resolved through a list that is
+- * refreshed only by SDL_NumJoysticks() or by the SDL2 event filter (installed
+- * with an SDL window, which the Metal build never makes): the list kept the
+- * switched-off pad's instance id, SDL_IsGameController(0) stayed false, and
+- * the pad that came back was never opened until the game was restarted.
+- *
+- * Now each poll drains SDL's joystick/controller events (nothing else here
+- * reads them, and without a window nothing else does either, so they piled up
+- * in the queue), closes a controller SDL says is gone, by its own handle, and
+- * on a device event -- or every PAD_SDL_RESCAN_MS while a port is free, in
+- * case a window's event loop ate the event -- walks the device list from
+- * SDL_NumJoysticks() and opens every game controller that is not open yet:
+- * into the port its GUID had last (the same pad reconnecting gets its port
+- * back), else the lowest free one. A new controller starts with its motors
+- * off and no rumble left over. The port reads connected again on the next
+- * poll, and cellPadGetInfo/GetInfo2/PeriphGetInfo flag the change once with
++ * comes back as a new SDL device (a new instance id). Each poll closes a
++ * controller SDL says is gone, by its own handle, and -- every
++ * PAD_SDL_RESCAN_MS while a port is free -- walks SDL's gamepad list and
++ * opens every one that is not open yet: into the port its GUID had last (the
++ * same pad reconnecting gets its port back), else the lowest free one. No
++ * events are read here: the host's event loop owns SDL's queue (the menus
++ * use the gamepad events too). A new controller starts with its motors off.
++ * The port reads connected again on the next poll, and
++ * cellPadGetInfo/GetInfo2/PeriphGetInfo flag the change once with
+  * CELL_PAD_STATUS_ASSIGN_CHANGES (port 0 is the virtual pad and never reads
+  * disconnected). */
+-#define PAD_SDL_RESCAN_MS 1000
++#define PAD_SDL_RESCAN_MS 250
+ 
+ static int pad_sdl_port_of(SDL_JoystickID id)
+ {
+@@ -572,35 +572,36 @@
+ /* Close port p's controller (gone, or shutting down). */
+ static void pad_sdl_close(int p, int gone)
+ {
+-    SDL_GameController* gc = s_sdl_controllers[p];
++    SDL_Gamepad* gc = s_sdl_controllers[p];
+     if (!gc) return;
+-    if (gone) fprintf(stderr, "[cellPad] SDL controller on port %d disconnected (instance %d)\n", p, (int)s_sdl_ids[p]);
+-    else      SDL_GameControllerRumble(gc, 0, 0, 0);
+-    SDL_GameControllerClose(gc);
++    if (gone) fprintf(stderr, "[cellPad] SDL controller on port %d disconnected (instance %u)\n", p, (unsigned)s_sdl_ids[p]);
++    else      SDL_RumbleGamepad(gc, 0, 0, 0);
++    SDL_CloseGamepad(gc);
+     s_sdl_controllers[p] = NULL;
+-    s_sdl_ids[p] = -1;
++    s_sdl_ids[p] = 0;
+     memset(&s_rumble[p], 0, sizeof s_rumble[p]);
+     pad_host_release(&s_host_state[p]);
+ }
+ 
+-/* Open every game controller SDL lists that no port has yet. */
++/* Open every gamepad SDL lists that no port has yet. */
+ static void pad_sdl_scan(void)
+ {
+-    const int n = SDL_NumJoysticks();   /* also refreshes sdl2-compat's index list */
+-    for (int idx = 0; idx < n; idx++) {
+-        if (!SDL_IsGameController(idx)) continue;
+-        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(idx);
+-        if (id < 0 || pad_sdl_port_of(id) >= 0) continue;
+-        const SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(idx);
++    int n = 0;
++    SDL_JoystickID* ids = SDL_GetGamepads(&n);
++    if (!ids) return;
++    for (int k = 0; k < n; k++) {
++        const SDL_JoystickID id = ids[k];
++        if (!id || pad_sdl_port_of(id) >= 0) continue;
++        const SDL_GUID guid = SDL_GetGamepadGUIDForID(id);
+         int port = -1, back = 0;
+         for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
+             if (!s_sdl_controllers[p] && s_sdl_had[p] && !memcmp(&s_sdl_last_guid[p], &guid, sizeof guid)) { port = p; back = 1; }
+         for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
+             if (!s_sdl_controllers[p]) port = p;
+-        if (port < 0) return;                 /* every port has a controller */
+-        SDL_GameController* gc = SDL_GameControllerOpen(idx);
++        if (port < 0) break;                  /* every port has a controller */
++        SDL_Gamepad* gc = SDL_OpenGamepad(id);
+         if (!gc) {
+-            fprintf(stderr, "[cellPad] SDL controller %d: open failed: %s\n", idx, SDL_GetError());
++            fprintf(stderr, "[cellPad] SDL controller %u: open failed: %s\n", (unsigned)id, SDL_GetError());
+             continue;
+         }
+         s_sdl_controllers[port] = gc;
+@@ -608,29 +609,22 @@
+         s_sdl_last_guid[port] = guid;
+         s_sdl_had[port] = 1;
+         memset(&s_rumble[port], 0, sizeof s_rumble[port]);   /* nothing left over from before */
+-        SDL_GameControllerRumble(gc, 0, 0, 0);
+-        const char* name = SDL_GameControllerName(gc);
+-        fprintf(stderr, "[cellPad] SDL controller %s on port %d: %s (instance %d)%s\n",
+-                back ? "reconnected" : "connected", port, name ? name : "?", (int)id,
+-                SDL_GameControllerHasRumble(gc) ? "" : " (no rumble)");
++        SDL_RumbleGamepad(gc, 0, 0, 0);
++        const char* name = SDL_GetGamepadName(gc);
++        const int rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(gc), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
++        fprintf(stderr, "[cellPad] SDL controller %s on port %d: %s (instance %u)%s\n",
++                back ? "reconnected" : "connected", port, name ? name : "?", (unsigned)id,
++                rumble ? "" : " (no rumble)");
+     }
++    SDL_free(ids);
+ }
+ 
+ /* Device changes since the last poll; force = scan now (init). */
+ static void pad_sdl_hotplug(int force)
+ {
+     int changed = force;
+-    SDL_Event ev[32];
+-    int got;
+-    /* SDL_JOYAXISMOTION (0x600) up to the touch events (0x700): every
+-     * joystick and game controller event, which only this file uses. */
+-    while ((got = SDL_PeepEvents(ev, 32, SDL_GETEVENT, SDL_JOYAXISMOTION, SDL_JOYAXISMOTION + 0xFF)) > 0)
+-        for (int i = 0; i < got; i++)
+-            if (ev[i].type == SDL_JOYDEVICEADDED || ev[i].type == SDL_JOYDEVICEREMOVED ||
+-                ev[i].type == SDL_CONTROLLERDEVICEADDED || ev[i].type == SDL_CONTROLLERDEVICEREMOVED)
+-                changed = 1;
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++)
+-        if (s_sdl_controllers[p] && !SDL_GameControllerGetAttached(s_sdl_controllers[p])) {
++        if (s_sdl_controllers[p] && !SDL_GamepadConnected(s_sdl_controllers[p])) {
+             pad_sdl_close(p, 1);
+             changed = 1;
+         }
+@@ -645,11 +639,11 @@
+ 
+ static void pad_poll_sdl2(void)
+ {
+-    SDL_GameControllerUpdate();
++    SDL_UpdateGamepads();
+     pad_sdl_hotplug(0);
+ 
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+-        SDL_GameController* gc = s_sdl_controllers[i];
++        SDL_Gamepad* gc = s_sdl_controllers[i];
+         if (!gc) {
+             pad_host_release(&s_host_state[i]);
+             memset(&s_rumble[i], 0, sizeof s_rumble[i]);
+@@ -662,35 +656,41 @@
+         if (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS)
+             pad_sdl_rumble_send(i);
+ 
++        if (s_pad_held) {
++            pad_host_release(&s_host_state[i]);
++            s_host_state[i].connected = 1;
++            continue;
++        }
++
+         u16 btns = 0;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))          btns |= CELL_PAD_CTRL_SELECT;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSTICK))     btns |= CELL_PAD_CTRL_L3;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSTICK))    btns |= CELL_PAD_CTRL_R3;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_START))         btns |= CELL_PAD_CTRL_START;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_UP))       btns |= CELL_PAD_CTRL_UP;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))    btns |= CELL_PAD_CTRL_RIGHT;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_DOWN))     btns |= CELL_PAD_CTRL_DOWN;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_LEFT))     btns |= CELL_PAD_CTRL_LEFT;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))  btns |= CELL_PAD_CTRL_L1;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) btns |= CELL_PAD_CTRL_R1;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_Y))             btns |= CELL_PAD_CTRL_TRIANGLE;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_B))             btns |= CELL_PAD_CTRL_CIRCLE;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_A))             btns |= CELL_PAD_CTRL_CROSS;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_X))             btns |= CELL_PAD_CTRL_SQUARE;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_BACK))           btns |= CELL_PAD_CTRL_SELECT;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_STICK))     btns |= CELL_PAD_CTRL_L3;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_STICK))    btns |= CELL_PAD_CTRL_R3;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_START))          btns |= CELL_PAD_CTRL_START;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_UP))        btns |= CELL_PAD_CTRL_UP;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))     btns |= CELL_PAD_CTRL_RIGHT;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_DOWN))      btns |= CELL_PAD_CTRL_DOWN;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_LEFT))      btns |= CELL_PAD_CTRL_LEFT;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  btns |= CELL_PAD_CTRL_L1;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) btns |= CELL_PAD_CTRL_R1;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_NORTH))          btns |= CELL_PAD_CTRL_TRIANGLE;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_EAST))           btns |= CELL_PAD_CTRL_CIRCLE;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_SOUTH))          btns |= CELL_PAD_CTRL_CROSS;
++        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_WEST))           btns |= CELL_PAD_CTRL_SQUARE;
+ 
+         /* Triggers via axis */
+-        int lt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+-        int rt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
++        int lt = SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
++        int rt = SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+         if (lt > 3000) btns |= CELL_PAD_CTRL_L2;
+         if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
+ 
+         s_host_state[i].buttons = btns;
+ 
+         /* Analog sticks */
+-        s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
+-        s_host_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+-        s_host_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
+-        s_host_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
++        s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFTX));
++        s_host_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFTY));
++        s_host_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHTX));
++        s_host_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHTY));
+ 
+         /* Triggers */
+         s_host_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
+@@ -713,38 +713,18 @@
+ static void pad_init_backend(void)
+ {
+     if (!s_sdl_inited) {
+-        /* Face buttons by position, as on a PlayStation pad: SDL's A is
+-         * the bottom one (Cross), B the right one (Circle). By default
+-         * SDL 2 maps a Nintendo controller by its printed labels, which
+-         * put Cross on the right (the button marked A) and Circle at the
+-         * bottom: confirm and cancel swapped against a PS3 pad, with
+-         * Square and Triangle swapped too. Everything a PS3 title shows
+-         * is a PS3 symbol, so the position is what counts. Xbox and
+-         * PlayStation pads are the same either way. Set before the
+-         * subsystem is started (or found already started), so it holds for
+-         * the first controller.
+-         * SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 in the environment
+-         * still wins over this. */
+-        SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
+-        if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
+-            /* The game is not always the focused app: on macOS its window
+-             * can belong to another process (the launcher in
+-             * tools/host_window), and then this process is never in the
+-             * foreground. Controller input must not depend on focus. The
+-             * hint stops SDL dropping joystick events while it has no
+-             * focused window and lets Apple's GameController framework
+-             * deliver them to a background process
+-             * (GCController.shouldMonitorBackgroundEvents). The HIDAPI
+-             * drivers (DualShock 4, DualSense) read IOKit directly and never
+-             * cared. SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0 in the
++        if (SDL_WasInit(SDL_INIT_GAMEPAD) == 0) {
++            /* The game is not always the focused app (on macOS its window can
++             * belong to another process): controller input must not depend
++             * on focus. SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0 in the
+              * environment still wins over this. */
+             SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+-            SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
++            SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+         }
+         s_sdl_inited = 1;
+     }
+     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
+-    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = 0;
+ 
+     /* Open any controllers already connected */
+     pad_sdl_hotplug(1);
+@@ -806,7 +786,7 @@
+ #elif PAD_BACKEND_SDL2
+     pad_poll_sdl2();
+ #endif
+-    if (!s_host_state[0].connected) pad_poll_keyboard();
++    if (!s_host_state[0].connected && !s_pad_held) pad_poll_keyboard();
+     pad_track_assign();
+     pad_unlock();
+ }
+--- a/libs/input/cellPad.h
++++ b/libs/input/cellPad.h
+@@ -2,7 +2,8 @@
+  * ps3recomp - cellPad HLE
+  *
+  * Gamepad input: initialization, reading button/analog state.
+- * Backend: XInput on Windows, SDL2 GameController elsewhere.
++ * Backend: SDL3 gamepads everywhere (local patch; XInput on Windows with
++ * PS3RECOMP_PAD_USE_XINPUT).
+  */
+ 
+ #ifndef PS3RECOMP_CELL_PAD_H
+@@ -175,6 +176,10 @@
+ /* NID: 0x1CF98800 */
+ s32 cellPadInit(u32 max_connect);
+ 
++/* Host side (local patch): 1 holds every pad at rest -- nothing pressed,
++ * sticks centred -- while a menu over the game takes the input; 0 lets go. */
++void cellPad_hold_input(int hold);
++
+ /* NID: 0x4D9B75D5 */
+ s32 cellPadEnd(void);
+ 
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -13,7 +13,7 @@
+  *                          rsx_texture_decode(); depth test, no blend/stencil
+  *   vtable guest programs  the same path running the decompilers' HLSL, with
+  *                          whole mip chains and per-unit samplers
+- *   optional window        SDL2 + swapchain; a present blits the frame into it
++ *   optional window        SDL3 + swapchain; a present blits the frame into it
+  *   draw engine backend    rsx_draw_backend: targets, clears, present and
+  *                          readback (E1), pipelines and draws (E2), textures,
+  *                          surface views and samplers (E3), depth snapshots
+@@ -42,9 +42,7 @@
+ 
+ #define VK_NO_PROTOTYPES
+ #ifdef _WIN32
+-/* Windows (opt-in): a Win32 window with VK_KHR_win32_surface instead of SDL,
+- * and vulkan-1.dll loaded at run time like libvulkan elsewhere. */
+-#define VK_USE_PLATFORM_WIN32_KHR
++/* Windows: vulkan-1.dll loaded at run time like libvulkan elsewhere. */
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+@@ -64,12 +62,10 @@
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
+ 
+-/* SDL2 is already required off Windows (cellPad, cellAudio); here it only
+- * opens the optional window. Same include style as those two. Windows opens
+- * a plain Win32 window instead. */
++/* SDL3 (local patch): the optional window, on every platform. */
++#include <SDL3/SDL.h>
++#include <SDL3/SDL_vulkan.h>
+ #ifndef _WIN32
+-#include <SDL2/SDL.h>
+-#include <SDL2/SDL_vulkan.h>
+ #include <dlfcn.h>
+ #endif
+ #include "rsx_vk_thread.h"
+@@ -253,14 +249,8 @@
+     VkDeviceSize     host_import_align;
+     u32              max_dim;         /* maxImageDimension2D of the device  */
+     int              windowed;
+-#ifdef _WIN32
+-    HWND             window;
+-    int              window_closed;   /* WM_CLOSE or Esc */
+-    int              fullscreen;      /* borderless, F11 or Alt+Enter */
+-    WINDOWPLACEMENT  restore;         /* the windowed placement to go back to */
+-#else
+     SDL_Window*      window;
+-#endif
++    int              window_closed;   /* closed, or Esc (local patch) */
+     const char*      inst_exts[16];
+     u32              inst_ext_count;
+     VkSurfaceKHR     surface;
+@@ -1864,7 +1854,7 @@
+ /* ---------------------------------------------------------------------------
+  * Optional window: PS3RECOMP_VK_WINDOW=1
+  *
+- * An SDL2 window with a Vulkan swapchain. Rendering still targets the
++ * An SDL3 window (local patch; was SDL2) with a Vulkan swapchain. Rendering still targets the
+  * offscreen image, so readback and every test are unchanged; a present then
+  * also blits that image into the next swapchain image. Any failure on this
+  * path drops back to headless with a message instead of failing the run.
+@@ -1875,6 +1865,8 @@
+     return v && v[0] && v[0] != '0';
+ }
+ 
++static SDL_Window* s_vk_adopted;   /* the port's window, or NULL (local patch) */
++
+ static void vk_window_drop(const char* why)
+ {
+     if (why) VK_LOG("window disabled, continuing headless: %s\n", why);
+@@ -1891,15 +1883,9 @@
+     }
+     if (s_vk.surface && s_vk.instance && pvkDestroySurfaceKHR)
+         pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
+-    if (s_vk.window) {
+-#ifdef _WIN32
+-        if (s_vk.fullscreen) ShowCursor(TRUE);
+-        s_vk.fullscreen = 0;
+-        DestroyWindow(s_vk.window);
+-#else
++    if (s_vk.window && s_vk.window != s_vk_adopted) {   /* the port's window is the port's */
+         SDL_DestroyWindow(s_vk.window);
+         SDL_QuitSubSystem(SDL_INIT_VIDEO);
+-#endif
+     }
+     s_vk.window = NULL;
+     s_vk.surface = VK_NULL_HANDLE;
+@@ -1909,177 +1895,66 @@
+     s_vk.windowed = 0;
+ }
+ 
+-#ifdef _WIN32
+-static int s_vk_resized;   /* defined here on Windows: the window procedure sets it */
+-
+-/* Borderless fullscreen on the window's monitor, and back to the placement
+- * the window had. */
+-static void vk_window_set_fullscreen(int on)
+-{
+-    if (!s_vk.window || on == s_vk.fullscreen) return;
+-    if (on) {
+-        MONITORINFO mi;
+-        memset(&mi, 0, sizeof mi);
+-        mi.cbSize = sizeof mi;
+-        s_vk.restore.length = sizeof s_vk.restore;
+-        if (!GetWindowPlacement(s_vk.window, &s_vk.restore) ||
+-            !GetMonitorInfoA(MonitorFromWindow(s_vk.window, MONITOR_DEFAULTTONEAREST), &mi))
+-            return;
+-        SetWindowLongPtrA(s_vk.window, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+-        SetWindowPos(s_vk.window, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+-                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+-                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+-        ShowCursor(FALSE);
+-    } else {
+-        SetWindowLongPtrA(s_vk.window, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+-        SetWindowPlacement(s_vk.window, &s_vk.restore);
+-        SetWindowPos(s_vk.window, NULL, 0, 0, 0, 0,
+-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+-        ShowCursor(TRUE);
+-    }
+-    s_vk.fullscreen = on;
+-    s_vk_resized = 1;
+-}
+-
+-static LRESULT CALLBACK vk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+-{
+-    switch (msg) {
+-    case WM_CLOSE:
+-        s_vk.window_closed = 1;
+-        return 0;   /* vk_window_drop destroys it on the backend's own terms */
+-    case WM_SIZE:
+-        s_vk_resized = 1;
+-        return 0;
+-    case WM_GETMINMAXINFO: {
+-        RECT r = { 0, 0, 320, 180 };
+-        AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+-        ((MINMAXINFO*)lp)->ptMinTrackSize.x = r.right - r.left;
+-        ((MINMAXINFO*)lp)->ptMinTrackSize.y = r.bottom - r.top;
+-        return 0;
+-    }
+-    case WM_KEYDOWN:
+-        if (wp == VK_ESCAPE) { s_vk.window_closed = 1; return 0; }
+-        if (wp == VK_F11 && !(lp & (1 << 30))) { vk_window_set_fullscreen(!s_vk.fullscreen); return 0; }
+-        break;
+-    case WM_SYSKEYDOWN:   /* Alt+Enter */
+-        if (wp == VK_RETURN && (lp & (1 << 29)) && !(lp & (1 << 30))) {
+-            vk_window_set_fullscreen(!s_vk.fullscreen);
+-            return 0;
+-        }
+-        break;
+-    }
+-    return DefWindowProcA(hwnd, msg, wp, lp);
+-}
+-
+-static void vk_window_open(const char* title)
+-{
+-    if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
+-    WNDCLASSEXA wc;
+-    memset(&wc, 0, sizeof wc);
+-    wc.cbSize = sizeof wc;
+-    wc.style = CS_HREDRAW | CS_VREDRAW;
+-    wc.lpfnWndProc = vk_wndproc;
+-    wc.hInstance = GetModuleHandleA(NULL);
+-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+-    wc.lpszClassName = "ps3recomp_vulkan";
+-    RegisterClassExA(&wc);   /* a second init finds the class already registered */
+-    RECT wr = { 0, 0, (LONG)s_vk.width, (LONG)s_vk.height };
+-    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+-    /* Keep the display awake, as the D3D12 and null backends do. */
+-    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+-    s_vk.window_closed = 0;
+-    s_vk.fullscreen = 0;
+-    s_vk.window = CreateWindowExA(0, "ps3recomp_vulkan",
+-                                  title && title[0] ? title : "ps3recomp",
+-                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
+-                                  wr.right - wr.left, wr.bottom - wr.top,
+-                                  NULL, NULL, GetModuleHandleA(NULL), NULL);
+-    s_vk.windowed = 1;
+-    if (!s_vk.window) {
+-        char why[128];
+-        snprintf(why, sizeof why, "CreateWindowEx failed (error %lu)", GetLastError());
+-        vk_window_drop(why);
+-        return;
+-    }
+-    /* PS3RECOMP_FULLSCREEN=1 (--fullscreen), the same for every backend; PS3RECOMP_VK_FULLSCREEN is the older name. */
+-    if (vk_env_on("PS3RECOMP_FULLSCREEN") || vk_env_on("PS3RECOMP_VK_FULLSCREEN"))
+-        vk_window_set_fullscreen(1);
+-    s_vk.inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
+-    s_vk.inst_exts[1] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+-    s_vk.inst_ext_count = 2;
+-    const char* hold = getenv("PS3RECOMP_VK_HOLD");
+-    s_vk.hold_seconds = hold ? atof(hold) : 0.0;
+-    VK_LOG("window: Win32, %u surface extension(s)\n", s_vk.inst_ext_count);
+-}
+-
+-static int vk_create_window_surface(void)
+-{
+-    PFN_vkCreateWin32SurfaceKHR create = (PFN_vkCreateWin32SurfaceKHR)
+-        pvkGetInstanceProcAddr(s_vk.instance, "vkCreateWin32SurfaceKHR");
+-    if (!create) return -1;
+-    VkWin32SurfaceCreateInfoKHR info = { .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+-                                         .hinstance = GetModuleHandleA(NULL), .hwnd = s_vk.window };
+-    return create(s_vk.instance, &info, NULL, &s_vk.surface) == VK_SUCCESS ? 0 : -1;
+-}
+-
+-static void vk_window_drawable_size(int* w, int* h)
+-{
+-    RECT r = { 0, 0, 0, 0 };
+-    GetClientRect(s_vk.window, &r);
+-    *w = (int)(r.right - r.left); *h = (int)(r.bottom - r.top);
+-}
+-
+-static int vk_window_minimized(void) { return IsIconic(s_vk.window) != 0; }
++/* SDL3 on every platform (local patch; was a Win32 window on Windows and SDL2
++ * elsewhere). A port can hand over a window it made itself
++ * (rsx_vulkan_backend_adopt_window): the backend then draws into it, never
++ * destroys it, and reads no events -- the port's own event loop does, and
++ * reports resizes and close requests here. */
++static int s_vk_resized;   /* see vk_window_hidden */
+ 
+-static const char* vk_window_error(void) { return "vkCreateWin32SurfaceKHR failed"; }
+-#else
+ static void vk_window_open(const char* title)
+ {
+     if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
+-    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+-        VK_LOG("window disabled, continuing headless: SDL video init failed: %s\n", SDL_GetError());
+-        return;
++    if (s_vk_adopted) {
++        s_vk.window = s_vk_adopted;
++    } else {
++        if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
++            VK_LOG("window disabled, continuing headless: SDL video init failed: %s\n", SDL_GetError());
++            return;
++        }
++        /* Resizable and maximizable; F11 or Alt+Enter switches to borderless fullscreen and back. The frame keeps
++         * its aspect ratio inside whatever size the window has (vk_window_fit). */
++        SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
++        /* PS3RECOMP_FULLSCREEN=1 (--fullscreen), the same for every backend; PS3RECOMP_VK_FULLSCREEN is the older name. */
++        if (vk_env_on("PS3RECOMP_FULLSCREEN") || vk_env_on("PS3RECOMP_VK_FULLSCREEN")) flags |= SDL_WINDOW_FULLSCREEN;
++        s_vk.window = SDL_CreateWindow(title && title[0] ? title : "ps3recomp", (int)s_vk.width, (int)s_vk.height, flags);
++        if (s_vk.window) {
++            SDL_SetWindowMinimumSize(s_vk.window, 320, 180);
++            if (flags & SDL_WINDOW_FULLSCREEN) SDL_HideCursor();
++        }
+     }
+-    /* Resizable and maximizable; F11 or Alt+Enter switches to borderless fullscreen and back. The frame keeps its
+-     * aspect ratio inside whatever size the window has (vk_window_fit). */
+-    Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+-    /* PS3RECOMP_FULLSCREEN=1 (--fullscreen), the same for every backend; PS3RECOMP_VK_FULLSCREEN is the older name. */
+-    if (vk_env_on("PS3RECOMP_FULLSCREEN") || vk_env_on("PS3RECOMP_VK_FULLSCREEN")) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+-    s_vk.window = SDL_CreateWindow(title && title[0] ? title : "ps3recomp",
+-                                   SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+-                                   (int)s_vk.width, (int)s_vk.height, flags);
+     s_vk.windowed = 1;          /* so vk_window_drop also shuts SDL video down */
++    s_vk.window_closed = 0;
+     if (!s_vk.window) {
+         char why[256];
+         snprintf(why, sizeof why, "SDL_CreateWindow failed: %s", SDL_GetError());
+         vk_window_drop(why);
+         return;
+     }
+-    SDL_SetWindowMinimumSize(s_vk.window, 320, 180);
+-    if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) SDL_ShowCursor(SDL_DISABLE);
+-    unsigned n = 0;
+-    if (!SDL_Vulkan_GetInstanceExtensions(s_vk.window, &n, NULL) || n == 0 || n > 16 ||
+-        !SDL_Vulkan_GetInstanceExtensions(s_vk.window, &n, s_vk.inst_exts)) {
++    Uint32 n = 0;
++    const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&n);
++    if (!exts || n == 0 || n > 16) {
+         char why[256];
+         snprintf(why, sizeof why, "no Vulkan surface extensions (%s)", SDL_GetError());
+         vk_window_drop(why);
+         return;
+     }
++    for (Uint32 i = 0; i < n; i++) s_vk.inst_exts[i] = exts[i];
+     s_vk.inst_ext_count = n;
+     const char* hold = getenv("PS3RECOMP_VK_HOLD");
+     s_vk.hold_seconds = hold ? atof(hold) : 0.0;
+-    VK_LOG("window: SDL video driver '%s', %u surface extension(s)\n",
+-           SDL_GetCurrentVideoDriver(), n);
++    VK_LOG("window: SDL3 video driver '%s', %u surface extension(s)%s\n",
++           SDL_GetCurrentVideoDriver(), n, s_vk_adopted ? ", the port's window" : "");
+ }
+ 
+ static int vk_create_window_surface(void)
+ {
+-    return SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface) ? 0 : -1;
++    return SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, NULL, &s_vk.surface) ? 0 : -1;
+ }
+ 
+ static void vk_window_drawable_size(int* w, int* h)
+ {
+-    SDL_Vulkan_GetDrawableSize(s_vk.window, w, h);
++    SDL_GetWindowSizeInPixels(s_vk.window, w, h);
+ }
+ 
+ static int vk_window_minimized(void)
+@@ -2088,7 +1963,10 @@
+ }
+ 
+ static const char* vk_window_error(void) { return SDL_GetError(); }
+-#endif
++
++void rsx_vulkan_backend_adopt_window(void* sdl_window) { s_vk_adopted = (SDL_Window*)sdl_window; }
++void rsx_vulkan_backend_window_changed(void) { s_vk_resized = 1; }
++void rsx_vulkan_backend_window_close(void) { s_vk.window_closed = 1; }
+ 
+ /* 0 on success, 1 when the window has no drawable area right now (the old swapchain is kept), -1 on failure. */
+ static int vk_create_swapchain(void)
+@@ -2188,11 +2066,7 @@
+ }
+ 
+ /* The window changed size (or fullscreen state) since the swapchain was made: it is recreated before the next acquire.
+- * Also set while the window is minimized, when there is no drawable area to make one for. (On Windows it is defined
+- * with the window procedure, which sets it.) */
+-#ifndef _WIN32
+-static int s_vk_resized;
+-#endif
++ * Also set while the window is minimized, when there is no drawable area to make one for. (Defined with the window code above.) */
+ 
+ /* Minimized, or no drawable area: nothing can be presented, and a swapchain cannot be created for it. */
+ static int vk_window_hidden(void)
+@@ -6485,43 +6359,33 @@
+ 
+ int rsx_vulkan_backend_pump_messages(void)
+ {
+-#ifdef _WIN32
+-    /* The message queue belongs to the thread that created the window: the
+-     * host pumps from that thread, as for the D3D12 backend. */
+-    if (!s_vk.windowed) return 0;
+-    MSG msg;
+-    int quit = 0;
+-    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+-        if (msg.message == WM_QUIT) { quit = 1; continue; }
+-        TranslateMessage(&msg);
+-        DispatchMessageA(&msg);
+-    }
+-    return (quit || s_vk.window_closed) ? -1 : 0;
+-#else
++    /* SDL3 (local patch). The thread that made the window pumps its events
++     * (SDL on Windows needs that). An adopted window's events belong to the
++     * port, which reports closes and resizes. */
+     if (!s_vk.windowed) return 0;
++    if (s_vk_adopted) return s_vk.window_closed ? -1 : 0;
+     int quit = 0;
+     SDL_Event e;
+     while (SDL_PollEvent(&e)) {
+-        if (e.type == SDL_QUIT) quit = 1;
+-        else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) quit = 1;
+-        else if (e.type == SDL_KEYDOWN && !e.key.repeat && s_vk.window &&
+-                 (e.key.keysym.sym == SDLK_F11 ||
+-                  (e.key.keysym.sym == SDLK_RETURN && (e.key.keysym.mod & KMOD_ALT)))) {
++        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = 1;
++        else if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE) quit = 1;
++        else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && s_vk.window &&
++                 (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+             /* Borderless fullscreen on the window's display, and back. */
+-            const int full = (SDL_GetWindowFlags(s_vk.window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+-            if (SDL_SetWindowFullscreen(s_vk.window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP) == 0)
+-                SDL_ShowCursor(full ? SDL_ENABLE : SDL_DISABLE);
++            const int full = (SDL_GetWindowFlags(s_vk.window) & SDL_WINDOW_FULLSCREEN) != 0;
++            if (SDL_SetWindowFullscreen(s_vk.window, !full)) {
++                if (full) SDL_ShowCursor(); else SDL_HideCursor();
++            }
+             s_vk_resized = 1;
+-        } else if (e.type == SDL_WINDOWEVENT &&
+-                   (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_RESTORED ||
+-                    e.window.event == SDL_WINDOWEVENT_MAXIMIZED)) {
++        } else if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_RESTORED ||
++                   e.type == SDL_EVENT_WINDOW_MAXIMIZED) {
+             s_vk_resized = 1;
+         }
+     }
+-    return quit ? -1 : 0;
+-#endif
++    return (quit || s_vk.window_closed) ? -1 : 0;
+ }
+ 
++
+ void rsx_vulkan_backend_present(void)
+ {
+     rsx_vulkan_backend_present_begin();
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -34,7 +34,7 @@
+  *                             order) instead of the first non-CPU device.
+  *   PS3RECOMP_VK_DUMP=<path>  write every presented frame to <path> as a
+  *                             binary PPM (overwritten each present).
+- *   PS3RECOMP_VK_WINDOW=1     also show each presented frame in an SDL2 (Win32 on Windows)
++ *   PS3RECOMP_VK_WINDOW=1     also show each presented frame in an SDL3 (local patch)
+  *                             window. Rendering and readback are unchanged, so
+  *                             every test gives the same result with or without
+  *                             it; if the window cannot be opened the run
+@@ -68,11 +68,21 @@
+ /* Unregister and destroy every Vulkan object, then unload the library. */
+ void rsx_vulkan_backend_shutdown(void);
+ 
+-/* Headless: always 0. Windowed: drains the window's events (SDL2, or the
+- * Win32 message queue of the thread that called init); -1 once the
+- * window has been closed or Esc pressed. */
++/* Headless: always 0. Windowed: drains the window's events (SDL3, on the
++ * thread that called init); -1 once the window has been closed or Esc
++ * pressed. With an adopted window it reads no events, and returns -1 once
++ * the port has called rsx_vulkan_backend_window_close. */
+ int  rsx_vulkan_backend_pump_messages(void);
+ 
++/* Local patch. Before init: draw into this SDL_Window (made by the port with
++ * SDL_WINDOW_VULKAN) instead of opening one. The backend never destroys it
++ * and never reads its events: the port's event loop reports a changed size
++ * (rsx_vulkan_backend_window_changed) and a close request
++ * (rsx_vulkan_backend_window_close). */
++void rsx_vulkan_backend_adopt_window(void* sdl_window);
++void rsx_vulkan_backend_window_changed(void);
++void rsx_vulkan_backend_window_close(void);
++
+ /* Read the frame back to host memory (and to PS3RECOMP_VK_DUMP if set), and
+  * show it in the window if there is one. Same as _present_begin() followed
+  * by _present_finish(). */
+--- a/runtime/host/host_posix.c
++++ b/runtime/host/host_posix.c
+@@ -69,7 +69,7 @@
+ #include "rsx_test_programs.h"
+ 
+ #include "../syscalls/sys_ppu_thread.h"   /* --threads: the lv2 thread path */
+-#include "../../libs/audio/cellAudio.h"   /* --audio-pad: the SDL2 backends */
++#include "../../libs/audio/cellAudio.h"   /* --audio-pad: the SDL3 backends */
+ #include "../../libs/input/cellPad.h"
+ 
+ #include <ps3emu/guest_call.h>
+@@ -1287,7 +1287,7 @@
+ }
+ 
+ /* ---------------------------------------------------------------------------
+- * --audio-pad: bring the SDL2 audio and pad backends up and back down
++ * --audio-pad: bring the SDL audio and pad backends up and back down
+  *
+  * Neither had ever been initialised off Windows -- the Windows build takes
+  * WASAPI and XInput -- so nothing said whether they even run. This is not a
+@@ -1300,7 +1300,7 @@
+ static int run_audio_pad_check(void)
+ {
+     int rc = 0;
+-    printf("[host] --audio-pad: SDL2 audio and pad backends\n");
++    printf("[host] --audio-pad: SDL3 audio and pad backends\n");
+ 
+     /* Quit before init: the guest is entitled to do this and lv2 answers
+      * NOT_INIT / NOT_OPENED rather than tearing down state that was never
+@@ -1457,7 +1457,7 @@
+             free(vm_base);
+             return trc;
+         }
+-        /* --audio-pad: no graphics either, just the SDL2 backends. */
++        /* --audio-pad: no graphics either, just the SDL3 backends. */
+         else if (strcmp(argv[i], "--audio-pad") == 0) {
+             vm_base = host_vm_alloc();
+             if (!vm_base) { fprintf(stderr, "[host] guest VM alloc failed\n"); return 1; }
