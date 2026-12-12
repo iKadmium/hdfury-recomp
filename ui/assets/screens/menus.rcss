@@ -1,0 +1,99 @@
+/* The menus' look (docs/MENUS.md, docs/menus/mockup.html). 1dp is a 720th of
+ * the screen's height. Colours: ground #0b1017, panel #131b26, line #223042,
+ * text #e9eef5, muted #a3b0c2, accent #f4b740 (focus), accent ink #1b1302. */
+body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    background-color: #0b1017;
+    color: #e9eef5;
+    font-family: "Atkinson Hyperlegible Next";
+    font-weight: normal;
+    font-size: 24dp;
+    line-height: 1.35;
+    display: flex;
+    flex-direction: column;
+}
+div, p, span { display: block; }
+span { display: inline; }
+
+
+.content {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    padding: 44dp 56dp 16dp 56dp;
+}
+.eyebrow {
+    font-family: "Chakra Petch";
+    font-weight: 500;
+    font-size: 20dp;
+    letter-spacing: 2.8dp;
+    color: #f4b740;
+}
+.title {
+    font-family: "Chakra Petch";
+    font-weight: 600;
+    font-size: 40dp;
+    line-height: 1.1;
+    margin: 6dp 0 18dp 0;
+}
+.title.big { font-size: 56dp; margin-bottom: 34dp; }
+.spacer { flex: 1 1 auto; }
+
+/* launcher and pause menus */
+.menu { display: flex; flex-direction: column; width: 460dp; }
+.mi {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 68dp;
+    margin-bottom: 6dp;
+    padding: 0 24dp;
+    border-radius: 10dp;
+    font-family: "Chakra Petch";
+    font-weight: 600;
+    font-size: 30dp;
+    letter-spacing: 0.9dp;
+    transition: padding-left background-color color 0.14s cubic-out;
+}
+.mi .small {
+    margin-left: auto;
+    font-family: "Atkinson Hyperlegible Next";
+    font-weight: normal;
+    font-size: 20dp;
+    letter-spacing: 0;
+    color: #a3b0c2;
+}
+.f.on { background-color: #f4b740; color: #1b1302; }
+.mi.on { padding-left: 34dp; }
+.f.on .small { color: #1b1302; }
+body.touch .f.on { background-color: transparent; color: #e9eef5; }
+body.touch .mi.on { padding-left: 24dp; }
+body.touch .f.on .small { color: #a3b0c2; }
+
+/* the bottom bar: what the buttons do here */
+.hints {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 14dp 56dp 22dp 56dp;
+    font-size: 22dp;
+}
+.hints .left { flex: 1 1 auto; color: #a3b0c2; font-size: 20dp; }
+.hint { display: flex; flex-direction: row; align-items: center; margin-left: 28dp; }
+.glyph {
+    min-width: 34dp;
+    height: 34dp;
+    line-height: 34dp;
+    padding: 0 6dp;
+    margin-right: 10dp;
+    border-radius: 17dp;
+    background-color: #e9eef5;
+    color: #0b1017;
+    font-weight: bold;
+    font-size: 19dp;
+    text-align: center;
+}
+.glyph.key { background-color: transparent; color: #e9eef5; border: 2dp #a3b0c2; border-radius: 6dp; line-height: 30dp; }
+body.touch .glyph { display: none; }

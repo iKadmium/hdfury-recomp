@@ -1,0 +1,21 @@
+<rml>
+<head>
+    <title>Launcher</title>
+    <link type="text/rcss" href="menus.rcss"/>
+</head>
+<body>
+    <div class="content">
+        <div class="eyebrow">RECOMPILED · NATIVE</div>
+        <div class="title big">WipEout HD Fury</div>
+        <div class="menu">
+            <div class="mi f" id="play"><span class="lab">Play</span><span class="small" id="game-line"></span></div>
+            <div class="mi f" id="quit"><span class="lab">Quit</span></div>
+        </div>
+        <div class="spacer"/>
+    </div>
+    <div class="hints">
+        <span class="left" id="version"></span>
+        <div class="hint" id="hint-confirm"><span class="glyph" id="glyph-confirm">A</span><span>Select</span></div>
+    </div>
+</body>
+</rml>
