@@ -2006,6 +2006,23 @@ void probe_flush(VkCommandBuffer cb)
 }
 /* For a world draw's texture unit: the view of the ship map t names, blended
  * up to date; null if t is not one (or it cannot be made). */
+/* Every pending map blended now; whatever native pass is open is ended
+ * first. false: not possible. */
+unsigned long long g_pr_late, g_pr_early;
+bool probe_flush_now(uint32_t depth_handle)
+{
+    native_close();
+    rsx_vk_native_ctx c;
+    if (rsx_vk_native_begin(depth_handle, &c) != 0) return false;
+    if (!g_pg.ready) {   /* set up outside the backend's recording: making the staging buffer waits on it */
+        rsx_vk_native_done();
+        if (!probe_init(&c)) return false;
+        if (rsx_vk_native_begin(depth_handle, &c) != 0) return false;
+    }
+    probe_flush(c.cmd);
+    rsx_vk_native_done();
+    return true;
+}
 VkImageView probe_view(const rsx_dsp_texture& t, uint32_t depth_handle)
 {
     if (!g_pr_any.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
@@ -2014,20 +2031,7 @@ VkImageView probe_view(const rsx_dsp_texture& t, uint32_t depth_handle)
         auto it = g_pr_req.find(t.offset);
         if (it == g_pr_req.end() || it->second.w != t.width || it->second.h != t.height) return VK_NULL_HANDLE;
     }
-    if (g_pr_dirty.load()) {
-        static int t0 = 0; const bool T0 = t0++ < 4;
-        native_close();
-        rsx_vk_native_ctx c;
-        if (rsx_vk_native_begin(depth_handle, &c) != 0) return VK_NULL_HANDLE;
-        if (!g_pg.ready) {   /* set up outside the backend's recording: making the staging buffer waits on it */
-            rsx_vk_native_done();
-            if (!probe_init(&c)) return VK_NULL_HANDLE;
-            if (rsx_vk_native_begin(depth_handle, &c) != 0) return VK_NULL_HANDLE;
-        }
-        static int tr = 0; const bool T = tr++ < 4;
-        probe_flush(c.cmd);
-        rsx_vk_native_done();
-    }
+    if (g_pr_dirty.load()) { g_pr_late++; if (!probe_flush_now(depth_handle)) return VK_NULL_HANDLE; }   /* (mid-pass: a break) */
     auto it = g_po.find(t.offset);
     return it != g_po.end() ? it->second.view : VK_NULL_HANDLE;
 }
@@ -2035,6 +2039,12 @@ VkImageView probe_view(const rsx_dsp_texture& t, uint32_t depth_handle)
 int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& v)
 {
     if (d->topology != RSX_TOPOLOGY_TRIANGLES || !d->n_colors || d->rs->depth_bounds_test) { g_wd_state++; return 0; }
+    {   /* the frame's reflection maps, at its first world draw: a pass starts here anyway (a tiler pays for a break
+         * in one: the whole target stored and loaded again) */
+        static unsigned last = ~0u;
+        const unsigned fr = cellGcm_flip_request_count();
+        if (fr != last) { last = fr; if (g_pr_dirty.load()) { g_pr_early++; probe_flush_now(d->depth_handle); } }
+    }
     const NPipe& np = v.np;
     sync_views();
     uint64_t tq = now_ns();
@@ -2506,8 +2516,8 @@ int native_draw_inner(const rsx_engine_native_draw* d)
             fprintf(stderr, "[native] %llu other draws native, %zu pipelines; left to the engine: no pipeline %llu, other %llu\n",
                     g_late_draws, g_lpipes.size(), g_late_pipe, g_late_other);
             fprintf(stderr, "[native] jobs as records: %llu drawn from the record, %llu through their commands\n", g_rec_drawn, g_rec_fallback);
-            fprintf(stderr, "[native] reflection maps: %llu blended on the GPU in %llu batches, %llu probe uploads (%llu of probes written since, %llu array resets; %u + %u probes held)\n",
-                    g_pr_blends, g_pr_flushes, g_pr_uploads, g_pr_rewritten, g_pr_resets, g_pa[0].next, g_pa[1].next);
+            fprintf(stderr, "[native] reflection maps: %llu blended on the GPU in %llu batches, %llu probe uploads (%llu of probes written since, %llu array resets; %u + %u probes held; %llu flushed at a frame's start, %llu mid-frame)\n",
+                    g_pr_blends, g_pr_flushes, g_pr_uploads, g_pr_rewritten, g_pr_resets, g_pa[0].next, g_pa[1].next, g_pr_early, g_pr_late);
             if (g_count_closes) {
                 static unsigned f0; const unsigned f = cellGcm_flip_request_count();
                 const uint64_t base = (uint64_t)&hdfury_native_on;

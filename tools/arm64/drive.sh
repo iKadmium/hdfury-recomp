@@ -67,6 +67,13 @@ if [ "${DRIVE_RACE_INPUT:-1}" != 0 ]; then
     done
 fi
 [ $SECONDS -lt $end ] && sleep $((end - SECONDS))
+# The process's CPU time over the last 30 s (all threads: the SPU workers
+# included), as cores busy: work saved shows here even when the frame rate is
+# held at vsync. Sampled over a 30 s window that ends now.
+cpu_ticks() { awk '{print $14 + $15}' "/proc/$PID/stat" 2>/dev/null; }
+c0=$(cpu_ticks); s0=$(date +%s.%N); sleep 30; c1=$(cpu_ticks); s1=$(date +%s.%N)
+[ -n "$c0" ] && [ -n "$c1" ] && awk -v a="$c0" -v b="$c1" -v t0="$s0" -v t1="$s1" -v hz="$(getconf CLK_TCK)" \
+    'BEGIN { printf "cores busy %.2f over %.1f s\n", (b - a) / hz / (t1 - t0), t1 - t0 }' > "$OUT/cpu.txt"
 kill "$PID" 2>/dev/null; sleep 2; kill -9 "$PID" 2>/dev/null
 kill $DUMPER $CLOCKER 2>/dev/null
 rm -f "$OUT/ff.ppm" "$PAD"
