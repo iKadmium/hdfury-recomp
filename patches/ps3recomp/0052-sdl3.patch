@@ -691,10 +691,16 @@
 -    }
 -    return DefWindowProcA(hwnd, msg, wp, lp);
 -}
--
--static void vk_window_open(const char* title)
--{
--    if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
++/* SDL3 on every platform (local patch; was a Win32 window on Windows and SDL2
++ * elsewhere). A port can hand over a window it made itself
++ * (rsx_vulkan_backend_adopt_window): the backend then draws into it, never
++ * destroys it, and reads no events -- the port's own event loop does, and
++ * reports resizes and close requests here. */
++static int s_vk_resized;   /* see vk_window_hidden */
+ 
+ static void vk_window_open(const char* title)
+ {
+     if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
 -    WNDCLASSEXA wc;
 -    memset(&wc, 0, sizeof wc);
 -    wc.cbSize = sizeof wc;
@@ -751,18 +757,12 @@
 -}
 -
 -static int vk_window_minimized(void) { return IsIconic(s_vk.window) != 0; }
-+/* SDL3 on every platform (local patch; was a Win32 window on Windows and SDL2
-+ * elsewhere). A port can hand over a window it made itself
-+ * (rsx_vulkan_backend_adopt_window): the backend then draws into it, never
-+ * destroys it, and reads no events -- the port's own event loop does, and
-+ * reports resizes and close requests here. */
-+static int s_vk_resized;   /* see vk_window_hidden */
- 
+-
 -static const char* vk_window_error(void) { return "vkCreateWin32SurfaceKHR failed"; }
 -#else
- static void vk_window_open(const char* title)
- {
-     if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
+-static void vk_window_open(const char* title)
+-{
+-    if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
 -    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
 -        VK_LOG("window disabled, continuing headless: SDL video init failed: %s\n", SDL_GetError());
 -        return;
@@ -848,7 +848,23 @@
  
  /* 0 on success, 1 when the window has no drawable area right now (the old swapchain is kept), -1 on failure. */
  static int vk_create_swapchain(void)
-@@ -2188,11 +2066,7 @@
+@@ -2106,8 +1984,13 @@
+     if (nf == 0) { VK_LOG("surface reports no formats\n"); return -1; }
+     if (nf > 64) nf = 64;
+     VkSurfaceFormatKHR fmts[64];
+-    VK_CHECK(pvkGetPhysicalDeviceSurfaceFormatsKHR(s_vk.phys, s_vk.surface, &nf, fmts),
+-             "vkGetPhysicalDeviceSurfaceFormatsKHR");
++    {   /* VK_INCOMPLETE: more than 64 (local patch: KDE's Wayland lists HDR colour spaces too); the first 64 do */
++        const VkResult fr = pvkGetPhysicalDeviceSurfaceFormatsKHR(s_vk.phys, s_vk.surface, &nf, fmts);
++        if (fr != VK_SUCCESS && fr != VK_INCOMPLETE) {
++            VK_LOG("vkGetPhysicalDeviceSurfaceFormatsKHR failed (VkResult %d)\n", (int)fr);
++            return -1;
++        }
++    }
+     /* UNORM, not SRGB: the offscreen target holds the guest's values as-is. */
+     VkSurfaceFormatKHR fmt = fmts[0];
+     if (nf == 1 && fmts[0].format == VK_FORMAT_UNDEFINED) {
+@@ -2188,11 +2071,7 @@
  }
  
  /* The window changed size (or fullscreen state) since the swapchain was made: it is recreated before the next acquire.
@@ -861,7 +877,53 @@
  
  /* Minimized, or no drawable area: nothing can be presented, and a swapchain cannot be created for it. */
  static int vk_window_hidden(void)
-@@ -6485,43 +6359,33 @@
+@@ -2274,7 +2153,7 @@
+ /* Blit the offscreen target into the next swapchain image and present it. */
+ static void vk_present_window(void)
+ {
+-    if (!s_vk.windowed || !s_vk.swapchain) return;
++    if (!s_vk.windowed || (!s_vk.swapchain && !s_vk_resized)) return;   /* none yet: made below once there is a size */
+     if (vk_window_hidden()) return;
+     if (s_vk_resized) {
+         vk_swapchain_lost();
+@@ -2453,7 +2332,7 @@
+ {
+     const u32 slot = s_vk.present_slot;
+     u32 idx = 0;
+-    int window = s_vk.windowed && s_vk.swapchain && !vk_window_hidden();
++    int window = s_vk.windowed && (s_vk.swapchain || s_vk_resized) && !vk_window_hidden();
+     if (window && s_vk_resized) {
+         vk_swapchain_lost();
+         window = s_vk.windowed && s_vk.swapchain && !s_vk_resized;
+@@ -3182,7 +3061,7 @@
+         s_vpt.show_busy[k] = 0;
+     }
+     u32 idx = 0;
+-    int window = s_vk.windowed && s_vk.swapchain && !vk_window_hidden();
++    int window = s_vk.windowed && (s_vk.swapchain || s_vk_resized) && !vk_window_hidden();
+     if (window && s_vk_resized) {
+         vk_swapchain_lost();
+         window = s_vk.windowed && s_vk.swapchain && !s_vk_resized;
+@@ -6372,9 +6251,15 @@
+ 
+     if (s_vk.windowed) {
+         VkSemaphoreCreateInfo semi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+-        if (pvkCreateSemaphore(s_vk.device, &semi, NULL, &s_vk.sem_acquire) != VK_SUCCESS ||
+-            vk_create_swapchain())
+-            vk_window_drop("the swapchain could not be created");
++        /* Local patch: 1 (no drawable area yet) is not a failure. A Wayland
++         * window has no size until the compositor first configures it; the
++         * swapchain is made on a later present (s_vk_resized). */
++        int sc = -1;
++        const VkResult sr = pvkCreateSemaphore(s_vk.device, &semi, NULL, &s_vk.sem_acquire);
++        if (sr == VK_SUCCESS) sc = vk_create_swapchain();
++        else VK_LOG("vkCreateSemaphore (window) failed (VkResult %d)\n", (int)sr);
++        if (sc < 0) vk_window_drop("the swapchain could not be created");
++        else if (sc > 0) { s_vk_resized = 1; VK_LOG("window has no drawable area yet: swapchain made on a later present\n"); }
+     }
+     return 0;
+ }
+@@ -6485,43 +6370,33 @@
  
  int rsx_vulkan_backend_pump_messages(void)
  {
