@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -183,8 +184,41 @@ void (func_0004DF2C)(ppu_context* ctx)
  * call of cellSpursReadyCountStore with the queue's SPURS and workload); the
  * sync alone does not. For the LightProbes queue with maps filed and no job,
  * that wake-up is made here first. Token mode: knowing a barrier returned. */
+/* HDFURY_BARRIER_STATS (diagnostics): time the game's threads spend in the
+ * barrier, by the queue's workload id (+8 of the queue object), every 10 s. */
+struct BarrierStat { std::atomic<unsigned long long> ns{0}, n{0}; };
+BarrierStat g_bs[32];
+void barrier_report()
+{
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return;
+    next = now + std::chrono::seconds(10);
+    std::string line;
+    for (int w = 0; w < 32; w++) {
+        const unsigned long long n = g_bs[w].n.exchange(0), ns = g_bs[w].ns.exchange(0);
+        if (!n) continue;
+        char b[96]; snprintf(b, sizeof b, " wid %d: %.1f calls/s, %.1f ms/s;", w, n / 10.0, ns / 1e7);
+        line += b;
+    }
+    fprintf(stderr, "[barrier] time waiting, by workload:%s\n", line.c_str());
+}
 void (func_00479C50)(ppu_context* ctx)
 {
+    static const bool stats = getenv("HDFURY_BARRIER_STATS") != nullptr;
+    const auto bt0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    struct Done {
+        bool on; uint32_t wid; std::chrono::steady_clock::time_point t0;
+        ~Done() {
+            if (!on) return;
+            BarrierStat& b = g_bs[wid & 31];
+            b.ns += (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            b.n++;
+            barrier_report();
+        }
+    } done{ stats, stats && ctx->gpr[3] ? rd32((uint32_t)ctx->gpr[3] + 8) : 31u, bt0 };
     const uint32_t q = (uint32_t)ctx->gpr[3];
     if (q && q == g_lp_queue.load() && g_lp_pending.exchange(false)) {
         const uint64_t r3 = ctx->gpr[3], r4 = ctx->gpr[4], lr = ctx->lr;

@@ -374,3 +374,18 @@ is left" above; Edge needs none of it: its jobs are already not submitted).
 Next for reflections: the
 probe streaming (likely the second module) natively too; better looks, e.g.
 the probes as prefiltered cube maps rather than a 64x32 blur.
+
+## Headroom: what bounds an uncapped frame (Odin, 2026-12-12)
+
+Uncapped (HDFURY_VBLANK_HZ=240, PS3RECOMP_GCM_FLIP_PACING=beat,
+GCM_FLIP_VSYNC_STALL=0; headless, same clocks): 95-106 fps. The game's main
+thread is the limit (it never waits on the RSX: "game waiting" 0.02-0.08
+ms); the RSX thread works 4.5-5.6 ms a frame. Profile of the main thread
+(HDFURY_LSAMPLE): ~40% inclusive in the Wws job-queue barrier
+(0x0047A090 -> 0x00479C50), spinning until SPU jobs finish. By workload
+(HDFURY_BARRIER_STATS, ms of waiting per second over all threads, three
+10 s windows): RayMesh 97-455, SweepVolume ~62, MaintParticles 0-189,
+everything else < 0.1. So the gameplay jobs the main thread waits on
+(RayMesh above all) are on the critical path: each ms a frame they cost is
+~10 fps at this rate. The rest of the main thread is the lifted game code
+itself, with the runtime's memory-access helpers (vm_*_mm) prominent.
