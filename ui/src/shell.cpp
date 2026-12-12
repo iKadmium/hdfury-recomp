@@ -183,6 +183,12 @@ bool Shell::open(const std::string& title, std::string* error)
     flags |= SDL_INIT_AUDIO;   /* the runtime's audio (SDL off Windows) starts on another thread */
 #endif
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    /* Handhelds under InputPlumber (the Odin on Armada OS, SteamOS-likes)
+     * hide the real controller and offer a virtual Xbox pad that SDL takes
+     * for Steam's own and skips: without this there is no controller at all.
+     * Steam sets the same for the games it starts. An explicit 0 wins. */
+    if (!SDL_getenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD"))
+        SDL_setenv_unsafe("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1", 1);
     if (!SDL_Init(flags)) {
         if (error) *error = std::string("SDL_Init: ") + SDL_GetError();
         return false;

@@ -897,19 +897,32 @@ static int run_windowed(const std::string& eboot)
         return 1;
     }
     SDL_Window* w = shell.window();
+    /* Closing always ends the game: the window (or SIGTERM/SIGINT, which SDL
+     * turns into a quit request) asks the runtime to quit, and if the game
+     * has not exited 2 s later, this thread ends the process. */
+    Uint64 quit_by = 0;
     for (;;) {
         SDL_Event e;
+        if (quit_by && SDL_GetTicks() >= quit_by) {
+            fprintf(stderr, "[boot] the game did not quit within 2 s of the close request: ending it\n");
+            fflush(stdout);
+            fflush(stderr);
+            _exit(0);
+        }
         if (!SDL_WaitEventTimeout(&e, 100)) continue;
         do {
             switch (e.type) {
             case SDL_EVENT_QUIT:
-            case SDL_EVENT_WINDOW_CLOSE_REQUESTED: rsx_vulkan_backend_window_close(); break;
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                rsx_vulkan_backend_window_close();
+                if (!quit_by) quit_by = SDL_GetTicks() + 2000;
+                break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_RESTORED:
             case SDL_EVENT_WINDOW_MAXIMIZED: rsx_vulkan_backend_window_changed(); break;
             case SDL_EVENT_KEY_DOWN:
-                if (e.key.key == SDLK_ESCAPE) rsx_vulkan_backend_window_close();   /* the pause menu will take this */
-                else if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+                /* Esc no longer quits (handheld B buttons send it); the pause menu will take it. */
+                if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                     const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
                     if (SDL_SetWindowFullscreen(w, !full)) { if (full) SDL_ShowCursor(); else SDL_HideCursor(); }
                     rsx_vulkan_backend_window_changed();
