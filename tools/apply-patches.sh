@@ -48,3 +48,19 @@ for ((i = 0; i < n; i++)); do
         echo "  applied:         $name"
     fi
 done
+
+# The other submodules' local fixes (patches/<submodule>/*.patch, e.g.
+# patches/SDL): few and independent, so each is checked on its own.
+for dir in "$ROOT"/patches/*/; do
+    sub=$(basename "$dir")
+    [ "$sub" = ps3recomp ] && continue
+    [ -d "$ROOT/external/$sub" ] || continue
+    for p in "$dir"*.patch; do
+        if git -C "$ROOT/external/$sub" apply --reverse --check "$p" 2>/dev/null; then
+            echo "  already applied: $sub/$(basename "$p")"
+        else
+            git -C "$ROOT/external/$sub" apply "$p"
+            echo "  applied:         $sub/$(basename "$p")"
+        fi
+    done
+done
