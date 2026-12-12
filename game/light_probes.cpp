@@ -33,6 +33,7 @@
 #include "ppu_recomp.h"
 
 void func_0004DF2C_lifted(ppu_context* ctx);
+extern "C" int hdfury_probe_request(uint32_t out, uint32_t w, uint32_t h, const uint32_t* in, const uint16_t* wt);   /* native_render.cpp */
 
 namespace {
 uint32_t rd32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -81,7 +82,7 @@ void blend(const Blend& b, uint8_t* dst)
     }
 }
 
-std::atomic<unsigned long long> g_native{0}, g_declined{0}, g_checked{0}, g_bad{0}, g_ns{0};
+std::atomic<unsigned long long> g_native{0}, g_gpu{0}, g_declined{0}, g_checked{0}, g_bad{0}, g_ns{0};
 std::mutex g_ck_mu;
 struct Two { Blend a, b; int n = 0; };
 std::unordered_map<uint32_t, Two> g_last;   /* check: the last two calls per output (the job may not have run the last yet) */
@@ -97,8 +98,8 @@ void report()
     if (mode() == 2)
         fprintf(stderr, "[probes] check: %llu outputs compared, %llu differ\n", g_checked.load(), g_bad.load());
     else
-        fprintf(stderr, "[probes] %llu maps blended here (%.1f us each), %llu left to the job\n", g_native.load(),
-                g_ns.load() / 1000.0 / (double)(g_native.load() ? g_native.load() : 1), g_declined.load());
+        fprintf(stderr, "[probes] %llu maps blended here, %llu on the GPU (%.1f us a call), %llu left to the job\n", g_native.load(), g_gpu.load(),
+                g_ns.load() / 1000.0 / (double)(g_native.load() + g_gpu.load() ? g_native.load() + g_gpu.load() : 1), g_declined.load());
 }
 }  // namespace
 
@@ -137,9 +138,9 @@ void (func_0004DF2C)(ppu_context* ctx)
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    blend(b, vm_base + b.out);
+    if (hdfury_probe_request(b.out, b.w, b.h, b.in, b.wt)) g_gpu++;   /* blended on the GPU, sampled from there */
+    else { blend(b, vm_base + b.out); g_native++; }
     g_ns += (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-    g_native++;
     /* The game waits for the job: it still gets one, but of 4 pixels (the
      * first four, which it writes as the blend here made them). */
     const uint32_t P = (uint32_t)ctx->gpr[3];

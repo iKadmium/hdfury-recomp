@@ -301,7 +301,22 @@ either of the ship's last two calls (the job runs later): 99% equal; the rest
 differ by 1-2 in a byte, the job lagging more than two calls behind on the
 small maps. HDFURY_LIGHT_PROBES=0: the game's job.
 
-Next: the job manager's completion done natively (no job at all), and the
-blend on the GPU into a render target the ship materials sample directly
-(no per-frame upload of the 16 maps); the probes uploaded once, perhaps as
-prefiltered cube maps.
+
+On the GPU (default with HDFURY_NATIVE=world; HDFURY_PROBES_GPU=0 keeps the
+CPU blend): the builder files the latest request per map instead of
+blending; the native renderer keeps the probes in a 2D array texture per
+map size (a layer each, uploaded when first used and again when the game
+rewrites it: the write watch) and each map as a small render target, which
+world draws sample in place of the guest texture. Pending maps are blended
+(a fullscreen pass each: four layers, the weights as push constants) the
+first time a frame's draw samples one: one break in the frame's passes.
+Nothing goes through guest memory: the per-frame texture refreshes (~700 a
+second) are gone. The game keeps 32 probes of each size and rewrites them as
+the ships move (~4 a frame here): they are streamed, not static data. A
+trap on the way: the HLSL compiler puts texture registers at binding 16
+(the engine's units); a set layout at binding 0 made the driver hang in
+vkCreateGraphicsPipelines rather than fail.
+
+Next: the job manager's completion done natively (no job at all); the
+probe streaming (likely the second module) natively too; better looks, e.g.
+the probes as prefiltered cube maps rather than a 64x32 blur.
