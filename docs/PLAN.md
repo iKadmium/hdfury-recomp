@@ -1088,9 +1088,20 @@ to **02.51**) into native executables, built on
      Later: Redump images (encrypted, with the user's per-disc key: no
      shared keys), and reading the disc straight from the ISO at run time
      instead of extracting it (2.2 GB less on a phone).
-   - Still to do: the setup tool (above); the
-     other writable paths (ps3recomp's trophy code writes gamedata/ in the
-     working directory); release defaults and settings; the Windows zip
+   - Done: saves and trophies in their own folder (README, "Saves"; game/
+     data_paths.cpp; patch 0051 adds \$PS3_SAVEDATA_DIR, the save
+     directories straight in it): Windows Saved Games\hdfury-recomp, Linux
+     ~/.local/share/hdfury-recomp/saves, \$HDFURY_SAVES to override; the old
+     working-directory saves copied in once. Tested on Windows and the Odin
+     (the autosave found and loaded from the new place).
+   - Android saves (decided 2026-12-12, option 1): the player picks a save
+     folder with the system folder picker (Storage Access Framework, e.g.
+     Documents/WipEout HD/saves) so Syncthing can reach it; the game keeps
+     working copies in its own storage and mirrors them -- newer versions
+     read in at start, each save written out as it is made. No broad
+     storage permission. The same folder choice in Settings on every
+     platform.
+   - Still to do: the setup tool's Android front end; release defaults and settings; the Windows zip
      self-contained (the C++ runtime, no D3D12); SDL3; the AppImages.
 
 ## Open questions

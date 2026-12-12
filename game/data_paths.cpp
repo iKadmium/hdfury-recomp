@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <system_error>
 
 #ifdef _WIN32
@@ -86,4 +87,71 @@ bool hdfury_find_game_data(GameData* out, std::string* report)
     }
     if (report) *report = rep;
     return false;
+}
+
+#ifdef _WIN32
+#include <knownfolders.h>
+#include <shlobj.h>
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#endif
+
+std::string hdfury_save_dir()
+{
+    fs::path d;
+    if (const char* e = getenv("HDFURY_SAVES"); e && *e) d = fs::path(e);
+#ifdef _WIN32
+    if (d.empty()) {
+        PWSTR p = nullptr;
+        if (SHGetKnownFolderPath(FOLDERID_SavedGames, 0, nullptr, &p) == S_OK && p) d = fs::path(p) / "hdfury-recomp";
+        if (p) CoTaskMemFree(p);
+    }
+    if (d.empty())
+        if (const wchar_t* u = _wgetenv(L"USERPROFILE")) d = fs::path(u) / "Saved Games" / "hdfury-recomp";
+#else
+    if (d.empty())
+        if (const fs::path u = user_data_dir(); !u.empty()) d = u / "saves";
+#endif
+    if (d.empty()) d = fs::path("gamedata");   /* nowhere better: the old place */
+    std::error_code ec;
+    fs::create_directories(d, ec);
+    return d.generic_string();
+}
+
+void hdfury_use_save_dir(std::string* note)
+{
+    std::string n;
+    const char* set = getenv("PS3_SAVEDATA_DIR");
+    if (set && *set) {   /* the environment chose: nothing to do */
+        if (note) *note = std::string("saves in ") + set + " ($PS3_SAVEDATA_DIR)";
+        return;
+    }
+    const fs::path dir = fs::path(hdfury_save_dir());
+#ifdef _WIN32
+    _putenv_s("PS3_SAVEDATA_DIR", dir.generic_string().c_str());
+    if (!getenv("PS3_GAMEDATA_ROOT")) _putenv_s("PS3_GAMEDATA_ROOT", dir.generic_string().c_str());
+#else
+    setenv("PS3_SAVEDATA_DIR", dir.generic_string().c_str(), 1);
+    setenv("PS3_GAMEDATA_ROOT", dir.generic_string().c_str(), 0);
+#endif
+    n = "saves in " + dir.generic_string();
+    /* the old place (a build before this one): ./gamedata in the working directory */
+    std::error_code ec;
+    bool has_saves = false;
+    for (const auto& de : fs::directory_iterator(dir, ec))
+        if (de.is_directory(ec) && de.path().filename() != "trophies") { has_saves = true; break; }
+    const fs::path old_saves = fs::path("gamedata") / "dev_hdd0" / "home" / "00000001" / "savedata";
+    const fs::path old_trophies = fs::path("gamedata") / "trophies";
+    if (!has_saves && is_dir(old_saves) && fs::absolute(old_saves, ec) != fs::absolute(dir, ec)) {
+        unsigned copied = 0;
+        for (const auto& de : fs::directory_iterator(old_saves, ec)) {
+            if (!de.is_directory(ec)) continue;
+            fs::copy(de.path(), dir / de.path().filename(), fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+            if (!ec) copied++;
+        }
+        if (is_dir(old_trophies))
+            fs::copy(old_trophies, dir / "trophies", fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+        if (copied) n += " (" + std::to_string(copied) + " copied from " + fs::absolute(old_saves, ec).generic_string() + ")";
+    }
+    if (note) *note = n;
 }
