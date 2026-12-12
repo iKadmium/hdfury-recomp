@@ -52,6 +52,7 @@
 
 extern uint8_t* vm_base;
 extern "C" uint32_t cellGcm_io_to_ea(uint32_t io);                                     /* patch 0040 */
+extern "C" uint32_t cellGcm_ea_to_io(uint32_t ea);                                     /* patch 0049 */
 extern "C" const rsx_dispatch* rsx_draw_engine_state(void);                           /* patch 0040 */
 extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint32_t v); /* patch 0039 */
 extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
@@ -1756,9 +1757,294 @@ int record_draw(const rsx_engine_native_draw* d, const NPipe& np, VkDescriptorSe
     return 1;
 }
 
+/* ---- ship reflection maps on the GPU (light_probes.cpp) ---------------------
+ * Each ship's environment maps are a weighted blend of four of the track's
+ * light probes (light_probes.cpp has the rule). Here the probes are uploaded
+ * once each, into a 2D array texture per map size (re-uploaded if the game
+ * writes them: the write watch), and each map is a small render target the
+ * ship's materials sample directly: a fullscreen pass blends its four
+ * layers. The PPU side files the latest request per map; the walker records
+ * every pending one the first time a draw samples one of the maps (one break
+ * in the frame's render passes). Nothing goes through guest memory. */
+struct ProbeReq { uint32_t w = 0, h = 0, in[4] = {}; float wt[4] = {}; bool dirty = false; };
+std::mutex g_pr_mu;
+std::unordered_map<uint32_t, ProbeReq> g_pr_req;   /* by the map's IO offset */
+std::atomic<bool> g_pr_dirty{false}, g_pr_any{false};
+constexpr uint32_t kProbeLayers = 512;
+struct ProbeArr {
+    uint32_t w = 0, h = 0, next = 0;
+    VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE;
+    std::unordered_map<uint32_t, uint32_t> layer_of;   /* probe address -> layer */
+    std::vector<uint64_t> epoch;                       /* per layer: its write watch */
+    std::vector<uint32_t> ea;
+};
+ProbeArr g_pa[2];
+struct ProbeOut { VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE; uint32_t w = 0, h = 0; };
+std::unordered_map<uint32_t, ProbeOut> g_po;
+struct {
+    bool ready = false, failed = false;
+    VkRenderPass pass = VK_NULL_HANDLE; VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
+    PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage = nullptr;
+    VkBuffer staging = VK_NULL_HANDLE; uint8_t* sp = nullptr; uint64_t shead = 0;
+} g_pg;
+constexpr uint64_t kProbeStaging = 8ull << 20;
+unsigned long long g_pr_blends, g_pr_uploads, g_pr_flushes, g_pr_rewritten, g_pr_resets;
+
+const char* kProbeVS =
+    "struct VO { float4 p : SV_Position; };\n"
+    "VO main(uint id : SV_VertexID) { VO o; float2 t = float2((id << 1) & 2, id & 2); o.p = float4(t * 2.0 - 1.0, 0.0, 1.0); return o; }\n";
+const char* kProbePS =
+    "[[vk::binding(0, 0)]] Texture2DArray<float4> P;\n"
+    "[[vk::push_constant]] cbuffer PC { float4 w; uint4 L; };\n"
+    "float4 main(float4 pos : SV_Position) : SV_Target0 {\n"
+    "    int2 xy = int2(pos.xy);\n"
+    "    float3 c = w.x * P.Load(int4(xy, L.x, 0)).rgb + w.y * P.Load(int4(xy, L.y, 0)).rgb\n"
+    "             + w.z * P.Load(int4(xy, L.z, 0)).rgb + w.w * P.Load(int4(xy, L.w, 0)).rgb;\n"
+    "    return float4(min(c, 1.0), 1.0);\n"
+    "}\n";
+
+bool probe_image(uint32_t w, uint32_t h, uint32_t layers, VkImageUsageFlags usage, VkImage* img, VkImageView* view)
+{
+    VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R8G8B8A8_UNORM; ii.extent = { w, h, 1 };
+    ii.mipLevels = 1; ii.arrayLayers = layers; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = usage;
+    if (g_vk.CreateImage(g_vk.dev, &ii, nullptr, img) != VK_SUCCESS) return false;
+    VkMemoryRequirements req;
+    g_vk.GetImageMemoryRequirements(g_vk.dev, *img, &req);
+    uint32_t type = ~0u;
+    for (uint32_t i = 0; i < g_vk.memprops.memoryTypeCount; i++)
+        if ((req.memoryTypeBits & (1u << i)) && (g_vk.memprops.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { type = i; break; }
+    if (type == ~0u) return false;
+    VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = req.size; mai.memoryTypeIndex = type;
+    VkDeviceMemory mem;
+    if (g_vk.AllocateMemory(g_vk.dev, &mai, nullptr, &mem) != VK_SUCCESS || g_vk.BindImageMemory(g_vk.dev, *img, mem, 0) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vi.image = *img; vi.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D; vi.format = ii.format;
+    vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers };
+    return g_vk.CreateImageView(g_vk.dev, &vi, nullptr, view) == VK_SUCCESS;
+}
+void to_general(VkCommandBuffer cb, VkImage img, uint32_t layers)
+{
+    VkImageMemoryBarrier ib{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; ib.image = img;
+    ib.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers };
+    g_vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+}
+
+bool probe_init(const rsx_vk_native_ctx* c)
+{
+    if (g_pg.ready || g_pg.failed) return g_pg.ready;
+    g_pg.failed = true;
+    if (!nvk_init(c)) return false;
+    auto gdpa = (PFN_vkGetDeviceProcAddr)c->get_instance_proc(c->instance, "vkGetDeviceProcAddr");
+    g_pg.CmdCopyBufferToImage = (PFN_vkCmdCopyBufferToImage)gdpa(c->device, "vkCmdCopyBufferToImage");
+    if (!g_pg.CmdCopyBufferToImage) return false;
+    VkDeviceMemory smem; void* sp = nullptr;
+    if (rsx_vk_native_host_buffer(kProbeStaging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &g_pg.staging, &smem, &sp)) return false;
+    g_pg.sp = (uint8_t*)sp;
+    /* binding 16: the HLSL compiler puts texture registers there (the engine's units 16 + u) */
+    VkDescriptorSetLayoutBinding b{ 16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+    VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 1; li.pBindings = &b;
+    if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_pg.dsl) != VK_SUCCESS) return false;
+    VkPushConstantRange pcr{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 };
+    VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &g_pg.dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
+    if (g_vk.CreatePipelineLayout(g_vk.dev, &pli, nullptr, &g_pg.pl) != VK_SUCCESS) return false;
+    VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 };
+    VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 2; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (g_nvk.CreateDescriptorPool(g_vk.dev, &dpi, nullptr, &g_pg.pool) != VK_SUCCESS) return false;
+    VkAttachmentDescription ad{};
+    ad.format = VK_FORMAT_R8G8B8A8_UNORM; ad.samples = VK_SAMPLE_COUNT_1_BIT;
+    ad.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    ad.initialLayout = VK_IMAGE_LAYOUT_GENERAL; ad.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference ar{ 0, VK_IMAGE_LAYOUT_GENERAL };
+    VkSubpassDescription sd{}; sd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sd.colorAttachmentCount = 1; sd.pColorAttachments = &ar;
+    VkRenderPassCreateInfo rpi{ VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    rpi.attachmentCount = 1; rpi.pAttachments = &ad; rpi.subpassCount = 1; rpi.pSubpasses = &sd;
+    if (g_vk.CreateRenderPass(g_vk.dev, &rpi, nullptr, &g_pg.pass) != VK_SUCCESS) return false;
+    VkShaderModule vs = module_from(kProbeVS, RSX_SHADER_STAGE_VERTEX), fs = module_from(kProbePS, RSX_SHADER_STAGE_FRAGMENT);
+    if (!vs || !fs) { fprintf(stderr, "[native] reflection map shaders did not compile\n"); return false; }
+    VkPipelineShaderStageCreateInfo st[2] = { { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO }, { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO } };
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vin{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vps{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vps.viewportCount = 1; vps.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cb.attachmentCount = 1; cb.pAttachments = &cba;
+    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    ds.dynamicStateCount = 2; ds.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gi{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vin; gi.pInputAssemblyState = &ia; gi.pViewportState = &vps;
+    gi.pRasterizationState = &rs; gi.pMultisampleState = &ms; gi.pColorBlendState = &cb; gi.pDynamicState = &ds;
+    VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    gi.pDepthStencilState = &dss;   /* (no depth attachment, but a driver here wants one) */
+    gi.layout = g_pg.pl; gi.renderPass = g_pg.pass;
+    { const VkResult pr = g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &g_pg.pipe);
+      if (pr != VK_SUCCESS) return false; }
+    g_pg.ready = true; g_pg.failed = false;
+    return true;
+}
+
+/* The array for maps of this size (made on first use), or null. */
+ProbeArr* probe_array(VkCommandBuffer cb, uint32_t w, uint32_t h)
+{
+    for (ProbeArr& a : g_pa) if (a.img && a.w == w && a.h == h) return &a;
+    for (ProbeArr& a : g_pa) {
+        if (a.img) continue;
+        if (!probe_image(w, h, kProbeLayers, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &a.img, &a.view)) return nullptr;
+        to_general(cb, a.img, kProbeLayers);
+        VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        ai.descriptorPool = g_pg.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &g_pg.dsl;
+        if (g_nvk.AllocateDescriptorSets(g_vk.dev, &ai, &a.set) != VK_SUCCESS) return nullptr;
+        VkDescriptorImageInfo di{ VK_NULL_HANDLE, a.view, VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet wr{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        wr.dstSet = a.set; wr.dstBinding = 16; wr.descriptorCount = 1; wr.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr.pImageInfo = &di;
+        g_nvk.UpdateDescriptorSets(g_vk.dev, 1, &wr, 0, nullptr);
+        a.w = w; a.h = h;
+        a.epoch.assign(kProbeLayers, 0); a.ea.assign(kProbeLayers, 0);
+        return &a;
+    }
+    return nullptr;
+}
+/* The layer holding the probe at ea (uploaded now if new, or written since). */
+int probe_layer(VkCommandBuffer cb, ProbeArr& a, uint32_t ea)
+{
+    const uint32_t bytes = a.w * a.h * 4;
+    auto it = a.layer_of.find(ea);
+    uint32_t layer;
+    if (it != a.layer_of.end()) {
+        layer = it->second;
+        if (a.epoch[layer] && vm_clean_since(ea, bytes, a.epoch[layer])) return (int)layer;
+        g_pr_rewritten++;
+    } else {
+        if (a.next >= kProbeLayers) return -1;   /* (flushes start a fresh set when it is nearly full) */
+        layer = a.next++;
+        a.layer_of[ea] = layer; a.ea[layer] = ea;
+    }
+    if (g_pg.shead + bytes > kProbeStaging) g_pg.shead = 0;   /* (the backend waits on each submission) */
+    const uint64_t off = g_pg.shead;
+    g_pg.shead += (bytes + 255) & ~255u;
+    a.epoch[layer] = vm_watch(ea, bytes);
+    const uint8_t* s = vm_base + ea;   /* A, R, G, B -> R, G, B, A */
+    uint8_t* d = g_pg.sp + off;
+    for (uint32_t i = 0; i < a.w * a.h; i++) { d[4 * i] = s[4 * i + 1]; d[4 * i + 1] = s[4 * i + 2]; d[4 * i + 2] = s[4 * i + 3]; d[4 * i + 3] = s[4 * i]; }
+    VkBufferImageCopy rg{};
+    rg.bufferOffset = off; rg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1 }; rg.imageExtent = { a.w, a.h, 1 };
+    g_pg.CmdCopyBufferToImage(cb, g_pg.staging, a.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+    g_pr_uploads++;
+    return (int)layer;
+}
+/* Every pending map, blended now (outside any render pass). */
+void probe_flush(VkCommandBuffer cb)
+{
+    std::vector<std::pair<uint32_t, ProbeReq>> todo;
+    {
+        std::lock_guard<std::mutex> lk(g_pr_mu);
+        for (auto& [io, r] : g_pr_req) if (r.dirty) { todo.push_back({ io, r }); r.dirty = false; }
+        g_pr_dirty = false;
+    }
+    if (todo.empty()) return;
+    static int tf = 0; const bool T = tf++ < 3;
+    g_pr_flushes++;
+    for (ProbeArr& a : g_pa) if (a.img && a.next > kProbeLayers - 64) { a.layer_of.clear(); a.next = 0; g_pr_resets++; }   /* nearly full: start again */
+    barrier_all(cb);
+    struct Job { ProbeOut* o; ProbeArr* a; int l[4]; float wt[4]; };
+    std::vector<Job> jobs;
+    for (auto& [io, r] : todo) {
+        ProbeArr* a = probe_array(cb, r.w, r.h);
+        if (!a) continue;
+        Job j{ nullptr, a, {}, {} };
+        bool ok = true;
+        for (int i = 0; i < 4; i++) { j.l[i] = probe_layer(cb, *a, r.in[i]); ok = ok && j.l[i] >= 0; j.wt[i] = r.wt[i]; }
+        if (!ok) continue;
+        ProbeOut& o = g_po[io];
+        if (!o.img || o.w != r.w || o.h != r.h) {
+            if (!probe_image(r.w, r.h, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &o.img, &o.view)) { g_po.erase(io); continue; }
+            to_general(cb, o.img, 1);
+            VkFramebufferCreateInfo fi{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+            fi.renderPass = g_pg.pass; fi.attachmentCount = 1; fi.pAttachments = &o.view; fi.width = r.w; fi.height = r.h; fi.layers = 1;
+            if (g_vk.CreateFramebuffer(g_vk.dev, &fi, nullptr, &o.fb) != VK_SUCCESS) { g_po.erase(io); continue; }
+            o.w = r.w; o.h = r.h;
+        }
+        j.o = &o;
+        jobs.push_back(j);
+    }
+    barrier_all(cb);   /* the uploads, before the blends read them */
+    for (const Job& j : jobs) {
+        VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rbi.renderPass = g_pg.pass; rbi.framebuffer = j.o->fb; rbi.renderArea = { { 0, 0 }, { j.o->w, j.o->h } };
+        g_vk.CmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pg.pipe);
+        const VkViewport vp{ 0.0f, 0.0f, (float)j.o->w, (float)j.o->h, 0.0f, 1.0f };
+        const VkRect2D sc{ { 0, 0 }, { j.o->w, j.o->h } };
+        g_vk.CmdSetViewport(cb, 0, 1, &vp); g_vk.CmdSetScissor(cb, 0, 1, &sc);
+        g_nvk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pg.pl, 0, 1, &j.a->set, 0, nullptr);
+        struct { float w[4]; uint32_t l[4]; } pc{ { j.wt[0], j.wt[1], j.wt[2], j.wt[3] }, { (uint32_t)j.l[0], (uint32_t)j.l[1], (uint32_t)j.l[2], (uint32_t)j.l[3] } };
+        g_vk.CmdPushConstants(cb, g_pg.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        g_nvk.CmdDraw(cb, 3, 1, 0, 0);
+        g_vk.CmdEndRenderPass(cb);
+        g_pr_blends++;
+    }
+    barrier_all(cb);   /* the maps, before the scene samples them */
+}
+/* For a world draw's texture unit: the view of the ship map t names, blended
+ * up to date; null if t is not one (or it cannot be made). */
+/* Every pending map blended now; whatever native pass is open is ended
+ * first. false: not possible. */
+unsigned long long g_pr_late, g_pr_early;
+bool probe_flush_now(uint32_t depth_handle)
+{
+    native_close();
+    rsx_vk_native_ctx c;
+    if (rsx_vk_native_begin(depth_handle, &c) != 0) return false;
+    if (!g_pg.ready) {   /* set up outside the backend's recording: making the staging buffer waits on it */
+        rsx_vk_native_done();
+        if (!probe_init(&c)) return false;
+        if (rsx_vk_native_begin(depth_handle, &c) != 0) return false;
+    }
+    probe_flush(c.cmd);
+    rsx_vk_native_done();
+    return true;
+}
+VkImageView probe_view(const rsx_dsp_texture& t, uint32_t depth_handle)
+{
+    if (!g_pr_any.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lk(g_pr_mu);
+        auto it = g_pr_req.find(t.offset);
+        if (it == g_pr_req.end() || it->second.w != t.width || it->second.h != t.height) return VK_NULL_HANDLE;
+    }
+    if (g_pr_dirty.load()) { g_pr_late++; if (!probe_flush_now(depth_handle)) return VK_NULL_HANDLE; }   /* (mid-pass: a break) */
+    auto it = g_po.find(t.offset);
+    return it != g_po.end() ? it->second.view : VK_NULL_HANDLE;
+}
+
 int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& v)
 {
     if (d->topology != RSX_TOPOLOGY_TRIANGLES || !d->n_colors || d->rs->depth_bounds_test) { g_wd_state++; return 0; }
+    {   /* the frame's reflection maps, at its first world draw: a pass starts here anyway (a tiler pays for a break
+         * in one: the whole target stored and loaded again) */
+        static unsigned last = ~0u;
+        const unsigned fr = cellGcm_flip_request_count();
+        if (fr != last) { last = fr; if (g_pr_dirty.load()) { g_pr_early++; probe_flush_now(d->depth_handle); } }
+    }
     const NPipe& np = v.np;
     sync_views();
     uint64_t tq = now_ns();
@@ -1771,12 +2057,15 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
     const rsx_dispatch* ts = st();                     /* the material's */
     if (!g_default_sampler) { rsx_be_sampler_desc z{}; g_default_sampler = rsx_vk_native_sampler(&z); }
     VkImageView views[16]; VkSampler samps[16];
-    /* A unit whose registers (its 8-word block and control3) are what they
-     * were when it last resolved to a native texture takes that view and
-     * sampler again; render targets are resolved every draw. */
-    struct TexMemo { uint32_t key[9]; unsigned frame; int cube; VkImageView view; VkSampler samp; bool ok; };
-    const unsigned frame = cellGcm_flip_request_count();   /* the memo serves within a frame: the texture is checked for writes once a frame */
-    static TexMemo memo[16];
+    /* A texture whose registers (its 8-word block and control3) resolved to a
+     * view and sampler earlier this frame takes them again, whichever unit and
+     * material it is on now; one that was a render target goes straight to
+     * the engine's resolution. A table by those registers, emptied each frame
+     * (the texture is checked for writes once a frame). */
+    struct TexMemo { uint32_t key[9]; unsigned frame; int cube; VkImageView view; VkSampler samp; bool ok, target; };
+    const unsigned frame = cellGcm_flip_request_count();
+    constexpr uint32_t kMemo = 1024;
+    static TexMemo memo[kMemo];
     static VkImageView unbound[2];
     if (!unbound[0]) { unbound[0] = rsx_vk_native_unbound_view(0); unbound[1] = rsx_vk_native_unbound_view(1); }
     uint32_t surf_mask = 0;   /* units the engine resolved (render targets) */
@@ -1788,18 +2077,44 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
         uint32_t key[9];
         for (uint32_t i = 0; i < 8; i++) key[i] = rsx_dsp_reg(ts, 0x1A00u + 32u * u + 4u * i);
         key[8] = rsx_dsp_reg(ts, 0x1840u + 4u * u);
-        TexMemo& tm = memo[u];
-        if (tm.ok && tm.frame == frame && tm.cube == cube && !memcmp(tm.key, key, sizeof key)) {
-            views[u] = tm.view; samps[u] = tm.samp;
+        uint32_t hk = 2166136261u ^ (uint32_t)cube;
+        for (uint32_t i = 0; i < 9; i++) hk = (hk ^ key[i]) * 16777619u;
+        TexMemo* tp = nullptr;
+        for (uint32_t probe = 0; probe < 4; probe++) {   /* a few slots; else the first is taken over */
+            TexMemo& c = memo[(hk + probe) & (kMemo - 1)];
+            if (c.ok && c.frame == frame && c.cube == cube && !memcmp(c.key, key, sizeof key)) { tp = &c; break; }
+        }
+        if (tp) {
+            if (tp->target) { surf_mask |= 1u << u; continue; }
+            views[u] = tp->view; samps[u] = tp->samp;
             continue;
         }
+        TexMemo* free_slot = &memo[hk & (kMemo - 1)];
+        for (uint32_t probe = 0; probe < 4; probe++) {
+            TexMemo& c = memo[(hk + probe) & (kMemo - 1)];
+            if (!c.ok || c.frame != frame) { free_slot = &c; break; }
+        }
+        TexMemo& tm = *free_slot;
         tm.ok = false;
         rsx_dsp_texture t;
         rsx_dsp_get_texture(ts, u, &t);
         if (!t.enabled) continue;
+        if (VkImageView pv = probe_view(t, d->depth_handle)) {   /* a ship's reflection map: ours, on the GPU */
+            views[u] = pv;
+            rsx_be_sampler_desc sd;
+            rsx_draw_engine_sampler_of(&t, &sd);
+            samps[u] = rsx_vk_native_sampler(&sd);
+            if (!samps[u]) { g_wd_tex++; return 0; }
+            memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.view = views[u]; tm.samp = samps[u]; tm.ok = true; tm.target = false;
+            continue;
+        }
         static const bool eng_tex = getenv("HDFURY_NATIVE_ENGTEX") != nullptr;   /* diagnostics: every unit through the engine */
         const long long hnd = eng_tex ? -1 : native_texture(t);
-        if (hnd < 0) { surf_mask |= 1u << u; continue; }   /* a render target: resolved below, with the others */
+        if (hnd < 0) {   /* a render target: resolved below, with the others */
+            surf_mask |= 1u << u;
+            memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.ok = true; tm.target = true;
+            continue;
+        }
         if (hnd == 0) { g_wd_tex++; return 0; }
         if (VkImageView iv = rsx_vk_native_texture_view((uint32_t)hnd, cube)) {
             views[u] = iv;
@@ -1808,7 +2123,7 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
             samps[u] = rsx_vk_native_sampler(&sd);
         }
         if (!views[u] || !samps[u]) { g_wd_tex++; return 0; }
-        memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.view = views[u]; tm.samp = samps[u]; tm.ok = true;
+        memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.view = views[u]; tm.samp = samps[u]; tm.ok = true; tm.target = false;
     }
     if (surf_mask) {   /* all the render-target units at once, as the engine resolves a draw's */
         uint32_t h[16];
@@ -2201,6 +2516,8 @@ int native_draw_inner(const rsx_engine_native_draw* d)
             fprintf(stderr, "[native] %llu other draws native, %zu pipelines; left to the engine: no pipeline %llu, other %llu\n",
                     g_late_draws, g_lpipes.size(), g_late_pipe, g_late_other);
             fprintf(stderr, "[native] jobs as records: %llu drawn from the record, %llu through their commands\n", g_rec_drawn, g_rec_fallback);
+            fprintf(stderr, "[native] reflection maps: %llu blended on the GPU in %llu batches, %llu probe uploads (%llu of probes written since, %llu array resets; %u + %u probes held; %llu flushed at a frame's start, %llu mid-frame)\n",
+                    g_pr_blends, g_pr_flushes, g_pr_uploads, g_pr_rewritten, g_pr_resets, g_pa[0].next, g_pa[1].next, g_pr_early, g_pr_late);
             if (g_count_closes) {
                 static unsigned f0; const unsigned f = cellGcm_flip_request_count();
                 const uint64_t base = (uint64_t)&hdfury_native_on;
@@ -2424,6 +2741,24 @@ extern "C" void hdfury_native_record_light(uint32_t mark, const EdgeLightIn* in)
  * shader, so the CPU need not (HDFURY_NATIVE=world; HDFURY_NATIVE_GPU_TERM=0
  * keeps the CPU's). worldcmp keeps the CPU's term: it is the reference. */
 extern "C" int hdfury_native_gpu_term(void) { return hdfury_native_on() == 5 && gpu_term_on(); }
+/* light_probes.cpp (a PPU thread): a ship's reflection map as a blend of
+ * four probes (guest addresses, w x h A8R8G8B8 each) with weights (8.8), for
+ * the map at guest address out. 0: not taken (no native world draws). */
+extern "C" int hdfury_probe_request(uint32_t out, uint32_t w, uint32_t h, const uint32_t* in, const uint16_t* wt)
+{
+    if (hdfury_native_on() != 5 || (getenv("HDFURY_PROBES_GPU") && *getenv("HDFURY_PROBES_GPU") == '0')) return 0;
+    const uint32_t io = cellGcm_ea_to_io(out);
+    if (io == 0xFFFFFFFFu) return 0;
+    std::lock_guard<std::mutex> lk(g_pr_mu);
+    ProbeReq& r = g_pr_req[io];
+    r.w = w; r.h = h;
+    for (int i = 0; i < 4; i++) { r.in[i] = in[i]; r.wt[i] = wt[i] / 256.0f; }
+    r.dirty = true;
+    g_pr_dirty = true;
+    g_pr_any = true;
+    return 1;
+}
+
 /* edge_submit.cpp: jobs as records with no commands, drawn at their marker
  * (HDFURY_NATIVE=world; HDFURY_NATIVE_RECORDS=0 keeps every job's commands). */
 extern "C" int hdfury_native_records(void)

@@ -273,3 +273,59 @@ hence the gain. The LibMP3 workload no longer runs.
 Seen on the way (both decoders): the game decodes ~41.7 frames a second in
 the menus (real time) but ~15-20 a second in a race, apparently paced by its
 frame rate -- not yet looked into (HDFURY_MP3_STATS=1).
+
+## LightProbes: each ship's reflection map (native, game/light_probes.cpp)
+
+What it is: every frame each ship gets two environment maps (128x64 and
+64x32 A8R8G8B8, two sphere-map hemispheres side by side, the second a
+blurrier copy) that its materials sample for reflections. Each is a blend of
+four of the track's pre-baked light probes (stored in both sizes), by the
+ship's bilinear weights between them. The second module (3e9c2e337ef0,
+builder 0x0004E22C) is a different job, not yet looked at.
+
+The PPU side (clean-room notes): guest 0x0004DF2C builds one job per map,
+called twice per ship by its caller with r3 = a 16-byte block (u16 width,
+u16 height, u32 output address, four u16 weights in 8.8 fixed point, from
+float bilinear factors) and r4..r7 = the four probe images (the same size).
+The job: per pixel, R, G, B (bytes 1..3) = min(255, sum(w_i * probe_i) >> 8),
+alpha = 255. Inputs are DMA'd in 16 KB pieces, the output written in one or
+two PUTs.
+
+Native: the port owns 0x0004DF2C (HDFURY_PPU_OWNED) and does the blend at
+the call, on the calling PPU thread: 23.7 us a map (laptop, scalar), against
+the job's ~300 us of SPU time. The game waits for the job's completion, so
+it still gets one, of 4 pixels (the first four, which it writes with the
+same values): skipping it hung the race at its first frame. Check mode
+(HDFURY_LIGHT_PROBES=check) compares the job's output with the blend, from
+either of the ship's last two calls (the job runs later): 99% equal; the rest
+differ by 1-2 in a byte, the job lagging more than two calls behind on the
+small maps. HDFURY_LIGHT_PROBES=0: the game's job.
+
+
+On the GPU (default with HDFURY_NATIVE=world; HDFURY_PROBES_GPU=0 keeps the
+CPU blend): the builder files the latest request per map instead of
+blending; the native renderer keeps the probes in a 2D array texture per
+map size (a layer each, uploaded when first used and again when the game
+rewrites it: the write watch) and each map as a small render target, which
+world draws sample in place of the guest texture. Pending maps are blended
+(a fullscreen pass each: four layers, the weights as push constants) the
+first time a frame's draw samples one: one break in the frame's passes.
+Nothing goes through guest memory: the per-frame texture refreshes (~700 a
+second) are gone. The game keeps 32 probes of each size and rewrites them as
+the ships move (~4 a frame here): they are streamed, not static data. A
+trap on the way: the HLSL compiler puts texture registers at binding 16
+(the engine's units); a set layout at binding 0 made the driver hang in
+vkCreateGraphicsPipelines rather than fail.
+
+Blending where the first draw sampled a map ended the scene's render pass
+mid-frame; on the Odin (a tiler: the whole target stored and loaded again)
+that cost ~0.9 ms of RSX work a frame. Blended at the frame's first world
+draw instead (a pass begins there anyway; 94% of batches), it costs nothing
+measurable. Odin A-B-B-A (native / the SPU job / the job / native, same
+clocks, the last 30 s of a race): process CPU 2.39 / 2.81 / 2.80 / 2.58
+cores busy, about 0.3 cores (11%) less; RSX work p50 5.13 / 5.29 / 5.13 /
+5.24 ms, the same; 59.5 fps (vsync) throughout, no GPU errors.
+
+Next: the job manager's completion done natively (no job at all); the
+probe streaming (likely the second module) natively too; better looks, e.g.
+the probes as prefiltered cube maps rather than a 64x32 blur.

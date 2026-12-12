@@ -1,0 +1,31 @@
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3500,12 +3500,27 @@
+     (void)user;
+     vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!t) return 0;
++    /* A view is asked for on every draw that samples a render target: the
++     * last handle for (surface, remap, format) is tried before the scan of
++     * every object (local patch). A handle that no longer matches (released,
++     * reused) just misses. */
++    static u32 s_view_hint[256];
++    const u32 hk = ((surface * 2654435761u) ^ (remap * 40503u) ^ rsx_format) & 255u;
++    {
++        const u32 i = s_view_hint[hk];
++        if (i && i < VK_ENG_MAX_OBJ && s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == surface &&
++            s_eobj[i].remap == remap && s_eobj[i].rsx_fmt == rsx_format)
++            return i;
++    }
+     for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+         if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == surface &&
+-            s_eobj[i].remap == remap && s_eobj[i].rsx_fmt == rsx_format)
++            s_eobj[i].remap == remap && s_eobj[i].rsx_fmt == rsx_format) {
++            s_view_hint[hk] = i;
+             return i;
++        }
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
++    s_view_hint[hk] = hd;
+     vk_eng_obj* o = &s_eobj[hd];
+     if (vk_eng_make_view(t->im.img, t->fmt, 1, vk_remap(remap, rsx_format), 0, &o->im.view)) {
+         memset(o, 0, sizeof *o); return 0;
