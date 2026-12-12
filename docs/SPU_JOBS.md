@@ -273,3 +273,35 @@ hence the gain. The LibMP3 workload no longer runs.
 Seen on the way (both decoders): the game decodes ~41.7 frames a second in
 the menus (real time) but ~15-20 a second in a race, apparently paced by its
 frame rate -- not yet looked into (HDFURY_MP3_STATS=1).
+
+## LightProbes: each ship's reflection map (native, game/light_probes.cpp)
+
+What it is: every frame each ship gets two environment maps (128x64 and
+64x32 A8R8G8B8, two sphere-map hemispheres side by side, the second a
+blurrier copy) that its materials sample for reflections. Each is a blend of
+four of the track's pre-baked light probes (stored in both sizes), by the
+ship's bilinear weights between them. The second module (3e9c2e337ef0,
+builder 0x0004E22C) is a different job, not yet looked at.
+
+The PPU side (clean-room notes): guest 0x0004DF2C builds one job per map,
+called twice per ship by its caller with r3 = a 16-byte block (u16 width,
+u16 height, u32 output address, four u16 weights in 8.8 fixed point, from
+float bilinear factors) and r4..r7 = the four probe images (the same size).
+The job: per pixel, R, G, B (bytes 1..3) = min(255, sum(w_i * probe_i) >> 8),
+alpha = 255. Inputs are DMA'd in 16 KB pieces, the output written in one or
+two PUTs.
+
+Native: the port owns 0x0004DF2C (HDFURY_PPU_OWNED) and does the blend at
+the call, on the calling PPU thread: 23.7 us a map (laptop, scalar), against
+the job's ~300 us of SPU time. The game waits for the job's completion, so
+it still gets one, of 4 pixels (the first four, which it writes with the
+same values): skipping it hung the race at its first frame. Check mode
+(HDFURY_LIGHT_PROBES=check) compares the job's output with the blend, from
+either of the ship's last two calls (the job runs later): 99% equal; the rest
+differ by 1-2 in a byte, the job lagging more than two calls behind on the
+small maps. HDFURY_LIGHT_PROBES=0: the game's job.
+
+Next: the job manager's completion done natively (no job at all), and the
+blend on the GPU into a render target the ship materials sample directly
+(no per-frame upload of the 16 maps); the probes uploaded once, perhaps as
+prefiltered cube maps.

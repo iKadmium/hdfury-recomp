@@ -314,6 +314,7 @@ add_executable(hdfury
     jm_trace.cpp
     jm_native.cpp
     edge_submit.cpp
+    light_probes.cpp
     live_rcs.cpp
     autosave_probe.cpp
     debug_weapons.cpp
@@ -351,6 +352,7 @@ target_link_libraries(hdfury PRIVATE hdfury_lifted)
 set(HDFURY_PPU_OWNED
     003AC430    # did the last flip keep up (dynres.cpp: HDFURY_DYNRES)
     003A6880    # Edge submission builder (edge_submit.cpp)
+    0004DF2C    # ship reflection maps from light probes (light_probes.cpp)
     003A8190    # draw list to the SPU (LiveRcsBlackBox) (live_rcs.cpp)
     0051C9E4    # the game's printf (autosave_probe.cpp, diagnostics)
     0051C974    # the game's other printf (autosave_probe.cpp, diagnostics)
