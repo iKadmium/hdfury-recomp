@@ -83,6 +83,21 @@ RUN dpkg --add-architecture arm64 && apt-get update \
  && cmake --install /tmp/glslang/build \
  && rm -rf /tmp/glslang
 
+# AppImage packaging (tools/make-appimage.sh): mksquashfs, and the AppImage
+# type 2 runtime for each Linux target, pinned to a dated release by checksum.
+ARG APPIMAGE_RUNTIME_VER=20251108
+ARG APPIMAGE_RUNTIME_X86_64_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+ARG APPIMAGE_RUNTIME_AARCH64_SHA256=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+RUN apt-get update && apt-get install -y --no-install-recommends squashfs-tools \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /opt/appimage \
+ && curl -fsSL -o /opt/appimage/runtime-x86_64 \
+        https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_VER}/runtime-x86_64 \
+ && curl -fsSL -o /opt/appimage/runtime-aarch64 \
+        https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_VER}/runtime-aarch64 \
+ && echo "${APPIMAGE_RUNTIME_X86_64_SHA256}  /opt/appimage/runtime-x86_64" | sha256sum -c - \
+ && echo "${APPIMAGE_RUNTIME_AARCH64_SHA256}  /opt/appimage/runtime-aarch64" | sha256sum -c -
+
 # Non-root user matching the usual host UID.
 RUN useradd -m -u 1000 -s /bin/bash dev && echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev \
  && mkdir -p /ccache && chown dev:dev /ccache

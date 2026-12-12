@@ -18,8 +18,15 @@ The build machine is named by `HDFURY_RELEASE_HOST` or `out/release-host`
 use; `HDFURY_RELEASE_DIR` for another).
 
 What it makes, for Windows x64, Linux x64 and Linux arm64: the game and
-`hdfury-setup`, stripped, with LICENSE, README and BUILD.txt (the commit),
-as `hdfury-recomp-<tag>-<target>.zip` / `.tar.gz`, plus `SHA256SUMS`.
+`hdfury-setup`, stripped, with LICENSE, README and BUILD.txt (the commit):
+`hdfury-recomp-<tag>-windows-x64.zip`, and `hdfury-recomp-<tag>-linux-x64.AppImage`
+and `-linux-arm64.AppImage` (tools/make-appimage.sh), plus `SHA256SUMS`.
+
+The AppImages need only glibc 2.38 or newer from the host (both programs
+link libstdc++ statically); the graphics drivers, Wayland/X11 and PipeWire
+are the host's, which on a handheld is what its drivers want. Run one to
+play; `<AppImage> setup ...` runs hdfury-setup. The game looks for its data
+next to the AppImage file, then in `~/.local/share/hdfury-recomp`.
 
 The game's code is recompiled from its 02.51 executable, which no repository
 or package holds: the build fetches the 02.51 update from Sony's update

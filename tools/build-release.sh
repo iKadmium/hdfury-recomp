@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the release packages here, in the dev container (Git Bash + Docker
 # Desktop on Windows, or Linux): the game and hdfury-setup for every release
-# target, stripped, packaged, with SHA256SUMS. tools/release.sh runs this on
+# target, stripped, packaged (Windows: a zip; Linux: an AppImage, made by
+# tools/make-appimage.sh), with SHA256SUMS. tools/release.sh runs this on
 # the build machine over SSH; it also works on its own.
 #
 #   tools/build-release.sh <name> [preset...]
@@ -48,17 +49,17 @@ set -euo pipefail
 name=$1; out=$2; sha=$3; shift 3
 for p in "$@"; do
     stage=$(mktemp -d)
-    case $p in
-        windows-*) cp build/$p/game/hdfury.exe build/$p/setup/hdfury-setup.exe "$stage/" ;;
-        *)         cp build/$p/game/hdfury build/$p/setup/hdfury-setup "$stage/"
-                   llvm-strip --strip-debug "$stage/hdfury" "$stage/hdfury-setup" ;;
-    esac
     cp LICENSE README.md "$stage/"
     printf "hdfury-recomp %s\ncommit %s\ntarget %s\n" "$name" "$sha" "$p" > "$stage/BUILD.txt"
     pkg=hdfury-recomp-$name-${p%-release}
     case $p in
-        windows-*) (cd "$stage" && python3 -m zipfile -c "/workspace/$out/$pkg.zip" *) ;;
-        *)         tar -C "$stage" -czf "$out/$pkg.tar.gz" . ;;
+        windows-*)
+            cp build/$p/game/hdfury.exe build/$p/setup/hdfury-setup.exe "$stage/"
+            (cd "$stage" && python3 -m zipfile -c "/workspace/$out/$pkg.zip" *) ;;
+        linux-x64-*)
+            tools/make-appimage.sh build/$p x86_64 "$out/$pkg.AppImage" "$stage"/* ;;
+        linux-arm64-*)
+            tools/make-appimage.sh build/$p aarch64 "$out/$pkg.AppImage" "$stage"/* ;;
     esac
     rm -rf "$stage"
 done

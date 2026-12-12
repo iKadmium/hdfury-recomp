@@ -420,6 +420,11 @@ if(PS3RECOMP_VULKAN_INCLUDE_DIR)
 endif()
 # hdfury_ui first: it uses the runtime's overlay hook (static link order)
 target_link_libraries(hdfury PRIVATE hdfury_ui ps3recomp_runtime)
+# Linux: libstdc++ and libgcc linked in, so a release (an AppImage) needs only
+# glibc from the host; the host's own libstdc++ stays the graphics drivers'.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(hdfury PRIVATE -static-libstdc++ -static-libgcc)
+endif()
 set_target_properties(hdfury PROPERTIES LINKER_LANGUAGE CXX)
 if(WIN32)
     target_link_libraries(hdfury PRIVATE dbghelp user32 gdi32 winmm)
