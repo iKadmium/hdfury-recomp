@@ -1029,8 +1029,44 @@ to **02.51**) into native executables, built on
    - Done: the game finds its data root without arguments (README,
      "Running"; game/data_paths.cpp): $HDFURY_DATA, data/ next to the
      executable or the AppImage, then the per-user data directory.
-   - Still to do: the setup tool (ISO in; update chain downloaded from
-     Sony's server and verified; decryption; the data root written); the
+   - **The setup tool** (`hdfury-setup`; plan, 2026-12-12). No Docker, no
+     RPCS3: Windows, Linux and Android. In: the user's decrypted ISO. Out: a
+     data root (README, "Running"). Decided: it embeds the publicly known
+     PS3 keys as data, as the other PS3 ports do (the package key, the NPDRM
+     free-licence key, the SELF key table); every format is implemented from
+     its published description (PSDevWiki, ECMA-119), nothing copied (RPCS3,
+     scetool and fail0verflow's tools are GPL-2.0: incompatible with this
+     repo's GPL-3.0-or-later anyway).
+     What it has to handle, for this game (checked against data/):
+     - the ISO: plain ISO 9660 (the volume descriptor at sector 16; 2.26 GB;
+       no file over 4 GB), unencrypted files once the disc layer is off;
+     - the updates (02.10, 02.30, 02.50, 02.51, installed in order): ~11 MB
+       in all. The 02.51 EBOOT.BIN (7.7 MB, an NPDRM SELF: the code we lift),
+       data07.psarc and data08.psarc (1.7 + 1.0 MB, the only content),
+       PARAM.SFO, ICON0.PNG, PS3LOGO.DAT, and DFEngine.sprx (in-game ads;
+       02.51 does not load it). No EDAT/SDAT. (hdd0/game/BCES00664DATA, 1.9
+       GB, is the game's own install of its disc archives on first run.)
+     - the disc's own EBOOT.BIN is a SELF too (retail keys), but unused.
+     Parts, one portable C++ core (mbedTLS for AES/SHA, miniz for inflate):
+     1. ISO 9660 reader (directory walk, file extraction); PARAM.SFO parser
+        (title id BCES00664, region, version) to reject a wrong disc.
+     2. The update list (Sony's BCES00664-ver.xml: HTTPS with Sony's own
+        certificate authority, so that host's certificate pinned, not
+        verification turned off) and the packages (plain HTTP downloads),
+        each checked against the SHA-1 in the list; or packages the user
+        already has.
+     3. PKG installer (header, file table, AES-128-CTR body), the four in
+        order into hdd0/game/BCES00664.
+     4. SELF/NPDRM decrypter for the 02.51 EBOOT (metadata, segment keys,
+        AES-CTR, inflate) to elf/EBOOT.elf, checked against the known
+        decrypted file's SHA-256.
+     5. Front ends: a command line first (Windows, Linux); Android calls
+        the core through JNI (the ISO through the system file picker).
+     Tested byte for byte against the data root tools/prepare-game.sh made.
+     Later: Redump images (encrypted, with the user's per-disc key: no
+     shared keys), and reading the disc straight from the ISO at run time
+     instead of extracting it (2.2 GB less on a phone).
+   - Still to do: the setup tool (above); the
      other writable paths (ps3recomp's trophy code writes gamedata/ in the
      working directory); release defaults and settings; the Windows zip
      self-contained (the C++ runtime, no D3D12); SDL3; the AppImages.
