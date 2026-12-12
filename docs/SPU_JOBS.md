@@ -317,6 +317,15 @@ trap on the way: the HLSL compiler puts texture registers at binding 16
 (the engine's units); a set layout at binding 0 made the driver hang in
 vkCreateGraphicsPipelines rather than fail.
 
+Blending where the first draw sampled a map ended the scene's render pass
+mid-frame; on the Odin (a tiler: the whole target stored and loaded again)
+that cost ~0.9 ms of RSX work a frame. Blended at the frame's first world
+draw instead (a pass begins there anyway; 94% of batches), it costs nothing
+measurable. Odin A-B-B-A (native / the SPU job / the job / native, same
+clocks, the last 30 s of a race): process CPU 2.39 / 2.81 / 2.80 / 2.58
+cores busy, about 0.3 cores (11%) less; RSX work p50 5.13 / 5.29 / 5.13 /
+5.24 ms, the same; 59.5 fps (vsync) throughout, no GPU errors.
+
 Next: the job manager's completion done natively (no job at all); the
 probe streaming (likely the second module) natively too; better looks, e.g.
 the probes as prefiltered cube maps rather than a 64x32 blur.
