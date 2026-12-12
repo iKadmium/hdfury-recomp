@@ -8,12 +8,12 @@
 # DRIVE_RACE_INPUT=0 leaves the pad alone; DRIVE_FIRE=<s> also fires the held
 # weapon (SQUARE) every <s> seconds; with HDFURY_FORCE_WEAPON=quake that is a
 # quake from your own ship at every pad.
-# PRESET=<preset> picks the build (default windows-x64-debug).
+# PRESET=<preset> picks the build (default windows-x64-release).
 # Extra runtime diagnostics can be passed in the environment. Log:
 # out/<preset>/race.log
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PRESET="${PRESET:-windows-x64-debug}"
+PRESET="${PRESET:-windows-x64-release}"
 OUT="$ROOT/out/$PRESET"
 HOST_OUT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))/out/$PRESET"
 LOG="$OUT/race.log"
