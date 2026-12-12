@@ -1,0 +1,751 @@
+<title>HD Fury Menus</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;600;700&family=Chakra+Petch:wght@500;600&display=swap">
+<style>
+/* Layout: a device screen on a workbench. The screen is drawn in units of
+   1/720 of its height (--u), like the real menus (docs/MENUS.md). One dark look. */
+:root {
+  --ground: #0b1017;      /* screen ground, blue-black */
+  --panel: #131b26;       /* raised surfaces */
+  --line: #223042;        /* dividers */
+  --text: #e9eef5;        /* body text: 15:1 on ground */
+  --muted: #a3b0c2;       /* secondary text: 8:1 on ground */
+  --accent: #f4b740;      /* focus and progress, warm amber */
+  --accent-ink: #1b1302;  /* text on accent */
+  --bad: #ff8a7a;         /* errors */
+  --good: #7fd6a4;        /* done */
+  --bench: #07090d;       /* the page around the device */
+  --bench-text: #c9d2de;
+  --bezel: #000;
+  --f-body: "Atkinson Hyperlegible Next", "Atkinson Hyperlegible", "Segoe UI", system-ui, sans-serif;
+  --f-display: "Chakra Petch", "Bahnschrift", "Segoe UI", system-ui, sans-serif;
+  --u: 1px;
+  color-scheme: dark;
+}
+html, body { background: var(--bench); color: var(--bench-text); font-family: var(--f-body); }
+body { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 16px 32px; }
+
+/* ---- workbench ---- */
+.bench { max-width: 1400px; margin: 0 auto; display: grid; gap: 14px; }
+.bench h1 { font-family: var(--f-display); font-weight: 600; font-size: 1.35rem; letter-spacing: .04em; margin: 0; color: var(--text); }
+.bench p { margin: 0; max-width: 70ch; line-height: 1.5; color: var(--bench-text); }
+.controls { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+.controls label { display: flex; gap: 8px; align-items: center; font-size: .9rem; color: var(--muted); }
+.controls select, .controls button { font: inherit; font-size: .9rem; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+.controls button:hover, .controls select:hover { border-color: var(--accent); }
+.controls button:focus-visible, .controls select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.jumps { display: flex; flex-wrap: wrap; gap: 6px; }
+.keys { font-size: .85rem; color: var(--muted); }
+.keys kbd { font-family: inherit; background: var(--panel); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; color: var(--text); }
+.stage { display: flex; justify-content: center; }
+.device { background: var(--bezel); border-radius: 18px; padding: 14px; box-shadow: 0 0 0 1px #1a222d, 0 20px 60px rgba(0,0,0,.6); max-width: 100%; }
+.device-cap { text-align: center; font-size: .8rem; color: var(--muted); margin-top: 8px; font-variant-numeric: tabular-nums; }
+
+/* ---- the screen ---- */
+.screen { position: relative; overflow: hidden; background: var(--ground); color: var(--text); font-family: var(--f-body); font-size: calc(24 * var(--u)); line-height: 1.35; border-radius: 4px; user-select: none; -webkit-user-select: none; }
+.layer { position: absolute; inset: 0; display: flex; flex-direction: column; }
+.backdrop { position: absolute; inset: 0; background:
+  radial-gradient(120% 90% at 85% 10%, rgba(244,183,64,.10), transparent 55%),
+  radial-gradient(90% 80% at 0% 100%, rgba(60,110,190,.16), transparent 60%),
+  linear-gradient(180deg, #0d141e, var(--ground)); }
+.sheen { position: absolute; inset: 0; background: repeating-linear-gradient(115deg, transparent 0 calc(38 * var(--u)), rgba(255,255,255,.018) calc(38 * var(--u)) calc(40 * var(--u))); }
+.body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; padding: calc(44 * var(--u)) calc(56 * var(--u)) calc(16 * var(--u)); }
+.eyebrow { font-family: var(--f-display); font-weight: 500; font-size: calc(20 * var(--u)); letter-spacing: .14em; text-transform: uppercase; color: var(--accent); }
+.title { font-family: var(--f-display); font-weight: 600; font-size: calc(40 * var(--u)); line-height: 1.1; margin: calc(6 * var(--u)) 0 calc(18 * var(--u)); text-wrap: balance; }
+.lede { max-width: calc(760 * var(--u)); color: var(--text); margin: 0 0 calc(14 * var(--u)); }
+.note { max-width: calc(760 * var(--u)); color: var(--muted); font-size: calc(20 * var(--u)); margin: 0 0 calc(12 * var(--u)); }
+.spacer { flex: 1; }
+
+/* buttons and menu items */
+.btnrow { display: flex; gap: calc(16 * var(--u)); flex-wrap: wrap; margin-top: calc(18 * var(--u)); }
+.btn { min-height: calc(64 * var(--u)); padding: 0 calc(30 * var(--u)); display: inline-flex; align-items: center; border-radius: calc(10 * var(--u)); background: var(--panel); border: calc(2 * var(--u)) solid var(--line); font-weight: 600; cursor: pointer; transition: background .14s, color .14s, transform .14s; }
+.menu { display: flex; flex-direction: column; gap: calc(6 * var(--u)); width: calc(460 * var(--u)); max-width: 100%; }
+.mi { min-height: calc(68 * var(--u)); display: flex; align-items: center; gap: calc(16 * var(--u)); padding: 0 calc(24 * var(--u)); border-radius: calc(10 * var(--u)); font-family: var(--f-display); font-weight: 600; font-size: calc(30 * var(--u)); letter-spacing: .03em; cursor: pointer; transition: background .14s, color .14s, padding .14s; }
+.mi small { font-family: var(--f-body); font-weight: 400; font-size: calc(20 * var(--u)); letter-spacing: 0; color: var(--muted); margin-left: auto; }
+.f { outline: none; }
+.f.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.f.on small, .f.on .val, .f.on .desc-inline { color: var(--accent-ink); }
+.mi.f.on { padding-left: calc(34 * var(--u)); }
+.touch .f.on { background: transparent; color: inherit; border-color: var(--line); }
+.touch .mi.f.on { padding-left: calc(24 * var(--u)); }
+.touch .f.on small { color: var(--muted); }
+.touch .row.f.on .val { color: var(--text); }
+
+/* settings */
+.tabs { display: flex; align-items: center; gap: calc(6 * var(--u)); margin-bottom: calc(18 * var(--u)); border-bottom: calc(2 * var(--u)) solid var(--line); }
+.tab { font-family: var(--f-display); font-weight: 600; font-size: calc(24 * var(--u)); letter-spacing: .06em; text-transform: uppercase; padding: calc(10 * var(--u)) calc(18 * var(--u)) calc(14 * var(--u)); color: var(--muted); cursor: pointer; border-bottom: calc(4 * var(--u)) solid transparent; margin-bottom: calc(-3 * var(--u)); }
+.tab.sel { color: var(--text); border-bottom-color: var(--accent); }
+.tabs .glyph { margin: 0 calc(8 * var(--u)); }
+.split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) calc(360 * var(--u)); gap: calc(36 * var(--u)); }
+.rows { display: flex; flex-direction: column; gap: calc(4 * var(--u)); overflow: hidden; min-width: 0; }
+.row { min-height: calc(64 * var(--u)); display: flex; align-items: center; gap: calc(14 * var(--u)); padding: 0 calc(20 * var(--u)); border-radius: calc(10 * var(--u)); cursor: pointer; transition: background .14s, color .14s; }
+.row .lab { flex: 1; min-width: 0; font-weight: 600; }
+.row .val { display: flex; align-items: center; gap: calc(10 * var(--u)); color: var(--text); font-variant-numeric: tabular-nums; }
+.arrow { width: calc(36 * var(--u)); height: calc(36 * var(--u)); display: grid; place-items: center; border-radius: 50%; font-size: calc(22 * var(--u)); opacity: 0; }
+.f.on .arrow, .touch .arrow { opacity: 1; }
+.touch .arrow { background: var(--panel); }
+.vtext { min-width: calc(170 * var(--u)); text-align: center; }
+.bar { width: calc(170 * var(--u)); height: calc(10 * var(--u)); border-radius: 99px; background: var(--line); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.f.on .bar { background: rgba(27,19,2,.25); }
+.f.on .bar i { background: var(--accent-ink); }
+.touch .f.on .bar { background: var(--line); }
+.touch .f.on .bar i { background: var(--accent); }
+.desc { background: var(--panel); border-radius: calc(12 * var(--u)); padding: calc(24 * var(--u)); align-self: start; display: grid; gap: calc(10 * var(--u)); }
+.desc h3 { margin: 0; font-size: calc(24 * var(--u)); }
+.desc p { margin: 0; color: var(--muted); font-size: calc(20 * var(--u)); line-height: 1.45; }
+.desc .tag { font-size: calc(18 * var(--u)); color: var(--accent); font-weight: 600; }
+
+/* progress */
+.prog { display: grid; gap: calc(12 * var(--u)); max-width: calc(820 * var(--u)); }
+.pbar { height: calc(16 * var(--u)); border-radius: 99px; background: var(--line); overflow: hidden; }
+.pbar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .2s linear; }
+.figs { display: flex; justify-content: space-between; color: var(--muted); font-size: calc(20 * var(--u)); font-variant-numeric: tabular-nums; }
+.steps { list-style: none; margin: calc(8 * var(--u)) 0 0; padding: 0; display: grid; gap: calc(8 * var(--u)); }
+.steps li { display: flex; gap: calc(14 * var(--u)); align-items: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+.steps li b { width: calc(28 * var(--u)); text-align: center; font-weight: 700; }
+.steps li.now { color: var(--text); }
+.steps li.now b { color: var(--accent); }
+.steps li.ok b { color: var(--good); }
+.steps li .sz { margin-left: auto; }
+
+/* message */
+.msg-icon { width: calc(56 * var(--u)); height: calc(56 * var(--u)); border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: calc(30 * var(--u)); background: rgba(255,138,122,.15); color: var(--bad); margin-bottom: calc(10 * var(--u)); }
+.msg-icon.ok { background: rgba(127,214,164,.15); color: var(--good); }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: calc(8 * var(--u)) calc(24 * var(--u)); font-size: calc(22 * var(--u)); margin: calc(6 * var(--u)) 0 calc(8 * var(--u)); }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+
+/* modal (system pickers, confirm) */
+.scrim { position: absolute; inset: 0; background: rgba(3,6,10,.72); display: grid; place-items: center; }
+.sheet { width: calc(700 * var(--u)); max-width: 92%; background: var(--panel); border-radius: calc(14 * var(--u)); padding: calc(28 * var(--u)) calc(30 * var(--u)); display: grid; gap: calc(10 * var(--u)); box-shadow: 0 calc(20 * var(--u)) calc(60 * var(--u)) rgba(0,0,0,.5); }
+.sheet.os { background: #e9ebee; color: #16191d; border-radius: calc(8 * var(--u)); font-family: "Segoe UI", Roboto, system-ui, sans-serif; }
+.sheet.os .ostag { font-size: calc(18 * var(--u)); color: #555c66; }
+.sheet.os .row { border-radius: calc(6 * var(--u)); }
+.sheet.os .row .val { color: #555c66; }
+.sheet.os .f.on { background: #2f6fde; color: #fff; }
+.sheet.os .f.on .val { color: #e6eeff; }
+.sheet h2 { margin: 0 0 calc(4 * var(--u)); font-size: calc(28 * var(--u)); }
+.count { font-variant-numeric: tabular-nums; color: var(--accent); }
+
+/* in game */
+canvas.game { position: absolute; inset: 0; width: 100%; height: 100%; }
+.paused canvas.game { filter: blur(calc(6 * var(--u))) brightness(.45); }
+.ingame-hint { position: absolute; top: calc(24 * var(--u)); right: calc(28 * var(--u)); font-size: calc(20 * var(--u)); color: var(--muted); background: rgba(11,16,23,.7); padding: calc(8 * var(--u)) calc(14 * var(--u)); border-radius: calc(8 * var(--u)); display: flex; align-items: center; gap: calc(8 * var(--u)); cursor: pointer; }
+.pausebtn { position: absolute; top: calc(20 * var(--u)); left: calc(24 * var(--u)); width: calc(64 * var(--u)); height: calc(64 * var(--u)); border-radius: 50%; background: rgba(11,16,23,.7); display: grid; place-items: center; font-size: calc(26 * var(--u)); cursor: pointer; }
+
+/* bottom bar of button hints */
+.hints { position: relative; display: flex; justify-content: flex-end; gap: calc(28 * var(--u)); padding: calc(14 * var(--u)) calc(56 * var(--u)) calc(22 * var(--u)); font-size: calc(22 * var(--u)); color: var(--text); }
+.hints .left { margin-right: auto; color: var(--muted); font-size: calc(20 * var(--u)); display: flex; align-items: center; }
+.hint { display: flex; align-items: center; gap: calc(10 * var(--u)); cursor: pointer; }
+.glyph { min-width: calc(34 * var(--u)); height: calc(34 * var(--u)); padding: 0 calc(6 * var(--u)); border-radius: 99px; display: inline-grid; place-items: center; background: var(--text); color: var(--ground); font-weight: 700; font-size: calc(18 * var(--u)); line-height: 1; }
+.glyph.sh { border-radius: calc(8 * var(--u)); padding: 0 calc(8 * var(--u)); }
+.glyph.key { border-radius: calc(6 * var(--u)); background: transparent; color: var(--text); border: calc(2 * var(--u)) solid var(--muted); }
+.touch .hint { background: var(--panel); border-radius: 99px; padding: calc(10 * var(--u)) calc(22 * var(--u)); }
+.toast { position: absolute; left: 50%; bottom: calc(86 * var(--u)); transform: translateX(-50%); background: var(--text); color: var(--ground); padding: calc(12 * var(--u)) calc(22 * var(--u)); border-radius: calc(10 * var(--u)); font-size: calc(20 * var(--u)); font-weight: 600; white-space: nowrap; }
+
+.enter { animation: enter .18s ease-out; }
+@keyframes enter { from { opacity: 0; transform: translateY(calc(10 * var(--u))); } }
+@media (prefers-reduced-motion: reduce) { .enter { animation: none; } .f, .mi, .row, .btn, .pbar i { transition: none; } }
+@media (max-width: 640px) { .device { padding: 8px; border-radius: 12px; } }
+</style>
+
+<div class="bench">
+  <h1>HD Fury Menus</h1>
+  <p>A clickable mock-up of the recomp's menus (docs/MENUS.md). Drive it with a controller, the keyboard, a mouse or touch, on each target screen. The OS pickers are stand-ins; nothing here touches files.</p>
+  <div class="controls">
+    <label for="dev">Device
+      <select id="dev">
+        <option value="odin">AYN Odin 3, Armada OS (6", 16:9)</option>
+        <option value="odina">AYN Odin 3, Android (6", 16:9)</option>
+        <option value="thor">AYN Thor, Android (6", 16:9)</option>
+        <option value="legion">Legion Tab Gen 3 (8.8", 16:10)</option>
+        <option value="s9">Galaxy Tab S9 (11", 16:10)</option>
+        <option value="win">Windows desktop window (16:9)</option>
+      </select>
+    </label>
+    <label for="pads">Controller
+      <select id="pads">
+        <option value="xbox">Xbox layout</option>
+        <option value="ps">PlayStation layout</option>
+        <option value="nin">Nintendo layout</option>
+      </select>
+    </label>
+    <div class="jumps" aria-label="Jump to a screen">
+      <button type="button" data-jump="welcome">First run</button>
+      <button type="button" data-jump="launcher">Launcher</button>
+      <button type="button" data-jump="settings">Settings</button>
+      <button type="button" data-jump="game">In game</button>
+      <button type="button" data-jump="dlfail">Download fails</button>
+    </div>
+  </div>
+  <p class="keys">Keyboard: <kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd> move and change, <kbd>Enter</kbd> select, <kbd>Esc</kbd> back or pause, <kbd>Q</kbd>/<kbd>E</kbd> tabs. Click the screen first so it has the keys.</p>
+  <div class="stage" id="stage">
+    <div>
+      <div class="device" id="device"><div class="screen" id="screen" tabindex="0" aria-label="Menu screen"></div></div>
+      <div class="device-cap" id="cap"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+const DEVICES = {
+  odin:   { w: 16, h: 9,  px: '1920×1080', inch: 6,   os: 'linux',   touch: true },
+  odina:  { w: 16, h: 9,  px: '1920×1080', inch: 6,   os: 'android', touch: true },
+  thor:   { w: 16, h: 9,  px: '1920×1080', inch: 6,   os: 'android', touch: true },
+  legion: { w: 16, h: 10, px: '2560×1600', inch: 8.8, os: 'android', touch: true },
+  s9:     { w: 16, h: 10, px: '2560×1600', inch: 11,  os: 'android', touch: true },
+  win:    { w: 16, h: 9,  px: '1280×720 window', inch: 0, os: 'windows', touch: false },
+};
+const PATHS = {
+  windows: { data: 'C:\\Users\\you\\AppData\\Local\\hdfury-recomp', saves: 'C:\\Users\\you\\Saved Games\\hdfury-recomp' },
+  linux:   { data: '~/.local/share/hdfury-recomp', saves: '~/.local/share/hdfury-recomp/saves' },
+  android: { data: 'Inside the app', saves: 'Inside the app (not synced)' },
+};
+const UPDATES = [['02.10', 11.4], ['02.30', 9.3], ['02.50', 8.7], ['02.51', 7.7]];
+
+const screen = document.getElementById('screen');
+const S = {
+  dev: 'odin', pad: 'xbox', input: 'pad',
+  screen: 'welcome', stack: [], focus: {}, modal: null, toast: null,
+  tab: 0, dlFail: false, savesPicked: null,
+  set: { res: 0, mode: 0, fps: 0, aa: 0, vsync: 0, vib: 0, prompts: 0, swap: 0, touchc: 0, master: 100, music: 80, fx: 100, lang: 0, intro: 0, start: 0 },
+  timers: [],
+};
+const os = () => DEVICES[S.dev].os;
+const desktop = () => os() !== 'android';
+
+/* ---------- settings model ---------- */
+const TABS = () => [
+  { name: 'Display', rows: [
+    { k: 'res', lab: 'Resolution', vals: ['1080p', '720p', 'Native screen'], d: 'How sharp the race is drawn. 1080p suits every target; Native screen matches this display exactly, for tablets with more pixels.' },
+    desktop() && { k: 'mode', lab: 'Display mode', vals: ['Fullscreen', 'Borderless', 'Window'], confirm: true, d: 'Fullscreen or a window. If the new mode leaves the screen unusable, it switches back by itself after 10 seconds.' },
+    { k: 'fps', lab: 'Frame rate', vals: ['60 fps', '30 fps'], d: '60 fps is how the game was made to be played. 30 fps halves the work each second, for longer battery life.' },
+    { k: 'aa', lab: 'Edge smoothing', vals: ['On', 'Off'], d: 'Smooths jagged edges on the track and ships. Costs a little GPU time.' },
+    desktop() && { k: 'vsync', lab: 'VSync', vals: ['On', 'Off'], d: 'Waits for the display before showing each frame. Off can tear, but responds a little sooner.' },
+  ]},
+  { name: 'Controls', rows: [
+    { k: 'remap', lab: 'Remap buttons', act: 'remap', d: 'Choose which button does each action: accelerate, air brakes, fire, absorb, look behind.' },
+    { k: 'vib', lab: 'Vibration', vals: ['On', 'Off'], d: 'Rumble on impacts and weapon hits, on controllers that have it.' },
+    { k: 'prompts', lab: 'Button prompts', vals: ['Automatic', 'Xbox', 'PlayStation', 'Nintendo'], d: 'The button labels these menus show. Automatic follows the connected controller. The game\'s own screens always show PlayStation buttons.' },
+    { k: 'swap', lab: 'Swap confirm and back', vals: ['Off', 'On'], d: 'Off: the bottom face button confirms and the right one goes back. On: the other way round.' },
+    !desktop() && { k: 'touchc', lab: 'Touch controls', vals: ['Automatic', 'Always', 'Never'], d: 'On-screen buttons for racing without a controller. Automatic hides them while a controller is connected.' },
+  ]},
+  { name: 'Audio', rows: [
+    { k: 'master', lab: 'Master volume', slider: true, d: 'Everything the game plays.' },
+    { k: 'music', lab: 'Music', slider: true, d: 'The soundtrack, in races and menus.' },
+    { k: 'fx', lab: 'Effects', slider: true, d: 'Engines, weapons, the announcer and menu sounds.' },
+  ]},
+  { name: 'Saves', rows: [
+    { k: 'savedir', lab: 'Save folder', act: 'savedir', info: () => saveDir(), d: desktop()
+        ? 'Your saves and trophies, apart from the game data, so a sync tool can be pointed at just this folder. Changing it offers to copy your saves across.'
+        : 'Pick a folder in your device storage (for example one Syncthing shares) and your saves are mirrored there as they are made.' },
+    desktop() && { k: 'opendir', lab: 'Open save folder', act: 'opendir', d: 'Shows the save folder in your file manager.' },
+  ]},
+  { name: 'General', rows: [
+    { k: 'lang', lab: 'Game language', vals: ['System', 'English', 'Français', 'Deutsch', 'Español', 'Italiano'], d: 'The language of the game\'s own text and speech. The list comes from your copy of the game.' },
+    { k: 'intro', lab: 'Skip intro', vals: ['On', 'Off'], d: 'Starts at the title screen, without the logos and opening movie.' },
+    { k: 'start', lab: 'Start in', vals: ['Launcher', 'Game'], d: 'Game boots straight into WipEout HD Fury. Hold the Back button while it starts to reach the launcher anyway.' },
+  ]},
+].map(t => ({ ...t, rows: t.rows.filter(Boolean) }));
+
+function saveDir() {
+  if (os() === 'android') return S.savesPicked || PATHS.android.saves;
+  return PATHS[os()].saves;
+}
+
+/* ---------- glyphs ---------- */
+function promptStyle() {
+  const p = S.set.prompts;
+  return p === 0 ? S.pad : ['xbox', 'xbox', 'ps', 'nin'][p];
+}
+function glyph(btn) {
+  if (S.input === 'key') {
+    const k = { confirm: 'Enter', back: 'Esc', lb: 'Q', rb: 'E', start: 'Esc', lr: '← →' }[btn];
+    return `<span class="glyph key">${k}</span>`;
+  }
+  const st = promptStyle();
+  const swap = S.set.swap === 1;
+  const face = { xbox: { s: 'A', e: 'B' }, ps: { s: '✕', e: '○' }, nin: { s: 'B', e: 'A' } }[st];
+  const sh = { xbox: ['LB', 'RB', '☰'], ps: ['L1', 'R1', 'OPTIONS'], nin: ['L', 'R', '+'] }[st];
+  if (btn === 'confirm') return `<span class="glyph">${swap ? face.e : face.s}</span>`;
+  if (btn === 'back') return `<span class="glyph">${swap ? face.s : face.e}</span>`;
+  if (btn === 'lb') return `<span class="glyph sh">${sh[0]}</span>`;
+  if (btn === 'rb') return `<span class="glyph sh">${sh[1]}</span>`;
+  if (btn === 'start') return `<span class="glyph sh">${sh[2]}</span>`;
+  if (btn === 'lr') return `<span class="glyph sh">◀ ▶</span>`;
+  return '';
+}
+function hints(list, left = '') {
+  const items = list.map(([b, label, act]) => {
+    const g = S.input === 'touch' ? '' : glyph(b);
+    return `<span class="hint" data-hint="${act || b}">${g}<span>${label}</span></span>`;
+  }).join('');
+  return `<div class="hints">${left ? `<span class="left">${left}</span>` : ''}${items}</div>`;
+}
+
+/* ---------- screens ---------- */
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fbtn = (act, label, cls = 'btn') => `<span class="${cls} f" data-act="${act}">${label}</span>`;
+const frame = (inner, h) => `<div class="layer enter"><div class="backdrop"></div><div class="sheen"></div><div class="body">${inner}</div>${h}</div>`;
+
+const SCREENS = {
+  welcome: { axis: 'h', back: () => desktop() ? toast('Quit (desktop)') : toast('Android: leaves through the system'), render: () => frame(`
+      <div class="eyebrow">First run · 1 of 4</div>
+      <div class="title">Set up WipEout HD Fury</div>
+      <p class="lede">This port runs your own copy of the game. You need the European disc (BCES00664) as a decrypted ISO image. The four official updates are downloaded for you.</p>
+      <p class="note">Nothing from the disc is sent anywhere. The game data is kept in ${esc(PATHS[os()].data)}.</p>
+      <div class="spacer"></div>
+      <div class="btnrow">${fbtn('pickiso', 'Choose disc image')}${desktop() ? fbtn('quit', 'Quit') : ''}</div>`,
+      hints([['confirm', 'Select']], 'Step 1: your disc image')) },
+
+  checking: { axis: 'h', render: () => frame(`
+      <div class="eyebrow">First run · 1 of 4</div>
+      <div class="title">Checking the disc image</div>
+      <div class="prog"><div class="pbar"><i style="width:60%"></i></div><div class="figs"><span>WipEout HD Fury (Europe).iso</span><span>Reading the title</span></div></div>`, hints([])) },
+
+  wrongdisc: { axis: 'h', back: () => go('welcome', true), render: () => message('That isn\'t WipEout HD Fury',
+      'The image you chose is a different game. This port needs the European release of WipEout HD Fury, BCES00664.',
+      [['pickiso', 'Choose another'], ['welcomeback', 'Back']]) },
+  encrypted: { axis: 'h', back: () => go('welcome', true), render: () => message('This disc image is still encrypted',
+      'It is the right game, but its files can\'t be read yet. Dump the disc again with a tool that writes a decrypted ISO, or decrypt this one with its disc key, then choose it again.',
+      [['pickiso', 'Choose another'], ['welcomeback', 'Back']]) },
+
+  updates: { axis: 'h', back: () => go('welcome', true), render: () => frame(`
+      <div class="eyebrow">First run · 2 of 4</div>
+      <div class="title">Download the game's updates</div>
+      <p class="lede">The game needs Sony's four official updates, 02.10 to 02.51 (about 37 MB). They come straight from Sony's servers and are checked before they're installed.</p>
+      <p class="note">Already have the .pkg files? Choose the folder they're in instead.</p>
+      <div class="spacer"></div>
+      <div class="btnrow">${fbtn('download', 'Download')}${fbtn('havefiles', 'I have the files')}</div>`,
+      hints([['back', 'Back'], ['confirm', 'Select']], 'Disc image OK: BCES00664, version 01.00')) },
+
+  download: { axis: 'h', back: () => go('updates', true), render: () => {
+      const d = S.dl || { i: 0, f: 0 };
+      const total = UPDATES.reduce((a, u) => a + u[1], 0);
+      const done = UPDATES.slice(0, d.i).reduce((a, u) => a + u[1], 0) + (UPDATES[d.i] ? UPDATES[d.i][1] * d.f : 0);
+      const steps = UPDATES.map(([v, mb], i) => `<li class="${i < d.i ? 'ok' : i === d.i ? 'now' : ''}"><b>${i < d.i ? '✓' : i === d.i ? '›' : '·'}</b>Update ${v}<span class="sz">${mb.toFixed(1)} MB</span></li>`).join('');
+      return frame(`
+      <div class="eyebrow">First run · 2 of 4</div>
+      <div class="title">Downloading updates</div>
+      <div class="prog"><div class="pbar"><i id="pb" style="width:${(done / total * 100).toFixed(1)}%"></i></div>
+        <div class="figs"><span id="pf">${done.toFixed(1)} of ${total.toFixed(1)} MB</span><span>4.2 MB/s · about ${Math.max(1, Math.round((total - done) / 4.2))} s left</span></div>
+        <ul class="steps">${steps}</ul></div>`, hints([['back', 'Cancel']]));
+    } },
+
+  dlfail: { axis: 'h', back: () => go('updates', true), render: () => message('The download stopped',
+      'Update 02.50 couldn\'t be reached: the connection timed out. The two updates already downloaded are kept. Check the connection and try again, or use .pkg files you already have.',
+      [['download', 'Try again'], ['havefiles', 'I have the files'], ['updatesback', 'Back']]) },
+
+  install: { axis: 'h', back: () => openModal('stopinstall'), render: () => {
+      const n = S.inst || 0;
+      const steps = ['Copying the disc (2.2 GB)', 'Installing update 02.10', 'Installing update 02.30', 'Installing update 02.50', 'Installing update 02.51', 'Preparing the game\'s executable'];
+      const at = Math.min(steps.length - 1, Math.floor(n * steps.length));
+      return frame(`
+      <div class="eyebrow">First run · 3 of 4</div>
+      <div class="title">Installing</div>
+      <div class="prog"><div class="pbar"><i style="width:${(n * 100).toFixed(1)}%"></i></div>
+        <div class="figs"><span>${esc(steps[at])}</span><span>${Math.round(n * 100)}%</span></div>
+        <ul class="steps">${steps.map((s, i) => `<li class="${i < at ? 'ok' : i === at ? 'now' : ''}"><b>${i < at ? '✓' : i === at ? '›' : '·'}</b>${esc(s)}</li>`).join('')}</ul></div>`,
+      hints([['back', 'Stop']], 'You can keep using the device; this takes a minute or two'));
+    } },
+
+  done: { axis: 'h', back: null, render: () => frame(`
+      <div class="msg-icon ok">✓</div>
+      <div class="eyebrow">First run · 4 of 4</div>
+      <div class="title">Ready to race</div>
+      <dl class="facts">
+        <dt>Game</dt><dd>WipEout HD Fury, Europe, version 02.51</dd>
+        <dt>Game data</dt><dd>${esc(PATHS[os()].data)} (4.1 GB)</dd>
+        <dt>Saves</dt><dd>${esc(saveDir())}</dd>
+      </dl>
+      ${os() === 'android' ? '<p class="note">To sync your saves with Syncthing or another app, choose a save folder in your device storage. You can do this later in Settings.</p>' : ''}
+      <div class="spacer"></div>
+      <div class="btnrow">${fbtn('play', 'Play')}${os() === 'android' ? fbtn('savedir', 'Choose save folder') : ''}${fbtn('tolauncher', 'Launcher')}</div>`,
+      hints([['confirm', 'Select']])) },
+
+  launcher: { axis: 'v', back: () => desktop() ? openModal('quit') : toast('Android: leaves through the system'), render: () => frame(`
+      <div class="eyebrow">Recompiled · native</div>
+      <div class="title" style="font-size:calc(56 * var(--u));margin-bottom:calc(34 * var(--u))">WipEout HD Fury</div>
+      <div class="menu">
+        ${fbtn('play', 'Play<small>Europe · 02.51</small>', 'mi')}
+        ${fbtn('settings', 'Settings', 'mi')}
+        ${fbtn('about', 'About', 'mi')}
+        ${desktop() ? fbtn('quitask', 'Quit', 'mi') : ''}
+      </div>
+      <div class="spacer"></div>`,
+      hints([['confirm', 'Select']], 'Saves: ' + esc(saveDir()))) },
+
+  about: { axis: 'v', back: () => back(), render: () => frame(`
+      <div class="eyebrow">About</div>
+      <div class="title">hdfury-recomp 0.1</div>
+      <dl class="facts">
+        <dt>Game</dt><dd>WipEout HD Fury, Europe (BCES00664), version 02.51</dd>
+        <dt>Game data</dt><dd>${esc(PATHS[os()].data)}</dd>
+        <dt>Saves</dt><dd>${esc(saveDir())}</dd>
+        <dt>Licence</dt><dd>GPL-3.0. Uses SDL3, RmlUi, mbedTLS, miniz and minimp3, each under its own licence.</dd>
+        <dt>Not affiliated</dt><dd>An unofficial port. You supply the game; nothing from it is included.</dd>
+      </dl>
+      <div class="spacer"></div>
+      <div class="btnrow">${fbtn('licences', 'Licences')}${fbtn('back', 'Back')}</div>`,
+      hints([['back', 'Back'], ['confirm', 'Select']])) },
+
+  settings: { axis: 'v', rows: true, back: () => back(), render: () => {
+      const tabs = TABS();
+      const t = tabs[S.tab];
+      const tabbar = `<div class="tabs">${S.input === 'touch' ? '' : glyph('lb')}${tabs.map((x, i) => `<span class="tab${i === S.tab ? ' sel' : ''}" data-tab="${i}">${x.name}</span>`).join('')}${S.input === 'touch' ? '' : glyph('rb')}</div>`;
+      const rows = t.rows.map(r => `<div class="row f" data-row="${r.k}"${r.act ? ` data-act="${r.act}"` : ''}><span class="lab">${esc(r.lab)}</span><span class="val">${rowValue(r)}</span></div>`).join('');
+      return frame(`
+      <div class="eyebrow">${S.stack.includes('pause') ? 'Paused · Settings' : 'Settings'}</div>
+      ${tabbar}
+      <div class="split"><div class="rows">${rows}</div><aside class="desc" id="desc"></aside></div>`,
+      hints([['lb', 'Tabs', 'tabs'], ['back', 'Back'], ['confirm', 'Select']]));
+    } },
+
+  game: { axis: 'h', back: () => pause(), render: () => `<div class="layer"><canvas class="game" id="gc"></canvas>
+      ${S.input === 'touch' ? '<span class="pausebtn" data-act="pause" aria-label="Pause">❚❚</span>' : `<span class="ingame-hint" data-act="pause">${glyph('start')} Pause</span>`}</div>` },
+
+  pause: { axis: 'v', back: () => resume(), render: () => `<div class="layer paused"><canvas class="game" id="gc"></canvas>
+      <div class="body enter" style="background:linear-gradient(90deg, rgba(11,16,23,.92) 0 46%, rgba(11,16,23,.4))">
+        <div class="eyebrow">Paused</div>
+        <div class="title">Race on hold</div>
+        <div class="menu">
+          ${fbtn('resume', 'Resume', 'mi')}
+          ${fbtn('settings', 'Settings', 'mi')}
+          ${fbtn('tolauncher', 'Quit to launcher', 'mi')}
+          ${desktop() ? fbtn('quitask', 'Quit', 'mi') : ''}
+        </div>
+      </div>${hints([['back', 'Resume'], ['confirm', 'Select']])}</div>` },
+};
+
+function message(title, text, buttons) {
+  return frame(`<div class="msg-icon">!</div><div class="title">${esc(title)}</div><p class="lede">${esc(text)}</p><div class="spacer"></div>
+    <div class="btnrow">${buttons.map(([a, l]) => fbtn(a, l)).join('')}</div>`, hints([['back', 'Back'], ['confirm', 'Select']]));
+}
+
+function rowValue(r) {
+  if (r.slider) {
+    const v = S.set[r.k];
+    return `<span class="arrow" data-step="-1">◀</span><span class="bar"><i style="width:${v}%"></i></span><span style="min-width:calc(48 * var(--u));text-align:right">${v}</span><span class="arrow" data-step="1">▶</span>`;
+  }
+  if (r.vals) return `<span class="arrow" data-step="-1">◀</span><span class="vtext">${esc(r.vals[S.set[r.k]])}</span><span class="arrow" data-step="1">▶</span>`;
+  if (r.info) return `<span class="desc-inline" style="color:var(--muted);font-size:calc(20 * var(--u));max-width:calc(380 * var(--u));overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.info())}</span><span>›</span>`;
+  return '<span>›</span>';
+}
+
+/* ---------- modals ---------- */
+const MODALS = {
+  iso: () => ({ os: true, title: 'Open', tag: os() === 'android' ? 'Android\'s file picker (stand-in)' : os() === 'windows' ? 'Windows file dialog (stand-in)' : 'The desktop\'s file dialog (stand-in)', items: [
+    ['WipEout HD Fury (Europe).iso', '4.3 GB', 'isoOK'],
+    ['WipEout HD Fury (Europe) [encrypted].iso', '4.3 GB', 'isoEnc'],
+    ['Gran Turismo 5 Prologue (USA).iso', '6.9 GB', 'isoWrong'],
+    ['Cancel', '', 'close'],
+  ]}),
+  pkgdir: () => ({ os: true, title: 'Choose a folder', tag: 'Folder picker (stand-in)', items: [
+    ['Downloads', '4 .pkg files', 'pkgOK'], ['Documents', '', 'pkgNone'], ['Cancel', '', 'close'],
+  ]}),
+  savedir: () => ({ os: true, title: 'Choose a folder', tag: os() === 'android' ? 'Android\'s folder picker (stand-in). The game gets access to this folder only.' : 'Folder picker (stand-in)', items: os() === 'android' ? [
+    ['Documents/WipEout HD/saves', '', 'saveA'], ['Syncthing/Games/WipEout', '', 'saveB'], ['Cancel', '', 'close'],
+  ] : [['OneDrive/Games/WipEout', '', 'saveC'], ['Cancel', '', 'close']] }),
+  keepmode: () => ({ title: 'Keep this display mode?', text: 'Switching back in <span class="count" id="cd">10</span> s.', items: [['Keep', '', 'keep'], ['Switch back', '', 'revert']], h: true }),
+  stopinstall: () => ({ title: 'Stop installing?', text: 'Nothing half-finished is kept. You can start again from the disc image.', items: [['Keep installing', '', 'close'], ['Stop', '', 'stopInst']], h: true }),
+  quit: () => ({ title: 'Quit?', text: '', items: [['Quit', '', 'quit'], ['Cancel', '', 'close']], h: true }),
+  copysaves: () => ({ title: 'Copy your saves to the new folder?', text: 'Three saves and your trophies. Nothing is deleted from the old folder.', items: [['Copy', '', 'copied'], ['Don\'t copy', '', 'close']], h: true }),
+};
+function modalHTML() {
+  const m = MODALS[S.modal]();
+  const items = m.items.map(([l, v, a]) => m.h ? fbtn(a, esc(l)) : `<div class="row f" data-act="${a}"><span class="lab">${esc(l)}</span><span class="val">${esc(v)}</span></div>`).join('');
+  return `<div class="scrim enter"><div class="sheet${m.os ? ' os' : ''}">${m.tag ? `<div class="ostag">${esc(m.tag)}</div>` : ''}<h2>${esc(m.title)}</h2>${m.text ? `<p class="note" style="margin:0">${m.text}</p>` : ''}${m.h ? `<div class="btnrow">${items}</div>` : items}</div></div>`;
+}
+
+/* ---------- render and focus ---------- */
+let gameRAF = 0;
+function render() {
+  const scr = SCREENS[S.screen];
+  screen.classList.toggle('touch', S.input === 'touch');
+  screen.innerHTML = scr.render() + (S.modal ? modalHTML() : '') + (S.toast ? `<div class="toast">${esc(S.toast)}</div>` : '');
+  const k = S.modal ? 'm:' + S.modal : S.screen + (SCREENS[S.screen].rows ? ':' + S.tab : '');
+  const fs = focusables();
+  if (S.focus[k] == null || S.focus[k] >= fs.length) S.focus[k] = 0;
+  fs.forEach((el, i) => el.classList.toggle('on', i === S.focus[k]));
+  updateDesc();
+  if (S.screen === 'game' || S.screen === 'pause') startGame(); else stopGame();
+  if (S.modal === 'keepmode') { const cd = screen.querySelector('#cd'); if (cd) cd.textContent = S.keepLeft; }
+}
+function focusables() { return [...screen.querySelectorAll(S.modal ? '.scrim .f' : '.f')]; }
+function fkey() { return S.modal ? 'm:' + S.modal : S.screen + (SCREENS[S.screen].rows ? ':' + S.tab : ''); }
+function setFocus(i) {
+  const fs = focusables();
+  if (!fs.length) return;
+  i = Math.max(0, Math.min(fs.length - 1, i));
+  S.focus[fkey()] = i;
+  fs.forEach((el, j) => el.classList.toggle('on', j === i));
+  updateDesc();
+}
+function updateDesc() {
+  const d = screen.querySelector('#desc');
+  if (!d) return;
+  const t = TABS()[S.tab];
+  const r = t.rows[S.focus[fkey()] || 0];
+  if (!r) return;
+  const live = r.k === 'res' || r.k === 'lang' ? (S.stack.includes('pause') ? 'Applies when you go back to the launcher.' : 'Applies when the game starts.') : (r.act ? '' : 'Changes straight away.');
+  d.innerHTML = `<h3>${esc(r.lab)}</h3><p>${esc(r.d)}</p>${live ? `<span class="tag">${esc(live)}</span>` : ''}`;
+}
+function axis() { if (S.modal) return MODALS[S.modal]().h ? 'h' : 'v'; return SCREENS[S.screen].axis; }
+
+/* ---------- navigation ---------- */
+function go(name, replace = false) {
+  if (!replace && S.screen !== name) S.stack.push(S.screen);
+  S.screen = name; S.modal = null; render();
+}
+function back() { S.modal = null; S.screen = S.stack.pop() || 'launcher'; render(); }
+function openModal(m) { S.modal = m; render(); }
+function closeModal() { S.modal = null; clearKeep(); render(); }
+function toast(t) { S.toast = t; render(); clearTimeout(S.toastT); S.toastT = setTimeout(() => { S.toast = null; render(); }, 1800); }
+function later(ms, fn) { const id = setTimeout(fn, ms); S.timers.push(id); return id; }
+function clearTimers() { S.timers.forEach(clearTimeout); S.timers = []; clearInterval(S.dlI); clearInterval(S.instI); clearKeep(); }
+function clearKeep() { clearInterval(S.keepI); S.keepI = null; }
+function pause() { S.stack = ['launcher']; S.screen = 'pause'; S.modal = null; render(); }
+function resume() { S.stack = ['launcher']; S.screen = 'game'; render(); }
+
+const ACTS = {
+  pickiso: () => openModal('iso'),
+  welcomeback: () => go('welcome', true),
+  updatesback: () => go('updates', true),
+  isoOK: () => { S.modal = null; go('checking', true); later(900, () => go('updates', true)); },
+  isoEnc: () => { S.modal = null; go('checking', true); later(700, () => go('encrypted', true)); },
+  isoWrong: () => { S.modal = null; go('checking', true); later(700, () => go('wrongdisc', true)); },
+  close: () => closeModal(),
+  download: () => {
+    S.dl = { i: 0, f: 0 }; go('download', true);
+    clearInterval(S.dlI);
+    S.dlI = setInterval(() => {
+      S.dl.f += 0.18;
+      if (S.dl.f >= 1) { S.dl.i++; S.dl.f = 0; }
+      if (S.dlFail && S.dl.i === 2 && S.dl.f > 0.3) { clearInterval(S.dlI); S.dlFail = false; go('dlfail', true); return; }
+      if (S.dl.i >= UPDATES.length) { clearInterval(S.dlI); startInstall(); return; }
+      if (S.screen === 'download') render(); else clearInterval(S.dlI);
+    }, 160);
+  },
+  havefiles: () => openModal('pkgdir'),
+  pkgOK: () => { S.modal = null; startInstall(); },
+  pkgNone: () => toast('No update packages in that folder'),
+  stopInst: () => { clearTimers(); S.modal = null; S.stack = []; go('welcome', true); toast('Install stopped. Nothing was kept.'); },
+  play: () => { S.stack = ['launcher']; S.screen = 'game'; S.modal = null; render(); },
+  tolauncher: () => { S.stack = []; go('launcher', true); },
+  settings: () => { S.tab = S.tab || 0; go('settings'); },
+  about: () => go('about'),
+  back: () => back(),
+  quit: () => toast('Quits the game'),
+  quitask: () => openModal('quit'),
+  licences: () => toast('A scrolling page of each library\'s licence'),
+  remap: () => toast('The remap screen: each action, press a button to change it'),
+  opendir: () => toast('Opens ' + saveDir()),
+  savedir: () => openModal('savedir'),
+  saveA: () => { S.savesPicked = 'Documents/WipEout HD/saves'; openModal('copysaves'); },
+  saveB: () => { S.savesPicked = 'Syncthing/Games/WipEout'; openModal('copysaves'); },
+  saveC: () => openModal('copysaves'),
+  copied: () => { closeModal(); toast('Saves copied. New saves go to the new folder.'); },
+  keep: () => { closeModal(); toast('Display mode kept'); },
+  revert: () => { S.set.mode = S.prevMode; closeModal(); toast('Switched back'); },
+  resume: () => resume(),
+  pause: () => pause(),
+};
+function startInstall() {
+  S.inst = 0; S.stack = []; go('install', true);
+  clearInterval(S.instI);
+  S.instI = setInterval(() => {
+    if (S.modal === 'stopinstall') return;
+    S.inst += 0.012;
+    if (S.inst >= 1) { clearInterval(S.instI); go('done', true); return; }
+    if (S.screen === 'install') render(); else clearInterval(S.instI);
+  }, 60);
+}
+
+function activate(el) {
+  if (!el) return;
+  if (el.dataset.act) return ACTS[el.dataset.act]?.(el);
+  if (el.dataset.row) change(el.dataset.row, 1, true);
+}
+function change(k, dir, wrap = false) {
+  const r = TABS()[S.tab].rows.find(x => x.k === k);
+  if (!r) return;
+  if (r.slider) { S.set[k] = Math.max(0, Math.min(100, S.set[k] + dir * 5)); render(); return; }
+  if (!r.vals) { if (dir > 0 && r.act) ACTS[r.act](); return; }
+  const n = r.vals.length;
+  let v = S.set[k] + dir;
+  if (wrap) v = (v + n) % n; else v = Math.max(0, Math.min(n - 1, v));
+  if (v === S.set[k]) return;
+  if (r.confirm) { S.prevMode = S.set[k]; S.set[k] = v; startKeep(); return; }
+  S.set[k] = v; render();
+}
+function startKeep() {
+  S.keepLeft = 10; S.modal = 'keepmode'; render();
+  clearKeep();
+  S.keepI = setInterval(() => {
+    S.keepLeft--;
+    if (S.keepLeft <= 0) { ACTS.revert(); return; }
+    const cd = screen.querySelector('#cd'); if (cd) cd.textContent = S.keepLeft;
+  }, 1000);
+}
+function tabStep(d) {
+  if (S.screen !== 'settings' || S.modal) return;
+  const n = TABS().length;
+  S.tab = (S.tab + d + n) % n; render();
+}
+function doBack() {
+  if (S.modal) { if (S.modal === 'keepmode') return ACTS.revert(); if (S.modal === 'stopinstall') return closeModal(); return closeModal(); }
+  const b = SCREENS[S.screen].back;
+  if (b) b();
+}
+function move(dir) {
+  const ax = axis();
+  const fs = focusables();
+  const i = S.focus[fkey()] || 0;
+  if (dir === 'up' || dir === 'down') {
+    if (ax === 'v') setFocus(i + (dir === 'down' ? 1 : -1));
+  } else {
+    const d = dir === 'right' ? 1 : -1;
+    if (ax === 'h') setFocus(i + d);
+    else if (!S.modal && fs[i]?.dataset.row) change(fs[i].dataset.row, d);
+  }
+}
+function input(kind) {
+  if (S.input !== kind) { S.input = kind; render(); }
+}
+
+/* keyboard */
+screen.addEventListener('keydown', e => {
+  const map = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
+  if (map[e.key]) { input('key'); move(map[e.key]); e.preventDefault(); return; }
+  if (e.key === 'Enter' || e.key === ' ') { input('key'); activate(focusables()[S.focus[fkey()] || 0]); e.preventDefault(); return; }
+  if (e.key === 'Escape' || e.key === 'Backspace') { input('key'); doBack(); e.preventDefault(); return; }
+  if (e.key === 'q' || e.key === 'Q') { input('key'); tabStep(-1); }
+  if (e.key === 'e' || e.key === 'E' || e.key === 'Tab') { input('key'); tabStep(e.shiftKey && e.key === 'Tab' ? -1 : 1); e.preventDefault(); }
+});
+
+/* pointer: hover focuses with a mouse, tap/click acts */
+screen.addEventListener('pointermove', e => {
+  if (e.pointerType !== 'mouse') return;
+  const el = e.target.closest('.f');
+  if (!el) return;
+  const i = focusables().indexOf(el);
+  if (i >= 0 && i !== S.focus[fkey()]) { if (S.input === 'touch') input('key'); setFocus(i); }
+});
+screen.addEventListener('click', e => {
+  screen.focus({ preventScroll: true });
+  if (e.pointerType === 'touch') input('touch');
+  const tab = e.target.closest('[data-tab]');
+  if (tab) { S.tab = +tab.dataset.tab; render(); return; }
+  const h = e.target.closest('[data-hint]');
+  if (h) {
+    const a = h.dataset.hint;
+    if (a === 'back') doBack(); else if (a === 'tabs') tabStep(1); else if (a === 'confirm') activate(focusables()[S.focus[fkey()] || 0]); else ACTS[a]?.();
+    return;
+  }
+  const step = e.target.closest('[data-step]');
+  const el = e.target.closest('.f');
+  if (!el) {
+    const pb = e.target.closest('[data-act]');
+    if (pb) ACTS[pb.dataset.act]?.();
+    return;
+  }
+  const i = focusables().indexOf(el);
+  if (i >= 0) setFocus(i);
+  if (step && el.dataset.row) { change(el.dataset.row, +step.dataset.step); return; }
+  activate(el);
+});
+
+/* gamepad (where the browser allows it) */
+const padPrev = {};
+let padRepeat = { dir: null, t: 0 };
+function pollPads(ts) {
+  let pads = [];
+  try { pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : []; } catch { pads = []; }
+  for (const p of pads) {
+    const b = i => !!(p.buttons[i] && p.buttons[i].pressed);
+    const now = { a: b(0), b: b(1), lb: b(4), rb: b(5), start: b(9), up: b(12) || p.axes[1] < -0.6, down: b(13) || p.axes[1] > 0.6, left: b(14) || p.axes[0] < -0.6, right: b(15) || p.axes[0] > 0.6 };
+    const prev = padPrev[p.index] || {};
+    const pressed = k => now[k] && !prev[k];
+    const swap = S.set.swap === 1;
+    if (Object.keys(now).some(pressed)) input('pad');
+    if (pressed(swap ? 'b' : 'a')) activate(focusables()[S.focus[fkey()] || 0]);
+    if (pressed(swap ? 'a' : 'b')) doBack();
+    if (pressed('lb')) tabStep(-1);
+    if (pressed('rb')) tabStep(1);
+    if (pressed('start')) { if (S.screen === 'game') pause(); else if (S.screen === 'pause') resume(); }
+    for (const d of ['up', 'down', 'left', 'right']) {
+      if (pressed(d)) { move(d); padRepeat = { dir: d, t: ts + 380 }; }
+      else if (now[d] && padRepeat.dir === d && ts > padRepeat.t) { move(d); padRepeat.t = ts + 90; }
+    }
+    padPrev[p.index] = now;
+  }
+  requestAnimationFrame(pollPads);
+}
+requestAnimationFrame(pollPads);
+
+/* the "game": abstract speed lines, no game art */
+function startGame() {
+  const c = screen.querySelector('#gc');
+  if (!c) return;
+  const r = c.getBoundingClientRect();
+  c.width = Math.max(1, Math.round(r.width)); c.height = Math.max(1, Math.round(r.height));
+  const g = c.getContext('2d');
+  const paused = S.screen === 'pause';
+  cancelAnimationFrame(gameRAF);
+  const lines = S.lines || (S.lines = Array.from({ length: 70 }, () => ({ x: Math.random() * 2 - 1, z: Math.random(), hue: Math.random() < .3 })));
+  const draw = () => {
+    const W = c.width, H = c.height, cx = W / 2, hy = H * 0.42;
+    const sky = g.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#0a1424'); sky.addColorStop(.42, '#1a2b4a'); sky.addColorStop(.43, '#0c121c'); sky.addColorStop(1, '#05080c');
+    g.fillStyle = sky; g.fillRect(0, 0, W, H);
+    g.strokeStyle = 'rgba(120,170,255,.35)'; g.lineWidth = Math.max(1, H / 360);
+    for (let i = -6; i <= 6; i++) { g.beginPath(); g.moveTo(cx + i * W * 0.02, hy); g.lineTo(cx + i * W * 0.32, H); g.stroke(); }
+    for (const l of lines) {
+      if (!paused) { l.z += 0.012; if (l.z > 1) { l.z = 0; l.x = Math.random() * 2 - 1; } }
+      const p = l.z * l.z, y = hy + (H - hy) * p, x = cx + l.x * W * 0.6 * p, len = 6 + 50 * p;
+      g.strokeStyle = l.hue ? 'rgba(244,183,64,.8)' : 'rgba(200,225,255,.6)';
+      g.lineWidth = Math.max(1, 3 * p * H / 720);
+      g.beginPath(); g.moveTo(x, y); g.lineTo(x + l.x * len, y + len * 0.5); g.stroke();
+    }
+    if (!paused) gameRAF = requestAnimationFrame(draw);
+  };
+  draw();
+}
+function stopGame() { cancelAnimationFrame(gameRAF); }
+
+/* ---------- device sizing ---------- */
+const device = document.getElementById('device');
+function fit() {
+  const d = DEVICES[S.dev];
+  const stageW = document.getElementById('stage').clientWidth;
+  const avail = Math.max(320, window.innerHeight - 260);
+  let w = Math.min(stageW - (stageW < 640 ? 16 : 28), 1280, avail * d.w / d.h);
+  w = Math.max(240, w);
+  const h = w * d.h / d.w;
+  screen.style.width = w + 'px'; screen.style.height = h + 'px';
+  screen.style.setProperty('--u', (h / 720) + 'px');
+  document.getElementById('cap').textContent = d.inch ? `${d.px}, ${d.inch}-inch screen · drawn at ${Math.round(w)}×${Math.round(h)} here` : `${d.px} · drawn at ${Math.round(w)}×${Math.round(h)} here`;
+  render();
+}
+document.getElementById('dev').addEventListener('change', e => {
+  S.dev = e.target.value;
+  S.input = DEVICES[S.dev].touch && S.input === 'touch' ? 'touch' : 'pad';
+  S.savesPicked = null; fit();
+});
+document.getElementById('pads').addEventListener('change', e => { S.pad = e.target.value; S.input = 'pad'; render(); });
+document.querySelectorAll('[data-jump]').forEach(b => b.addEventListener('click', () => {
+  clearTimers(); S.modal = null; S.stack = [];
+  const j = b.dataset.jump;
+  if (j === 'settings') { S.stack = ['launcher']; S.screen = 'settings'; }
+  else if (j === 'dlfail') { S.dlFail = true; S.stack = []; S.screen = 'updates'; S.focus['updates'] = 0; render(); ACTS.download(); screen.focus({ preventScroll: true }); return; }
+  else if (j === 'game') { S.stack = ['launcher']; S.screen = 'game'; }
+  else S.screen = j;
+  render(); screen.focus({ preventScroll: true });
+}));
+window.addEventListener('resize', fit);
+fit();
+})();
+</script>
