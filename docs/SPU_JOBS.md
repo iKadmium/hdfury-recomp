@@ -389,3 +389,10 @@ everything else < 0.1. So the gameplay jobs the main thread waits on
 (RayMesh above all) are on the critical path: each ms a frame they cost is
 ~10 fps at this rate. The rest of the main thread is the lifted game code
 itself, with the runtime's memory-access helpers (vm_*_mm) prominent.
+
+The laptop, uncapped the same way (headless, CPU clock 181-190%): 106-111
+fps, also bound by the main thread, but waiting on jobs is only ~7-15% of
+it there (SweepVolume 50-63 ms/s, MaintParticles 0-97, RayMesh 2-29): with
+more and faster cores for the SPU workers, the jobs finish sooner. So native
+gameplay jobs pay off most on the Odin and weaker devices; past ~110-120 fps
+on either, the limit is the recompiled game code itself.
