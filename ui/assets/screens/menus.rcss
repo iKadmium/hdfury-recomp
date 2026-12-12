@@ -97,3 +97,15 @@ body.touch .f.on .small { color: #a3b0c2; }
 }
 .glyph.key { background-color: transparent; color: #e9eef5; border: 2dp #a3b0c2; border-radius: 6dp; line-height: 30dp; }
 body.touch .glyph { display: none; }
+
+/* the menu over the game: the frame dimmed, a panel on the left */
+body.overlay { background-color: #0b101799; flex-direction: row; }
+.panel {
+    width: 560dp;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #0b1017eb;
+}
+.panel .menu { width: 448dp; }
+.panel .hints { padding-right: 56dp; }

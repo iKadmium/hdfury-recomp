@@ -330,8 +330,12 @@ VkRenderer::Texture* VkRenderer::make_texture(const Rml::byte* rgba, int w, int 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    vk_->vkQueueSubmit(t_.queue, 1, &si, VK_NULL_HANDLE);
-    vk_->vkQueueWaitIdle(t_.queue);   /* textures are made rarely: fonts, at load */
+    VkFence fence = VK_NULL_HANDLE;   /* textures are made rarely: fonts, at load */
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vk_->vkCreateFence(t_.device, &fci, nullptr, &fence);
+    const VkResult sr = t_.submit ? t_.submit(si, fence) : vk_->vkQueueSubmit(t_.queue, 1, &si, fence);
+    if (sr == VK_SUCCESS) vk_->vkWaitForFences(t_.device, 1, &fence, VK_TRUE, UINT64_MAX);
+    vk_->vkDestroyFence(t_.device, fence, nullptr);
     vk_->vkFreeCommandBuffers(t_.device, upload_pool_, 1, &cb);
     free_buffer(staging);
 

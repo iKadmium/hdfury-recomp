@@ -9,152 +9,25 @@
 #include <cstring>
 #include <vector>
 
-#include "assets.h"
 #include "render_vk.h"
+#include "rml_host.h"
 #include "vk_host.h"
 
 namespace hdfury::ui {
 
-namespace {
+/* ---- the menus while they own the GPU (before the game starts) --------- */
 
-/* ---- RmlUi's view of the host ------------------------------------------ */
-
-class System final : public Rml::SystemInterface {
-public:
-    double GetElapsedTime() override { return (double)SDL_GetTicksNS() / 1e9; }
-    bool LogMessage(Rml::Log::Type type, const Rml::String& message) override
-    {
-        if (type <= Rml::Log::LT_WARNING) std::fprintf(stderr, "[menus] %s\n", message.c_str());
-        return true;
-    }
-};
-
-/* Files come from the executable (assets.h). */
-class Files final : public Rml::FileInterface {
-public:
-    Rml::FileHandle Open(const Rml::String& path) override
-    {
-        std::string p = path;
-        for (char& c : p) if (c == '\\') c = '/';
-        while (p.rfind("./", 0) == 0) p.erase(0, 2);
-        for (const EmbeddedAsset* a = kAssets; a->path; a++)
-            if (p == a->path) return (Rml::FileHandle) new Open_{a, 0};
-        return 0;
-    }
-    void Close(Rml::FileHandle f) override { delete (Open_*)f; }
-    size_t Read(void* buffer, size_t size, Rml::FileHandle f) override
-    {
-        auto* o = (Open_*)f;
-        const size_t n = std::min(size, o->a->size - o->pos);
-        std::memcpy(buffer, o->a->data + o->pos, n);
-        o->pos += n;
-        return n;
-    }
-    bool Seek(Rml::FileHandle f, long offset, int origin) override
-    {
-        auto* o = (Open_*)f;
-        const long base = origin == SEEK_SET ? 0 : origin == SEEK_CUR ? (long)o->pos : (long)o->a->size;
-        const long to = base + offset;
-        if (to < 0 || to > (long)o->a->size) return false;
-        o->pos = (size_t)to;
-        return true;
-    }
-    size_t Tell(Rml::FileHandle f) override { return ((Open_*)f)->pos; }
-
-private:
-    struct Open_ { const EmbeddedAsset* a; size_t pos; };
-};
-
-const char* const kFonts[] = {
-    "fonts/AtkinsonHyperlegibleNext-Regular.ttf",
-    "fonts/AtkinsonHyperlegibleNext-SemiBold.ttf",
-    "fonts/AtkinsonHyperlegibleNext-Bold.ttf",
-    "fonts/ChakraPetch-Medium.ttf",
-    "fonts/ChakraPetch-SemiBold.ttf",
-};
-
-/* Which controller's labels the hints show. */
-enum class Input { Pad, Keys, Touch };
-enum class PadStyle { Xbox, PlayStation, Nintendo };
-
-PadStyle style_of(SDL_JoystickID id)
-{
-    switch (SDL_GetGamepadTypeForID(id)) {
-    case SDL_GAMEPAD_TYPE_PS3:
-    case SDL_GAMEPAD_TYPE_PS4:
-    case SDL_GAMEPAD_TYPE_PS5: return PadStyle::PlayStation;
-    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
-    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
-    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
-    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return PadStyle::Nintendo;
-    default: return PadStyle::Xbox;
-    }
-}
-
-}  // namespace
-
-/* ---- the menus while they own the GPU ----------------------------------- */
-
-struct Shell::Menus final : public Rml::EventListener {
-    System system;
-    Files files;
+struct Shell::Menus {
     VkHost host;
     VkRenderer renderer;
     Rml::Context* ctx = nullptr;
-    Rml::ElementDocument* doc = nullptr;
-    std::vector<Rml::Element*> items;   /* focusable, in order */
-    int focus = 0;
-    Input input = Input::Pad;
-    PadStyle pad = PadStyle::Xbox;
-    std::string picked;                 /* id of the activated item */
+    FocusList nav;
     bool rml_up = false;
 
-    /* held direction (D-pad, stick, arrow keys) and its repeat */
-    int held = 0;                       /* -1 up, +1 down, 0 none */
+    /* held direction (D-pad, stick) and its repeat */
+    int held = 0;
     Uint64 repeat_at = 0;
     int stick = 0;
-
-    void ProcessEvent(Rml::Event& ev) override
-    {
-        Rml::Element* e = ev.GetTargetElement();
-        while (e && !e->IsClassSet("f")) e = e->GetParentNode();
-        if (!e) return;
-        for (int i = 0; i < (int)items.size(); i++)
-            if (items[i] == e) {
-                if (ev.GetId() == Rml::EventId::Mouseover) set_focus(i);
-                else if (ev.GetId() == Rml::EventId::Click) { set_focus(i); activate(); }
-            }
-    }
-
-    void set_focus(int i)
-    {
-        if (items.empty()) return;
-        focus = std::max(0, std::min((int)items.size() - 1, i));
-        for (int k = 0; k < (int)items.size(); k++) items[k]->SetClass("on", k == focus);
-    }
-    void activate()
-    {
-        if (!items.empty()) picked = items[focus]->GetId();
-    }
-    void set_input(Input in)
-    {
-        if (in == input) return;
-        input = in;
-        refresh_hints();
-    }
-    void refresh_hints()
-    {
-        if (!doc) return;
-        doc->SetClass("touch", input == Input::Touch);
-        Rml::Element* g = doc->GetElementById("glyph-confirm");
-        if (!g) return;
-        const char* text = input == Input::Keys ? "Enter"
-                         : pad == PadStyle::PlayStation ? "&#215;"   /* the Cross button */
-                         : pad == PadStyle::Nintendo ? "B"
-                         : "A";
-        g->SetInnerRML(text);
-        g->SetClass("key", input == Input::Keys);
-    }
 
     void resize(SDL_Window* w)
     {
@@ -206,6 +79,41 @@ bool Shell::open(const std::string& title, std::string* error)
     return true;
 }
 
+std::vector<std::string> menu_script_steps(const char* env)
+{
+    std::vector<std::string> out;
+    const char* s = getenv(env);
+    if (!s || !*s) return out;
+    std::string all = s, step;
+    for (size_t i = 0; i <= all.size(); i++) {
+        if (i == all.size() || all[i] == ',') { if (!step.empty()) out.push_back(step); step.clear(); }
+        else step += all[i];
+    }
+    return out;
+}
+
+void push_script_input(const std::string& st)
+{
+    SDL_Event ev{};
+    if (st.rfind("pad-", 0) == 0) {
+        const SDL_GamepadButton b = st == "pad-up" ? SDL_GAMEPAD_BUTTON_DPAD_UP : st == "pad-down" ? SDL_GAMEPAD_BUTTON_DPAD_DOWN
+                                  : st == "pad-b" ? SDL_GAMEPAD_BUTTON_EAST : st == "pad-select" ? SDL_GAMEPAD_BUTTON_BACK
+                                  : st == "pad-start" ? SDL_GAMEPAD_BUTTON_START : SDL_GAMEPAD_BUTTON_SOUTH;
+        ev.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        ev.gbutton.button = (Uint8)b;
+        ev.gbutton.down = true;
+        SDL_PushEvent(&ev);
+        ev.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        ev.gbutton.down = false;
+        SDL_PushEvent(&ev);
+        return;
+    }
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.down = true;
+    ev.key.key = st == "up" ? SDLK_UP : st == "down" ? SDLK_DOWN : st == "esc" ? SDLK_ESCAPE : SDLK_RETURN;
+    SDL_PushEvent(&ev);
+}
+
 LauncherChoice Shell::run_launcher(const LauncherInfo& info)
 {
     if (!menus_) {
@@ -230,12 +138,8 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
             release_gpu();
             return LauncherChoice::Play;
         }
-        Rml::SetSystemInterface(&m.system);
-        Rml::SetFileInterface(&m.files);
-        Rml::SetRenderInterface(&m.renderer);
-        Rml::Initialise();
+        rml_start(&m.renderer);
         m.rml_up = true;
-        for (const char* f : kFonts) Rml::LoadFontFace(f);
         int pw = 1280, ph = 720;
         SDL_GetWindowSizeInPixels(window_, &pw, &ph);
         m.ctx = Rml::CreateContext("menus", {pw, ph});
@@ -243,97 +147,63 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
     }
     Menus& m = *menus_;
 
-    m.doc = m.ctx->LoadDocument("screens/launcher.rml");
-    if (!m.doc) {
+    Rml::ElementDocument* doc = m.ctx->LoadDocument("screens/launcher.rml");
+    if (!doc) {
         std::fprintf(stderr, "[menus] the launcher document did not load: starting the game\n");
         return LauncherChoice::Play;
     }
-    if (Rml::Element* e = m.doc->GetElementById("game-line")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.game_line));
-    if (Rml::Element* e = m.doc->GetElementById("version")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.version));
-    m.doc->AddEventListener(Rml::EventId::Mouseover, &m);
-    m.doc->AddEventListener(Rml::EventId::Click, &m);
-    m.items.clear();
-    Rml::ElementList found;
-    m.doc->QuerySelectorAll(found, ".f");
-    for (Rml::Element* e : found)
-        m.items.push_back(e);
-    m.doc->Show();
-    m.set_focus(0);
-    m.refresh_hints();
-    m.picked.clear();
+    if (Rml::Element* e = doc->GetElementById("game-line")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.game_line));
+    if (Rml::Element* e = doc->GetElementById("version")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.version));
+    doc->Show();
+    m.nav.attach(doc);
 
     /* Every open gamepad reports events (and its kind, for the labels). */
     {
         int n = 0;
         if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
             for (int i = 0; i < n; i++) SDL_OpenGamepad(ids[i]);
-            if (n > 0) m.pad = style_of(ids[0]);
+            if (n > 0) m.nav.pad = pad_style_of(ids[0]);
             SDL_free(ids);
         }
-        m.refresh_hints();
+        m.nav.refresh_hints();
     }
-
-    const float density = SDL_GetWindowPixelDensity(window_);
-    LauncherChoice choice = LauncherChoice::Quit;
-    unsigned frames = 0;
-    bool done = false;
-    auto move = [&](int d) { m.set_focus(m.focus + d); };
 
     /* HDFURY_MENUS_SCRIPT (developer aid, for tests with no one at the
      * screen): comma-separated steps, one every 30 frames, pushed as real
      * input events -- up, down, enter, esc (keys); pad-up, pad-down, pad-a,
      * pad-b (controller); shot=<file.ppm> (a capture of the frame). */
-    std::vector<std::string> script;
-    if (const char* s = getenv("HDFURY_MENUS_SCRIPT"); s && *s) {
-        std::string all = s, step;
-        for (size_t i = 0; i <= all.size(); i++) {
-            if (i == all.size() || all[i] == ',') { if (!step.empty()) script.push_back(step); step.clear(); }
-            else step += all[i];
-        }
-    }
+    const std::vector<std::string> script = menu_script_steps("HDFURY_MENUS_SCRIPT");
     size_t script_at = 0;
-    auto run_step = [&](const std::string& st) {
-        std::fprintf(stderr, "[menus] script: %s\n", st.c_str());
-        if (st.rfind("shot=", 0) == 0) { m.host.save_next_frame(st.substr(5)); return; }
-        SDL_Event ev{};
-        if (st.rfind("pad-", 0) == 0) {
-            const SDL_GamepadButton b = st == "pad-up" ? SDL_GAMEPAD_BUTTON_DPAD_UP : st == "pad-down" ? SDL_GAMEPAD_BUTTON_DPAD_DOWN
-                                      : st == "pad-b" ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
-            ev.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-            ev.gbutton.button = (Uint8)b;
-            ev.gbutton.down = true;
-            SDL_PushEvent(&ev);
-            ev.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
-            ev.gbutton.down = false;
-            SDL_PushEvent(&ev);
-            return;
-        }
-        ev.type = SDL_EVENT_KEY_DOWN;
-        ev.key.down = true;
-        ev.key.key = st == "up" ? SDLK_UP : st == "down" ? SDLK_DOWN : st == "esc" ? SDLK_ESCAPE : SDLK_RETURN;
-        SDL_PushEvent(&ev);
-    };
 
+    const float density = SDL_GetWindowPixelDensity(window_);
+    LauncherChoice choice = LauncherChoice::Quit;
+    unsigned frames = 0;
+    bool done = false;
     while (!done) {
-        if (script_at < script.size() && frames >= 30 * (script_at + 1)) run_step(script[script_at++]);
+        if (script_at < script.size() && frames >= 30 * (script_at + 1)) {
+            const std::string& st = script[script_at++];
+            std::fprintf(stderr, "[menus] script: %s\n", st.c_str());
+            if (st.rfind("shot=", 0) == 0) m.host.save_next_frame(st.substr(5));
+            else push_script_input(st);
+        }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             switch (e.type) {
             case SDL_EVENT_QUIT:
-            case SDL_EVENT_WINDOW_CLOSE_REQUESTED: m.picked = "quit"; break;
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED: m.nav.picked = "quit"; break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: m.resize(window_); break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 SDL_OpenGamepad(e.gdevice.which);
-                m.pad = style_of(e.gdevice.which);
-                m.refresh_hints();
+                m.nav.pad = pad_style_of(e.gdevice.which);
+                m.nav.refresh_hints();
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-                m.pad = style_of(e.gbutton.which);
-                m.set_input(Input::Pad);
-                m.refresh_hints();
-                if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP) { move(-1); m.held = -1; m.repeat_at = SDL_GetTicks() + 380; }
-                else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) { move(1); m.held = 1; m.repeat_at = SDL_GetTicks() + 380; }
-                else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) m.activate();
+                m.nav.pad = pad_style_of(e.gbutton.which);
+                m.nav.set_input(Input::Pad);
+                m.nav.refresh_hints();
+                if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP) { m.nav.move(-1); m.held = -1; m.repeat_at = SDL_GetTicks() + 380; }
+                else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) { m.nav.move(1); m.held = 1; m.repeat_at = SDL_GetTicks() + 380; }
+                else if (e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) m.nav.activate();
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_UP:
                 if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP || e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) m.held = 0;
@@ -343,27 +213,27 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
                     const int d = e.gaxis.value < -20000 ? -1 : e.gaxis.value > 20000 ? 1 : 0;
                     if (d != m.stick) {
                         m.stick = d;
-                        if (d) { m.set_input(Input::Pad); move(d); m.held = d; m.repeat_at = SDL_GetTicks() + 380; }
+                        if (d) { m.nav.set_input(Input::Pad); m.nav.move(d); m.held = d; m.repeat_at = SDL_GetTicks() + 380; }
                         else m.held = 0;
                     }
                 }
                 break;
             case SDL_EVENT_KEY_DOWN:
-                m.set_input(Input::Keys);
-                if (e.key.key == SDLK_UP) move(-1);
-                else if (e.key.key == SDLK_DOWN) move(1);
-                else if (!e.key.repeat && (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER || e.key.key == SDLK_SPACE)) m.activate();
+                m.nav.set_input(Input::Keys);
+                if (e.key.key == SDLK_UP) m.nav.move(-1);
+                else if (e.key.key == SDLK_DOWN) m.nav.move(1);
                 else if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                     const bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
                     SDL_SetWindowFullscreen(window_, !full);
-                }
+                } else if (!e.key.repeat && (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER || e.key.key == SDLK_SPACE))
+                    m.nav.activate();
                 break;
             case SDL_EVENT_MOUSE_MOTION:
-                if (e.motion.which != SDL_TOUCH_MOUSEID) m.set_input(Input::Keys);
+                if (e.motion.which != SDL_TOUCH_MOUSEID) m.nav.set_input(Input::Keys);
                 m.ctx->ProcessMouseMove((int)std::lround(e.motion.x * density), (int)std::lround(e.motion.y * density), 0);
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                m.set_input(e.button.which == SDL_TOUCH_MOUSEID ? Input::Touch : Input::Keys);
+                m.nav.set_input(e.button.which == SDL_TOUCH_MOUSEID ? Input::Touch : Input::Keys);
                 m.ctx->ProcessMouseMove((int)std::lround(e.button.x * density), (int)std::lround(e.button.y * density), 0);
                 if (e.button.button == SDL_BUTTON_LEFT) m.ctx->ProcessMouseButtonDown(0, 0);
                 break;
@@ -373,10 +243,10 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
             default: break;
             }
         }
-        if (m.held && SDL_GetTicks() >= m.repeat_at) { move(m.held); m.repeat_at = SDL_GetTicks() + 90; }
+        if (m.held && SDL_GetTicks() >= m.repeat_at) { m.nav.move(m.held); m.repeat_at = SDL_GetTicks() + 90; }
 
-        if (!m.picked.empty()) {
-            choice = m.picked == "play" ? LauncherChoice::Play : LauncherChoice::Quit;
+        if (!m.nav.picked.empty()) {
+            choice = m.nav.picked == "play" ? LauncherChoice::Play : LauncherChoice::Quit;
             done = true;
         }
 
@@ -395,11 +265,8 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
         ++frames;
         if (const char* shot = getenv("HDFURY_MENUS_SHOT"); shot && *shot && frames % 120 == 60) m.host.save_next_frame(shot);
     }
-    m.doc->RemoveEventListener(Rml::EventId::Mouseover, &m);
-    m.doc->RemoveEventListener(Rml::EventId::Click, &m);
-    m.doc->Close();
-    m.doc = nullptr;
-    m.items.clear();
+    m.nav.detach();
+    doc->Close();
     return choice;
 }
 
@@ -409,7 +276,7 @@ void Shell::release_gpu()
     Menus& m = *menus_;
     if (m.rml_up) {
         if (m.host.device) m.host.vk.vkDeviceWaitIdle(m.host.device);
-        Rml::Shutdown();   /* releases its textures and geometry through the renderer */
+        rml_stop();   /* releases its textures and geometry through the renderer */
         m.rml_up = false;
     }
     m.renderer.shutdown();

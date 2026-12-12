@@ -29,6 +29,8 @@ add_custom_command(
 
 add_library(hdfury_ui STATIC
     src/shell.cpp
+    src/game_menu.cpp
+    src/rml_host.cpp
     src/vk.cpp
     src/vk_host.cpp
     src/render_vk.cpp
@@ -41,6 +43,8 @@ target_include_directories(hdfury_ui PUBLIC include PRIVATE src "${_gen}")
 if(PS3RECOMP_VULKAN_INCLUDE_DIR)
     target_include_directories(hdfury_ui SYSTEM PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
 endif()
+# rsx_vk_overlay.h: the runtime's hook for drawing over the game (patch 0053).
+target_include_directories(hdfury_ui PRIVATE "${PS3RECOMP_DIR}/libs/video")
 target_link_libraries(hdfury_ui PUBLIC SDL3::SDL3-static rmlui)
 target_compile_features(hdfury_ui PUBLIC cxx_std_20)
 if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")

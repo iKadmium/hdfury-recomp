@@ -8,6 +8,7 @@
 #pragma once
 #include <RmlUi/Core/RenderInterface.h>
 
+#include <functional>
 #include <vector>
 
 #include "vk.h"
@@ -18,7 +19,9 @@ struct RenderTarget {
     const VkFns* vk = nullptr;
     VkPhysicalDeviceMemoryProperties mem_props{};
     VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;   /* for texture uploads */
+    VkQueue queue = VK_NULL_HANDLE;   /* for texture uploads, when submit is not set */
+    /* Texture uploads go through this when set (the game's queue has a lock). */
+    std::function<VkResult(const VkSubmitInfo&, VkFence)> submit;
     uint32_t queue_family = 0;
     VkRenderPass render_pass = VK_NULL_HANDLE;
     uint32_t frames_in_flight = 2;
