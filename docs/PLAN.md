@@ -1089,9 +1089,9 @@ to **02.51**) into native executables, built on
      shared keys), and reading the disc straight from the ISO at run time
      instead of extracting it (2.2 GB less on a phone).
    - Done: saves and trophies in their own folder (README, "Saves"; game/
-     data_paths.cpp; patch 0051 adds \$PS3_SAVEDATA_DIR, the save
+     data_paths.cpp; patch 0051 adds $PS3_SAVEDATA_DIR, the save
      directories straight in it): Windows Saved Games\hdfury-recomp, Linux
-     ~/.local/share/hdfury-recomp/saves, \$HDFURY_SAVES to override; the old
+     ~/.local/share/hdfury-recomp/saves, $HDFURY_SAVES to override; the old
      working-directory saves copied in once. Tested on Windows and the Odin
      (the autosave found and loaded from the new place).
    - Android saves (decided 2026-12-12, option 1): the player picks a save
