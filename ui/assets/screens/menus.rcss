@@ -109,3 +109,88 @@ body.overlay { background-color: #0b101799; flex-direction: row; }
 }
 .panel .menu { width: 448dp; }
 .panel .hints { padding-right: 56dp; }
+
+/* Settings: tabs, rows, the description of the focused row */
+body.settings.in-game { background-color: #0b1017f2; }
+.tabs {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin: 6dp 0 18dp 0;
+    border-bottom: 2dp #223042;
+}
+.tablist { display: flex; flex-direction: row; }
+.tab {
+    display: block;
+    font-family: "Chakra Petch";
+    font-weight: 600;
+    font-size: 24dp;
+    letter-spacing: 1.4dp;
+    padding: 10dp 18dp 12dp 18dp;
+    color: #a3b0c2;
+    border-bottom: 4dp transparent;
+}
+.tab.sel { color: #e9eef5; border-bottom-color: #f4b740; }
+.tabs .glyph { margin: 0 10dp; }
+.glyph.sh { border-radius: 8dp; padding: 0 9dp; }
+.split { flex: 1 1 auto; display: flex; flex-direction: row; }
+.rows { flex: 1 1 auto; display: flex; flex-direction: column; margin-right: 36dp; }
+.row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 64dp;
+    margin-bottom: 4dp;
+    padding: 0 20dp;
+    border-radius: 10dp;
+    transition: background-color color 0.14s cubic-out;
+}
+.row .lab { flex: 1 1 auto; font-weight: 600; }
+.row .val { display: flex; flex-direction: row; align-items: center; }
+.arrow { display: block; width: 30dp; text-align: center; font-size: 30dp; opacity: 0; }
+.row.on .arrow { opacity: 1; }
+body.touch .arrow { opacity: 1; }
+.vtext { display: block; min-width: 170dp; text-align: center; }
+.bar { display: block; width: 170dp; height: 10dp; border-radius: 5dp; background-color: #223042; }
+.fill { display: block; height: 10dp; border-radius: 5dp; background-color: #f4b740; }
+.row.on .bar { background-color: #1b130240; }
+.row.on .fill { background-color: #1b1302; }
+.num { display: block; width: 52dp; text-align: right; }
+.info { display: block; max-width: 420dp; color: #a3b0c2; font-size: 20dp; overflow: hidden; white-space: nowrap; }
+.row.on .info { color: #1b1302; }
+.go { display: block; font-size: 30dp; }
+.desc {
+    width: 360dp;
+    padding: 24dp;
+    border-radius: 12dp;
+    background-color: #131b26;
+    align-self: flex-start;
+}
+.desc-title { font-weight: 600; margin-bottom: 10dp; }
+.desc-text { color: #a3b0c2; font-size: 20dp; line-height: 1.45; }
+.desc-tag { margin-top: 12dp; color: #f4b740; font-size: 18dp; font-weight: 600; }
+
+/* the timed "Keep this display mode?" */
+.scrim { display: none; position: absolute; left: 0; top: 0; width: 100%; height: 100%; background-color: #03060ab8; }
+body.confirming .scrim { display: flex; align-items: center; justify-content: center; }
+.sheet { width: 640dp; padding: 28dp 30dp; border-radius: 14dp; background-color: #131b26; }
+.sheet-title { font-family: "Chakra Petch"; font-weight: 600; font-size: 30dp; margin-bottom: 8dp; }
+.sheet-text { color: #a3b0c2; font-size: 22dp; margin-bottom: 18dp; }
+.count { color: #f4b740; }
+.btnrow { display: flex; flex-direction: row; }
+.btn {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 60dp;
+    padding: 0 26dp;
+    margin-right: 16dp;
+    border-radius: 10dp;
+    background-color: #223042;
+    font-weight: 600;
+}
+
+/* Wide screens (16:10 tablets to ultrawide windows): the Settings columns
+ * keep a maximum width and centre (docs/MENUS.md, "Layout units"). */
+body.settings .content { box-sizing: border-box; width: 100%; max-width: 1352dp; margin: 0 auto; }
+body.settings .hints { box-sizing: border-box; width: 100%; max-width: 1352dp; margin: 0 auto; }

@@ -1,0 +1,35 @@
+<rml>
+<head>
+    <title>Settings</title>
+    <link type="text/rcss" href="menus.rcss"/>
+</head>
+<body class="settings">
+    <div class="content">
+        <div class="eyebrow">SETTINGS</div>
+        <div class="tabs"><span class="glyph sh" id="glyph-lb">LB</span><div class="tablist" id="tablist"></div><span class="glyph sh" id="glyph-rb">RB</span></div>
+        <div class="split">
+            <div class="rows" id="rows"></div>
+            <div class="desc">
+                <div class="desc-title" id="desc-title"></div>
+                <div class="desc-text" id="desc-text"></div>
+                <div class="desc-tag" id="desc-tag"></div>
+            </div>
+        </div>
+    </div>
+    <div class="hints">
+        <span class="left"></span>
+        <div class="hint"><span class="glyph" id="glyph-back">B</span><span>Back</span></div>
+        <div class="hint"><span class="glyph" id="glyph-confirm">A</span><span>Change</span></div>
+    </div>
+    <div class="scrim" id="confirm">
+        <div class="sheet">
+            <div class="sheet-title">Keep this display mode?</div>
+            <div class="sheet-text">Switching back in <span class="count" id="confirm-left">10</span> s.</div>
+            <div class="btnrow">
+                <div class="btn" id="confirm-keep"><span class="glyph" id="glyph-confirm2">A</span><span>Keep</span></div>
+                <div class="btn" id="confirm-revert"><span class="glyph" id="glyph-back2">B</span><span>Switch back</span></div>
+            </div>
+        </div>
+    </div>
+</body>
+</rml>

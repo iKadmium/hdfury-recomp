@@ -85,6 +85,20 @@ no menus). The design and plans: [docs/MENUS.md](docs/MENUS.md).
 On handhelds whose controls go through InputPlumber (the Odin on Armada
 OS), the controller is found with or without Steam running.
 
+
+### Settings
+
+Settings (in the launcher, and from the Select menu in the game): Display
+(resolution, display mode with a 10 s "Keep this display mode?", edge
+smoothing), Controls (vibration, button prompts, swap confirm and back),
+Audio (volume), Saves (the save folder) and General (skip intro, start in
+the launcher or the game). They are saved as they change, in `settings.ini`:
+`%APPDATA%\hdfury-recomp` on Windows, `$XDG_CONFIG_HOME/hdfury-recomp`
+(default `~/.config/hdfury-recomp`) elsewhere; `HDFURY_CONFIG_DIR` picks
+another folder. A file that cannot be read is set aside as
+`settings.ini.bad` and the defaults used. Environment variables still win
+over the file (`HDFURY_RESOLUTION`, `HDFURY_AA`, `HDFURY_SKIP_INTRO`,
+`HDFURY_LAUNCHER`, `PS3RECOMP_FULLSCREEN`).
 ### Saves
 
 Saves and trophies live in their own folder, apart from the game data, so a

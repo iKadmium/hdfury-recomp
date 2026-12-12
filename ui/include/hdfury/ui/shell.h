@@ -18,6 +18,7 @@ namespace hdfury::ui {
 struct LauncherInfo {
     std::string game_line;   /* e.g. "Europe · 02.51" */
     std::string version;     /* e.g. "hdfury-recomp 0.1" */
+    std::string save_dir;    /* shown in Settings, Saves */
 };
 
 enum class LauncherChoice { Play, Quit };

@@ -12,6 +12,7 @@
 
 #include "render_vk.h"
 #include "rml_host.h"
+#include "settings_screen.h"
 #include "rsx_vk_overlay.h"
 #include "vk.h"
 
@@ -44,6 +45,9 @@ struct State {
     Rml::Context* ctx = nullptr;
     Rml::ElementDocument* doc = nullptr;
     FocusList nav;
+    InputMapper mapper;
+    SettingsScreen settings;
+    std::string save_dir;
     bool shown = false;
     int stick = 0;
 
@@ -175,62 +179,65 @@ VkFramebuffer framebuffer_for(State& s, const rsx_vk_overlay_frame& f)
     }
     return s.framebuffers[i];
 }
+/* Input from the main thread, applied on the drawing thread: Settings when
+ * open, else the pause menu. */
+void act(State& s, Action a)
+{
+    if (a == Action::None) return;
+    if (s.settings.is_open()) {
+        if (s.settings.action(a)) {
+            s.settings.close();
+            s.doc->Show();
+            s.nav.attach(s.doc);
+            s.nav.set_focus(1);   /* back on Settings */
+        }
+        return;
+    }
+    switch (a) {
+    case Action::Up: s.nav.move(-1); break;
+    case Action::Down: s.nav.move(1); break;
+    case Action::Confirm: s.nav.activate(); break;
+    case Action::Back:
+    case Action::Pause: s.choice = "resume"; break;
+    default: break;
+    }
+}
 
-/* Input from the main thread, applied on the drawing thread. */
 void apply_input(State& s)
 {
     while (!s.events.empty()) {
         const SDL_Event e = s.events.front();
         s.events.pop_front();
-        switch (e.type) {
-        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-            s.nav.pad = pad_style_of(e.gbutton.which);
-            s.nav.set_input(Input::Pad);
-            s.nav.refresh_hints();
-            switch (e.gbutton.button) {
-            case SDL_GAMEPAD_BUTTON_DPAD_UP: s.nav.move(-1); break;
-            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: s.nav.move(1); break;
-            case SDL_GAMEPAD_BUTTON_SOUTH: s.nav.activate(); break;
-            case SDL_GAMEPAD_BUTTON_EAST:
-            case SDL_GAMEPAD_BUTTON_BACK:
-            case SDL_GAMEPAD_BUTTON_START: s.nav.picked = "resume"; break;
-            default: break;
-            }
-            break;
-        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-            if (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
-                const int d = e.gaxis.value < -20000 ? -1 : e.gaxis.value > 20000 ? 1 : 0;
-                if (d != s.stick) {
-                    s.stick = d;
-                    if (d) { s.nav.set_input(Input::Pad); s.nav.move(d); }
-                }
-            }
-            break;
-        case SDL_EVENT_KEY_DOWN:
-            s.nav.set_input(Input::Keys);
-            if (e.key.key == SDLK_UP) s.nav.move(-1);
-            else if (e.key.key == SDLK_DOWN) s.nav.move(1);
-            else if (!e.key.repeat && (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER || e.key.key == SDLK_SPACE)) s.nav.activate();
-            else if (!e.key.repeat && (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_BACKSPACE)) s.nav.picked = "resume";
-            break;
-        case SDL_EVENT_MOUSE_MOTION:
-            if (e.motion.which != SDL_TOUCH_MOUSEID) s.nav.set_input(Input::Keys);
-            s.ctx->ProcessMouseMove((int)e.motion.x, (int)e.motion.y, 0);
-            break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            s.nav.set_input(e.button.which == SDL_TOUCH_MOUSEID ? Input::Touch : Input::Keys);
-            s.ctx->ProcessMouseMove((int)e.button.x, (int)e.button.y, 0);
-            if (e.button.button == SDL_BUTTON_LEFT) s.ctx->ProcessMouseButtonDown(0, 0);
-            break;
-        case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (e.button.button == SDL_BUTTON_LEFT) s.ctx->ProcessMouseButtonUp(0, 0);
-            break;
-        default: break;
-        }
+        FocusList& nav = s.settings.is_open() ? s.settings.nav : s.nav;
+        if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP)
+            InputMapper::mouse_to(s.ctx, e, 1.0f, nav);   /* the main thread scaled it already */
+        else
+            act(s, s.mapper.map(e, nav));
     }
-    if (!s.nav.picked.empty()) {
-        s.choice = s.nav.picked;
-        s.nav.picked.clear();
+    act(s, s.mapper.repeat());
+    s.settings.tick();
+    if (s.settings.is_open() || s.nav.picked.empty()) return;
+    const std::string picked = s.nav.picked;
+    s.nav.picked.clear();
+    if (picked == "settings") {
+        s.nav.detach();
+        s.doc->Hide();
+        SettingsContext sc;
+        sc.in_game = true;
+#ifdef SDL_PLATFORM_ANDROID
+        sc.desktop = false;
+#endif
+        sc.save_dir = s.save_dir;
+        if (s.settings.open(s.ctx, sc)) {
+            s.settings.nav.input = s.nav.input;
+            s.settings.nav.pad = s.nav.pad;
+            s.settings.nav.refresh_hints();
+        } else {
+            s.doc->Show();
+            s.nav.attach(s.doc);
+        }
+    } else {
+        s.choice = picked;   /* resume, quit */
     }
 }
 
@@ -312,7 +319,8 @@ int draw(const rsx_vk_overlay_frame* fp)
     s.frame++;
     if (s.shot_buf && s.frame - s.shot_frame >= kSlots) shot_write(s);
     if (!s.open.load()) {
-        if (s.shown) { s.doc->Hide(); s.shown = false; }
+        if (s.settings.is_open()) s.settings.close();
+        if (s.shown) { s.nav.detach(); s.doc->Hide(); s.shown = false; }
         return 0;
     }
     if (s.failed) return 0;
@@ -394,4 +402,13 @@ void GameMenu::save_next_frame(const std::string& path)
     s.shot_path = path;
 }
 
+}  // namespace hdfury::ui
+
+namespace hdfury::ui {
+void GameMenu::set_save_dir(const std::string& dir)
+{
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.save_dir = dir;
+}
 }  // namespace hdfury::ui
