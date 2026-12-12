@@ -338,6 +338,243 @@ fps; RSX work p50 8.8 / 8.6 / 8.8 / 8.7 ms (no change); GPU ~331 / 275 / 270 /
 a second: command parsing 210, world and shadow draws 157, the engine's part
 of these draws 70, recording them 32, the rest 30.
 
+## The command stream (2026-12-12)
+
+With every draw native, the RSX thread's largest cost is reading the PS3
+command stream: ~3.5 ms a frame on the Odin. `HDFURY_MCOUNT=1` counts it.
+A race at 1080p, per frame:
+
+| kind | words | already held that value |
+|---|---|---|
+| vertex constants | 36,000 | 81% |
+| vertex program upload | 32,000 | 44% |
+| vertex arrays | 20,000 | |
+| render state | 18,000 | 77% (with the arrays and textures) |
+| textures | 14,000 | |
+| draws | 11,000 | |
+| total | 134,000 | |
+
+Most of it is written, per draw, by a few of the game's functions: the
+native RCS interpreter (live_rcs.cpp) is a small state machine that calls
+back into the game for each draw: material state (0x3A5F58, setup 0x3A74C8),
+the parameter binder (0x5914E8, through the constant writers 0x460F88 and
+0x460E34), the vertex program loader (0x45ED7C) and the Edge builder. They
+emit a material's whole state every time, and the walker reads it all back
+(~26 ns a word).
+
+The plan, in order:
+
+1. Measure by producer: words and redundancy per producing function, and how
+   much of the redundancy is within one command segment (an RCS stream's
+   segment is built apart from the others and run later, so only what a
+   segment itself wrote before can be known to hold when it runs).
+2. Write less (owned producers, a step towards 3): skip what the same
+   segment already wrote: a program already loaded at that slot, constants
+   and registers with the same value, an unchanged material state. A check
+   mode puts every skipped write in the stream as a marked NOP, and the
+   walker confirms the register already held it when it got there.
+   Expected: most of the 134,000 words, on both the walker and the game
+   thread that writes them.
+3. Native submission (the goal): the native renderer takes a draw's state
+   from the game's data (the material record: programs, textures,
+   parameters, render state; clean RE from the lifted code) instead of from
+   registers the walker rebuilt, and RCS draws go to it as records with no
+   commands. The walker keeps whatever is left.
+4. A frame as a list of draw records can be drawn on a thread of its own and
+   at a rate of its own: the way to 120 Hz with interpolation.
+
+Not planned: speeding up the walker's per-word path. It would help, but it is
+the part steps 2 and 3 remove.
+
+### Where an RCS draw's state comes from (notes from the lifted code)
+
+Step 3 needs a draw's state from the game's data rather than from the
+registers the walker rebuilt. Read from the disassembly (clean RE: these are
+notes on what the code reads, not a translation of it). Rc is the render
+context the RCS interpreter keeps (live_rcs.cpp), flags its dirty word at
+Rc+4.
+
+- **Material**: op 0x13 sets the material table (Rc+0xC4) and op 0x1B its
+  index (Rc+0xCC); the material is `table[index]`. Ops 0x11/0x12 set a pass
+  key pair (Rc+0xD0, Rc+0xD4).
+- **Technique** (0x3A73F8): the material's technique list (material+0xC: a
+  count, then 64-byte techniques) searched for the one whose key pair matches
+  the pass; its index is kept in Rc+0xE0 (and Rc+0xE4 caches the last hit).
+- **Material state** (op 0x1C, 0x3A5F58 then 0x3A74C8), for technique T:
+  - T+0x20 an effect id; when it differs from the last one (Rc+0xEC), the
+    effect record E = T+0x10 is loaded: its vertex program record at
+    E + u16(E+0x16) (program and default constants), and its vertex inputs
+    (count u16(E+0xA), pairs (attribute id, slot) at E + u16(E+0x10)) into
+    Rc+0xF0..0x12C; inputs no longer used are disabled.
+  - The parameter binder (0x5914E8), over T's binding list (T+0x28, count
+    T+8): each binding is two u16. The first picks the table, the per-draw
+    matrix palette (top bits 11, Rc+0xD8) or the material's parameters
+    (material+0x34), and an index into it; entries are 32 bytes, a data
+    pointer at +0x18 and a count (or a texture object) at +0x1C. The second
+    is either a texture unit (top bit set: the texture object is loaded on
+    it) or a vertex constant register (the entry's count of vec4s, by
+    writers specialised for 1 and 4).
+  - The fragment program: T+0x14's record, as it is (0x591A70 patches its
+    constants in place), or, when Rc+4 bit 0x800, a copy in a ring with the
+    material's constants patched in (0x3B1BB8, 0x591738); set by 0x460D38.
+- **Render state** (op 0x1D, 0x3A5EE8 then 0x3A7D30): a record with a flag
+  word at +0x10 (depth test and write, blend on, alpha test, and more) and
+  fields: blend factors u16 at +0x14/+0x16, alpha function +0x18 and
+  reference +0x1C (a float, times 255).
+- **Palette**: ops 0x16/0x17/0x15 set entry a's data pointer and count
+  (palette + 32a + 24/28): the per-draw matrices.
+- **Draw**: op 0x30, the Edge builder (0x3A6880, already native).
+
+- **What they set**, register by register (native_resolve.cpp has the
+  rules): the vertex program record also carries its input and output masks
+  (0x1FF0/0x1FF4), 0x1EF8 and its own constants (loaded only when the effect
+  changes); the fragment program header its shader control word (0x1D60) and
+  two masks that make the texture-coordinate controls (0x0B40..); the render
+  state record, with the render context's flags, sets depth test and write,
+  blend, alpha test, factors, function and reference, colour masks
+  (0x324/0x370) and 0x1D7C, with a masked case where the context turns a
+  material's blending and alpha test off.
+
+Checked two ways (HDFURY_RESOLVE): **verify**, every register, constant and
+program word the resolver says a draw sets against the walker at that draw;
+**mirror**, the walker's whole state at a stream's start (a marker) plus the
+resolved state, against the walker's whole state at every draw. In a 60 s
+race, 1.23 M draws: in every stream whose draws all have records, no
+difference at any draw. The differences left (917 draws) all follow one of the
+321 draws the Edge builder gives no record (0.03%): those streams would keep
+their commands. So the stream's commands carry nothing a draw reads that the
+game's data does not say.
+
+**Using it** (HDFURY_RESOLVE=native): the game's code for 0x1C and
+0x1D still runs, for its own bookkeeping, but writes into a scratch buffer;
+a marker at each 0x30, before the Edge builder's words, gives the walker the
+resolved state (only values that differ from what it holds). The picture is
+the game's; no GPU errors. Two things are still taken from the game's output
+until they are native: the fragment program's address (a fresh copy a draw,
+the material's constants patched in) and the vertex inputs it disables. The
+marker has to come before the Edge builder's array setup: injected at the
+record's marker (after it), the disables overwrote the builder's slots and
+the track lost its detail layers.
+
+Not a win in this form. Per RCS draw (laptop): the game's calls cost 3.6 us
+(material) + 0.5 us (render state) on the PPU; resolving costs 0.9 us and
+reading the redirected output 0.8 us, both on top while the game's calls
+still run; the walker takes 55 words (8 registers, 2 constants, 0.43
+programs) instead of 174, but injecting costs 1.7 us, about what parsing the
+difference did. A-B-B-A (clocks 167/155/147/147%): 55.1 / 50.3 / 50.0 /
+51.9 fps. The gain is in replacing the game's calls: their side effects on
+the render context (technique, effect, inputs, flags), the vertex input
+disables and the fragment program's constants, native; and native draws
+reading the resolved state directly instead of through the walker.
+
+**The calls, native** (HDFURY_RESOLVE=native; HDFURY_RESOLVE_CALLS=game
+keeps the game's, =check runs both and compares). What 0x1C does besides
+writing commands, from the lifted code:
+- the dirty mask: 15 when the pass key changed (Rc+4 0x10000; the technique
+  is then reselected), else 3 for 0x40000 and 0xC for 0x180000; the flags
+  cleared with 0xFFE2FFFF after;
+- technique selection (0x3A73F8): the technique whose key words (+0, +4) sum
+  as the pass's two do, the last hit (Rc+0xE4) tried first; its index into
+  Rc+0xE0;
+- a new effect (T+0x20 not Rc+0xEC): Rc+0xF0.. cleared, each (attribute,
+  slot) pair of the effect stored at Rc+0xF0 + 4 slot, every other slot of 16
+  disabled (0x1740 + 4 slot = 2), Rc+0xEC the effect, Rc+0x130 the count;
+- the fragment program (mask 4, Rc+4 0x800): its code (size at header +0,
+  64-aligned) copied into a bump ring (descriptor at Rc+0xE8, first word the
+  next free address) and patched: each fragment constant binding has a
+  12-byte descriptor (F + u16(F+0x12)) whose +0xA locates a patch id per
+  vec4 (0xFFFF none); an id's slot list (header + u32(header + 24 + 4 id):
+  a count, then instruction indices) takes the vec4, each word's halves
+  swapped; 0x8E4 the copy's offset from local memory | 1;
+- texture bindings whose entry has +4 bit 0: the entry's sampler word (+0xC)
+  folded into the texture object: wrap S/T/R its 3-bit fields + 1, max
+  anisotropy bits 9..11 (and an on flag, address bit 5), gamma bits 13..16
+  (kept 0 for format 0x1A with the default remap and no signed channels).
+
+0x1D only clears its dirty bit (0x20000) once the state is written.
+
+Checked (=check, 410 k calls of a race): render context, every fragment
+program copy (byte for byte), texture object words, input disables: no
+difference. Per draw on the PPU: 0.6 us + 0.02 us native against the
+game's 3.6 + 0.5, plus 0.85 us resolving: about 2.6 us less. Laptop A-B-B-A
+(clocks 178/175/167/157%: 57.7 / 57.0 / 55.6 / 52.8 fps): no change in frame
+rate beyond the clock's, and none in the walker's time -- injecting (1.5 us,
+55 words a draw) costs what parsing the game's 174 did. That part goes when
+native draws read the resolved state themselves instead of the walker's.
+
+On the Odin it is a win already. A-B-B-A, headless, clocks the same
+(2227/2246 MHz) in all four: 59.3 / 59.3 / 59.4 / 58.5 fps (vsync-held),
+RSX work per frame p50 8.75 / 7.92 / 7.79 / 8.89 ms: about 1 ms a frame
+less, and fewer late frames (11 / 11 / 7 / 15). Parsing the game's words
+costs the ARM walker more than injecting does.
+
+Where injecting's 1.6 us a draw goes (laptop): vertex program 0.36 us,
+constants 0.52, registers 0.69. Most of it is comparing, not writing: per
+draw it compares 45 program words, 9 constants and 61 registers with the
+walker's to write 8 registers, 2 constants and 0.43 programs.
+
+Native is now the default (with the native renderer; HDFURY_RESOLVE=0
+keeps the game's commands).
+
+**Towards the end state** (the walker no longer sees an RCS draw's state):
+A. a native RCS state (native_resolve.cpp, hdfury_rcs_state): the walker's
+   register file, transform program and constants taken at the stream's
+   start marker, each draw's resolved state written straight in. Checked
+   (HDFURY_RESOLVE_STATE=check) against the walker at every draw: 609 k
+   draws in a race, all equal (outside the draw's own geometry registers);
+   the streams with record-less draws too, since the resolver's marker does
+   not depend on a record. Cost: 0.33 us a stream (28 k streams, 15 draws
+   each) and 0.14 us a draw.
+B. native draws read their render state (and stencil reference, depth
+   bounds, blend colour), texture units, vertex program identity and both
+   constant blocks from it instead of the walker (native_render.cpp st();
+   patch 0047 gives the engine's constant and sampler helpers a state to
+   read). The geometry stays the walker's (the Edge builder's words set it).
+   Rebuilds follow the state's own change counters rather than the walker's
+   method flags. HDFURY_NATIVE_STATE=check computes each from both: 597 k
+   draws, no difference in any; pictures right, no GPU errors; =0 reads the
+   walker's. Injection still on, so no saving yet.
+C. lazy (HDFURY_RESOLVE_LAZY, on; =0 gives every draw its state as
+   before): a draw's resolved state goes only into the native state; the
+   walker is given what the stream changed (the differing values) at the
+   stream's last draw (an 'L' marker in place of 'R'), and on demand before
+   it reads it itself: a native draw declining (it then returns -1 and the
+   engine decodes the draw again, patch 0048), a draw not offered to the
+   hook, a pipeline's first translation, render-target texture units. The
+   engine's "written" marks follow the render state drawn (patch 0048).
+   Per stream ~2.9 hand-overs, each ~14 registers, 3.7 constants, 15
+   program instructions. Checked at every draw where the walker was just
+   given the state: equal; pictures right, no GPU errors.
+   Walker cost per draw: laptop 1.6 + 0.17 us -> 0.11 + 0.83 (writing the
+   resolved state in now pays for reading the PPU thread's records first);
+   Odin 1.45 + 0.32 -> 0.25 + 0.67: about 0.85 us a draw less, ~0.2 ms a
+   frame. Odin A-B-B-A (lazy / per draw / per draw / lazy, same clocks):
+   RSX work p50 8.17 / 7.63 / 8.10 / 8.10 ms: within the runs' spread.
+D. jobs as records with no commands (HDFURY_NATIVE_RECORDS, on with
+   HDFURY_NATIVE=world; =0 every job's commands; =fallback every job through
+   them, a diagnostic). The Edge builder writes, per job, a 'D' marker, a
+   JUMP over the job's commands, then the commands as before (array
+   offsets, 'N' marker, the draw). At the marker the native renderer draws
+   the job in the walker's current state (patch 0049:
+   rsx_draw_engine_offer_native, the engine's hook path with no geometry);
+   if it declines, it clears the JUMP and the walker draws the commands.
+   The record carries the job's vertex arrays (the mesh is fetched from
+   them, not from the walker's registers: without that every mesh built
+   with records came out as garbage). Only for jobs whose light term the
+   renderer computes (or that have none). The JUMP word cost nothing:
+   publishing get at it is what the hardware does too.
+   Laptop: all 839 k jobs of a race from the record, pictures right; with
+   =fallback all through their commands, pictures right. Odin A-B-B-A
+   (records / commands / commands / records, same clocks): RSX work p50
+   7.91 / 8.50 / 8.04 / 7.04 ms, p90 9.95 / 10.69 / 10.60 / 9.94: about
+   0.8 ms (10%) a frame less; 1.6-1.7 M jobs from the record, none declined.
+
+So the native renderer can take an RCS draw's whole state from these
+records: programs and inputs from E, constants and textures from the
+bindings, the fragment program from T, render state from the state record.
+Next: a resolver that does, checked draw by draw against the registers the
+walker rebuilds for the same draw, before any draw relies on it.
+
 ## Next
 
 - Name each pass for certain (look at the targets' contents; the pass

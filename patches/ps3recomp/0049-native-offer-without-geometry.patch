@@ -1,0 +1,289 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -4332,6 +4332,8 @@
+ /* The guest address an IO offset maps to, 0 if none: for a port's own
+  * command-stream readers (hdfury-recomp local patch). */
+ u32 cellGcm_io_to_ea(u32 io) { return gcm_io2ea(io); }
++/* ...and the IO offset a guest address maps to, 0xFFFFFFFF if none. */
++u32 cellGcm_ea_to_io(u32 ea) { return gcm_ea2io(ea); }
+ 
+ s32 cellGcmIoOffsetToAddress(u32 ioOffset, u32* ea)
+ {
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -4081,89 +4081,33 @@
+     row[3] = 0.0f;
+ }
+ 
+-static void sink_end(void* user, const rsx_dispatch* r)
++/* The port's native draw (local patches): the draw, as the engine knows it
++ * so far, offered to g_rsx_engine_native. 1: the port drew it (the engine's
++ * bookkeeping done). 0: not; *late_nd (with *late set) is what was offered,
++ * for the late hook. Its render state lives in *nrs. */
++static int eng_offer_native(rsx_topology topology, const u32* targets, u32 n_targets, rsx_dsp_surface* sf,
++                            rsx_engine_native_draw* late_nd, int* late, rsx_be_render_state* nrs)
+ {
+-#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+-    /* Reproduce the measured fork's existing within-draw-only memo as a
+-     * second baseline, without changing normal builds. */
+-    if (s_texture_decode_bypass == 2) g.decoded_textures_valid = 0;
+-#endif
+-    (void)user; (void)r;
+-    /* A port's draw observer (hdfury-recomp local patch): the surface every
+-     * draw the guest issues renders into. */
+-    { extern void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
+-      void (*obs)(const rsx_dsp_surface*) = g_rsx_draw_observer;
+-      if (obs && dc.n_packets) { rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf); obs(&sf); } }
+-    if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
+-    eng_arena_reset();
+-    /* Mixed geometry sources have no defined concatenation here. Reject the
+-     * whole group instead of drawing partial/misordered geometry. */
+-    if (dc.n_immediate && (dc.n_arr || dc.n_idx || dc.inl_bytes ||
+-                          r->inline_dropped != dc.inline_dropped_at_begin)) return;
+-
+-    const u32 prim = g.rsx.current_primitive;
+-    /* Everything that becomes triangles -- lists, strips, fans, quads, quad
+-     * strips and polygons -- is REBUILT into one triangle list through an
+-     * index buffer. A host strip topology cannot express a restart cut, which
+-     * is the whole reason the reference engine rebuilds them, and rebuilding
+-     * is also what lets repeated references share an uploaded vertex. Points
+-     * and lines pass through as the guest issued them, and anything left that
+-     * would need an expansion this engine does not have is dropped rather
+-     * than drawn as something else. */
+-    rsx_topology topology = RSX_TOPOLOGY_TRIANGLES;
+-    int scratch = 0;
+-    const int rebuild = eng_topology_rebuild(prim, 0, &scratch) != 0;
+-    if (!rebuild) {
+-        if (rsx_primitive_needs_expansion(prim)) return;
+-        topology = rsx_primitive_topology(prim);
+-        if (topology == RSX_TOPOLOGY_UNSUPPORTED) return;
+-    }
+-
+-    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+-    const u32 n_targets = eng_current_target_set(targets);
+-    if (!n_targets) return;
+     const u32 target = targets[0];
+-    rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
+-
+-    /* An empty scissor (eng_scissor_rect: a written zero width or height, or
+-     * one wholly outside the target) draws nothing. The backend reads a zero
+-     * rectangle as "no scissor", so the draw is dropped here, before the
+-     * vertices are fetched or any texture is bound (a draw that samples its own
+-     * target would copy the whole target first). Not counted in guest_draws:
+-     * it drew nothing. */
+-    {
+-        u32 sc[4];
+-        eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, sc);
+-        if (!sc[2] || !sc[3]) return;
+-    }
+-
+-    /* A port's native draw (hdfury-recomp local patch, rsx_draw_engine.h):
+-     * offered before the geometry is fetched or a pipeline looked up. When
+-     * the port draws it, only the bookkeeping the rest of the engine relies on
+-     * remains: the depth target's first-bind clear, the draw count and its
+-     * "written" serial. */
+-    rsx_engine_native_draw late_nd;
+-    int late = 0;
+-    rsx_be_render_state nrs;   /* late_nd.rs points here: lives as long as it */
+-    int offer = 1;             /* 0 once the port has declined with -1 (rsx_draw_engine.h) */
+-redo_native:
++    (void)target;
++    int offer = 1;   /* 0 once the port has declined with -1 (rsx_draw_engine.h) */
++redo:
+     if (g_rsx_engine_native) {
+-        rsx_draw_engine_decode_render_state(&g.rsx, &nrs);
+-        if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE) nrs.color_mask = 0;
+-        const u32 zs = eng_zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h);
++        rsx_draw_engine_decode_render_state(&g.rsx, nrs);
++        if (sf->color_target == CELL_GCM_SURFACE_TARGET_NONE) nrs->color_mask = 0;
++        const u32 zs = eng_zdepth_get(sf->zeta_location, sf->zeta_offset, sf->clip_w, sf->clip_h);
+         if (zs != ENG_INVALID) {
+             rsx_dsp_viewport nvp;
+             rsx_dsp_get_viewport(&g.rsx, &nvp);
+             rsx_engine_native_draw nd;
+             memset(&nd, 0, sizeof nd);
+             nd.topology = topology;
+-            nd.sf = &sf;
+-            nd.rs = &nrs;
+-            nd.W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
+-            nd.H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
++            nd.sf = sf;
++            nd.rs = nrs;
++            nd.W = sf->clip_w ? (float)sf->clip_w : (float)g.width;
++            nd.H = sf->clip_h ? (float)sf->clip_h : (float)g.height;
+             {   /* the vertex program epilogue, as built below for VPConst */
+-                const float Wv = nd.W / (float)sf.aa_sx, Hv = nd.H / (float)sf.aa_sy;
++                const float Wv = nd.W / (float)sf->aa_sx, Hv = nd.H / (float)sf->aa_sy;
+                 nd.xf[0] = nd.xf[1] = nd.xf[2] = 1.0f;
+                 if (nvp.scale[0] != 0.0f || nvp.translate[0] != 0.0f) {
+                     nd.xf[0] = nvp.scale[0] / (Wv * 0.5f);
+@@ -4174,7 +4118,7 @@
+                     nd.xf[6] = nvp.translate[2];
+                 }
+             }
+-            eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, nd.scissor);
++            eng_scissor_rect(sf, g.surfaces[target].w, g.surfaces[target].h, nd.scissor);
+             {   /* polygon offset, as handed to set_depth_bias below */
+                 const u32 en = topology == RSX_TOPOLOGY_POINTS ? M_POLY_OFFSET_POINT
+                              : (topology == RSX_TOPOLOGY_LINES || topology == RSX_TOPOLOGY_LINE_STRIP)
+@@ -4186,7 +4130,7 @@
+                     if (nd.bias_slope != nd.bias_slope) nd.bias_slope = 0.0f;
+                     if (nd.bias_units != nd.bias_units) nd.bias_units = 0.0f;
+                 }
+-                nd.depth_bits = sf.depth_format == 1u ? 16u : 24u;
++                nd.depth_bits = sf->depth_format == 1u ? 16u : 24u;
+             }
+             if (!g.zdepths[zs].cleared) {
+                 g.be->clear_depth_stencil(g.be->user, g.zdepths[zs].handle,
+@@ -4203,7 +4147,7 @@
+                 memcpy(&nd.depth_bounds[1], &hi, 4);
+                 const u32 c = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR), c2 = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR2);
+                 float* k = nd.blend_color;
+-                if (nrs.rt_fp16) {
++                if (nrs->rt_fp16) {
+                     k[0] = (float)(c & 0xFFFFu) / 65535.0f;  k[1] = (float)(c >> 16) / 65535.0f;
+                     k[2] = (float)(c2 & 0xFFFFu) / 65535.0f; k[3] = (float)(c2 >> 16) / 65535.0f;
+                 } else {
+@@ -4212,24 +4156,119 @@
+                 }
+             }
+             for (u32 i = 0; i < n_targets; i++) nd.colors[i] = g.surfaces[targets[i]].handle;
+-            nd.rs_drawn = &nrs;
++            nd.rs_drawn = nrs;
+             const int took = offer ? g_rsx_engine_native(&nd) : 0;
+-            if (took < 0) { offer = 0; goto redo_native; }   /* the walker's state changed: decode it again */
++            if (took < 0) { offer = 0; goto redo; }   /* the walker's state changed: decode it again */
+             if (took) {
+                 g.guest_draws++;
+-                if (nrs.color_mask) eng_surfaces_wrote(targets, n_targets);
+-                if (nrs.depth_test && nrs.depth_write) {
++                if (nrs->color_mask) eng_surfaces_wrote(targets, n_targets);
++                if (nrs->depth_test && nrs->depth_write) {
+                     g.zdepths[zs].had_write = 1;
+-                    eng_zdepth_wrote(zs, &sf);
++                    eng_zdepth_wrote(zs, sf);
+                 }
+-                return;
++                return 1;
+             }
+-            late_nd = nd;
+-            late = 1;
++            *late_nd = nd;
++            *late = 1;
+         } else if (g_rsx_engine_unoffered) {
+             g_rsx_engine_unoffered();   /* not offered: the port gives the walker what it keeps */
+         }
+     }
++    return 0;
++}
++
++/* A draw the port records itself, with no geometry in the stream (local
++ * patch): offered as a triangle list in the current state. 1: drawn (or
++ * nothing to draw: no target, an empty scissor). 0: declined; the caller's
++ * fallback (the stream's own commands) draws it. */
++int rsx_draw_engine_offer_native(void)
++{
++    if (!g.ready || !g_rsx_engine_native) return 0;
++    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
++    const u32 n_targets = eng_current_target_set(targets);
++    if (!n_targets) return 1;
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    { extern void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
++      void (*obs)(const rsx_dsp_surface*) = g_rsx_draw_observer;
++      if (obs) obs(&sf); }
++    {
++        u32 sc[4];
++        eng_scissor_rect(&sf, g.surfaces[targets[0]].w, g.surfaces[targets[0]].h, sc);
++        if (!sc[2] || !sc[3]) return 1;
++    }
++    rsx_engine_native_draw late_nd;
++    rsx_be_render_state nrs;
++    int late = 0;
++    return eng_offer_native(RSX_TOPOLOGY_TRIANGLES, targets, n_targets, &sf, &late_nd, &late, &nrs);
++}
++
++static void sink_end(void* user, const rsx_dispatch* r)
++{
++#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
++    /* Reproduce the measured fork's existing within-draw-only memo as a
++     * second baseline, without changing normal builds. */
++    if (s_texture_decode_bypass == 2) g.decoded_textures_valid = 0;
++#endif
++    (void)user; (void)r;
++    /* A port's draw observer (hdfury-recomp local patch): the surface every
++     * draw the guest issues renders into. */
++    { extern void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
++      void (*obs)(const rsx_dsp_surface*) = g_rsx_draw_observer;
++      if (obs && dc.n_packets) { rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf); obs(&sf); } }
++    if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
++    eng_arena_reset();
++    /* Mixed geometry sources have no defined concatenation here. Reject the
++     * whole group instead of drawing partial/misordered geometry. */
++    if (dc.n_immediate && (dc.n_arr || dc.n_idx || dc.inl_bytes ||
++                          r->inline_dropped != dc.inline_dropped_at_begin)) return;
++
++    const u32 prim = g.rsx.current_primitive;
++    /* Everything that becomes triangles -- lists, strips, fans, quads, quad
++     * strips and polygons -- is REBUILT into one triangle list through an
++     * index buffer. A host strip topology cannot express a restart cut, which
++     * is the whole reason the reference engine rebuilds them, and rebuilding
++     * is also what lets repeated references share an uploaded vertex. Points
++     * and lines pass through as the guest issued them, and anything left that
++     * would need an expansion this engine does not have is dropped rather
++     * than drawn as something else. */
++    rsx_topology topology = RSX_TOPOLOGY_TRIANGLES;
++    int scratch = 0;
++    const int rebuild = eng_topology_rebuild(prim, 0, &scratch) != 0;
++    if (!rebuild) {
++        if (rsx_primitive_needs_expansion(prim)) return;
++        topology = rsx_primitive_topology(prim);
++        if (topology == RSX_TOPOLOGY_UNSUPPORTED) return;
++    }
++
++    u32 targets[RSX_BE_MAX_COLOR_TARGETS];
++    const u32 n_targets = eng_current_target_set(targets);
++    if (!n_targets) return;
++    const u32 target = targets[0];
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++
++    /* An empty scissor (eng_scissor_rect: a written zero width or height, or
++     * one wholly outside the target) draws nothing. The backend reads a zero
++     * rectangle as "no scissor", so the draw is dropped here, before the
++     * vertices are fetched or any texture is bound (a draw that samples its own
++     * target would copy the whole target first). Not counted in guest_draws:
++     * it drew nothing. */
++    {
++        u32 sc[4];
++        eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, sc);
++        if (!sc[2] || !sc[3]) return;
++    }
++
++    /* A port's native draw (hdfury-recomp local patch, rsx_draw_engine.h):
++     * offered before the geometry is fetched or a pipeline looked up. When
++     * the port draws it, only the bookkeeping the rest of the engine relies on
++     * remains: the depth target's first-bind clear, the draw count and its
++     * "written" serial. */
++    rsx_engine_native_draw late_nd;
++    int late = 0;
++    rsx_be_render_state nrs;   /* late_nd.rs points here: lives as long as it */
++    if (eng_offer_native(topology, targets, n_targets, &sf, &late_nd, &late, &nrs)) return;
+ 
+     rsx_vertex_layout_plan layout;
+     eng_vertex_layout(&layout);
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -394,6 +394,11 @@
+  * it again. A draw the hook is not offered (no depth target) calls
+  * g_rsx_engine_unoffered first, if set, for the same purpose. */
+ extern void (*volatile g_rsx_engine_unoffered)(void);
++/* A draw the port records itself with no geometry in the stream: offered to
++ * g_rsx_engine_native as a triangle list in the current state. 1: drawn (or
++ * nothing to draw); 0: declined, the caller's fallback draws it. Walker
++ * thread. */
++int rsx_draw_engine_offer_native(void);
+ extern int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
+ /* A port's native draw, offered again (local patch) when the hook above
+  * declined it and the engine has done its own work up to recording it: the

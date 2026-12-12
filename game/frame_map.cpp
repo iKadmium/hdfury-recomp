@@ -21,11 +21,15 @@
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <unordered_map>
+#include <string>
+#include <algorithm>
 #include <mutex>
 #include <set>
 #include <tuple>
 #include <vector>
 
+#include "rsx_dispatch.h"
 #include "ppu_recomp.h"
 
 extern uint8_t* vm_base;
@@ -34,6 +38,7 @@ extern "C" void (*volatile g_rsx_draw_observer)(const void* sf);   /* patch 0039
 extern "C" void (*volatile g_gcm_method_observer)(uint32_t ea, uint32_t m, uint32_t v);   /* patch 0039 */
 extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
 
+extern "C" const rsx_dispatch* rsx_draw_engine_state(void);
 namespace {
 std::mutex g_mu;
 int g_on = -1;
@@ -54,6 +59,8 @@ std::chrono::steady_clock::time_point g_t0;
 void report_passes_locked();
 void on_draw(const void* p);
 void on_method(uint32_t ea, uint32_t m, uint32_t v);
+void mc_method(uint32_t ea, uint32_t m, uint32_t v);
+extern void (*g_mc_prev)(uint32_t, uint32_t, uint32_t);
 void trace_draw(uint32_t color, uint32_t zeta);
 extern uint32_t g_tr_target;
 extern int g_tr_state;
@@ -95,6 +102,7 @@ extern "C" int hdfury_framemap_on(void)
 {
     if (g_on < 0) {
         g_on = getenv("HDFURY_FRAMEMAP") ? 1 : 0;
+        if (getenv("HDFURY_MCOUNT")) { g_mc_prev = g_gcm_method_observer; g_gcm_method_bits = nullptr; g_gcm_method_observer = mc_method; }
         if (g_on) { g_t0 = std::chrono::steady_clock::now(); g_rsx_draw_observer = on_draw; fprintf(stderr, "[framemap] on\n"); }
         if (const char* t = getenv("HDFURY_PASSTRACE")) {
             g_tr_target = (uint32_t)strtoul(t, nullptr, 16) & 0x7FFFFFFFu;
@@ -140,6 +148,122 @@ uint32_t site_of(uint32_t ea)
     if (it == g_ranges.begin()) return 0;
     --it;
     return ea < it->second.first ? it->second.second : 0;
+}
+
+/* HDFURY_MCOUNT=1: the walker's 3D methods per frame, by kind and by the
+ * source that wrote them (site_of), and how many rewrite the value already
+ * there, every 10 s (docs/RENDERER.md, "The command stream"). */
+void (*g_mc_prev)(uint32_t, uint32_t, uint32_t);
+const char* mc_kind(uint32_t m)
+{
+    if (m >= 0x1EFC && m < 0x2000) return "vertex constants";
+    if (m >= 0x0B80 && m < 0x0C00 || m == 0x1E9C || m == 0x1EA0) return "vertex program";
+    if (m == 0x1808 || m == 0x1814 || m == 0x1824 || m == 0x1818 || m == 0x1800) return "draw";
+    if (m >= 0x1A00 && m < 0x1C00 || m >= 0x1840 && m < 0x1880 || m >= 0x0900 && m < 0x0A00) return "texture";
+    if (m >= 0x1680 && m < 0x1800 || m >= 0x1C00 && m < 0x1E00 || m == 0x1738 || m == 0x173C || m == 0x181C) return "vertex arrays";
+    if (m == 0x08E4 || m >= 0x1D60 && m < 0x1D70) return "fragment program";
+    if (m >= 0x0180 && m < 0x0300) return "surface";
+    if (m == 0x0100) return "nop/marker";
+    return "render state";
+}
+void mc_method(uint32_t ea, uint32_t m, uint32_t v)
+{
+    if (g_mc_prev) g_mc_prev(ea, m, v);
+    if (m >> 13) return;   /* subchannel 0 */
+    static std::map<std::string, unsigned long long> kinds;
+    static std::map<uint32_t, unsigned long long> sites;
+    static std::map<std::pair<uint32_t, std::string>, unsigned long long> both;
+    static unsigned f0; static auto t0 = std::chrono::steady_clock::now(); static unsigned long long total;
+    const char* k = mc_kind(m & 0x1FFC);
+    {   /* rewrites of what the same unbroken run of commands already wrote: the
+         * redundancy a producer could skip, since it wrote them in that order */
+        static std::unordered_map<uint32_t, uint32_t> run;
+        static uint32_t last_ea;
+        struct K { unsigned long long all = 0, run = 0; };
+        static std::map<std::string, K> by_kind;
+        static std::map<uint32_t, K> by_site;
+        static unsigned long long runs;
+        const rsx_dispatch* w = rsx_draw_engine_state();
+        if (ea - last_ea > 512u) { run.clear(); runs++; }   /* backwards, or a jump: another run */
+        last_ea = ea;
+        const uint32_t mm = m & 0x1FFC;
+        uint32_t key = 0;
+        if (mm >= 0x1F00 && mm < 0x1F80) {
+            const uint32_t word = (mm - 0x1F00) >> 2;
+            key = 0x100000u + (w->regs[0x1EFC >> 2] + (word >> 2)) * 4 + (word & 3);
+        } else if (mm >= 0x0B80 && mm < 0x0C00) {
+            key = 0x200000u + w->regs[0x1E9C >> 2] * 4 + (((mm - 0x0B80) >> 2) & 3);
+        } else if (mm != 0x1808 && mm != 0x1824 && mm != 0x1814 && mm != 0x0100 && mm != 0x1800 && mm != 0x17C8) {
+            key = mm >> 2;
+        }
+        K& kk = by_kind[k];
+        K& ks = by_site[site_of(ea)];
+        kk.all++; ks.all++;
+        if (key) {
+            auto it = run.find(key);
+            if (it != run.end() && it->second == v) { kk.run++; ks.run++; }
+            run[key] = v;
+        }
+        static auto rt = std::chrono::steady_clock::now();
+        static unsigned rf0;
+        if (std::chrono::steady_clock::now() - rt > std::chrono::seconds(10)) {
+            rt = std::chrono::steady_clock::now();
+            const unsigned f = cellGcm_flip_request_count();
+            const double fr = rf0 ? std::max(1u, f - rf0) : 600.0;
+            rf0 = f;
+            fprintf(stderr, "[mcount] runs of unbroken commands: %.0f a frame; words its own run already wrote, per frame:\n", runs / fr);
+            for (auto& [n, c] : by_kind)
+                fprintf(stderr, "[mcount]   %-18s %8.0f of %8.0f (%.0f%%)\n", n.c_str(), c.run / fr, c.all / fr, 100.0 * c.run / std::max(1ull, c.all));
+            std::vector<std::pair<unsigned long long, uint32_t>> v2;
+            for (auto& [a2, c] : by_site) v2.push_back({ c.all, a2 });
+            std::sort(v2.rbegin(), v2.rend());
+            for (size_t i = 0; i < v2.size() && i < 10; i++) {
+                const K& c = by_site[v2[i].second];
+                fprintf(stderr, "[mcount]   source %08X %8.0f of %8.0f (%.0f%%)\n", v2[i].second, c.run / fr, c.all / fr,
+                        100.0 * c.run / std::max(1ull, c.all));
+            }
+            by_kind.clear(); by_site.clear(); runs = 0;
+        }
+    }
+    {   /* rewrites of what the register file already holds (before this write lands) */
+        static unsigned long long same_c, all_c, same_v, all_v, same_r, all_r;
+        const rsx_dispatch* w = rsx_draw_engine_state();
+        const uint32_t mm = m & 0x1FFC;
+        if (mm >= 0x1F00 && mm < 0x1F80) {
+            const uint32_t word = (mm - 0x1F00) >> 2, slot = w->regs[0x1EFC >> 2] + (word >> 2);
+            all_c++; if (slot < RSX_DSP_NUM_CONSTANTS && w->constants[slot][word & 3] == v) same_c++;
+        } else if (mm >= 0x0B80 && mm < 0x0C00) {
+            const uint32_t at = w->regs[0x1E9C >> 2] * 4 + (((mm - 0x0B80) >> 2) & 3);
+            all_v++; if (at < RSX_DSP_VP_WORDS && w->vp[at] == v) same_v++;
+        } else if (mm != 0x1EFC && mm != 0x1E9C && mm != 0x1808 && mm != 0x1824 && mm != 0x1814 && mm != 0x0100 && mm != 0x1800) {
+            all_r++; if (w->regs[mm >> 2] == v) same_r++;
+        }
+        static auto rt = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() - rt > std::chrono::seconds(10)) {
+            rt = std::chrono::steady_clock::now();
+            fprintf(stderr, "[mcount] unchanged: constants %.0f%% of %llu, program words %.0f%% of %llu, other registers %.0f%% of %llu\n",
+                    100.0 * same_c / std::max(1ull, all_c), all_c, 100.0 * same_v / std::max(1ull, all_v), all_v,
+                    100.0 * same_r / std::max(1ull, all_r), all_r);
+            same_c = all_c = same_v = all_v = same_r = all_r = 0;
+        }
+    }
+    const uint32_t st = site_of(ea);
+    kinds[k]++; sites[st]++; both[{ st, k }]++; total++;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - t0 < std::chrono::seconds(10)) return;
+    const unsigned f = cellGcm_flip_request_count();
+    const double fr = f0 ? std::max(1u, f - f0) : 600.0;
+    fprintf(stderr, "[mcount] %.0f method words a frame\n", total / fr);
+    for (auto& [n, c] : kinds) fprintf(stderr, "[mcount]   %-18s %8.0f\n", n.c_str(), c / fr);
+    std::vector<std::pair<unsigned long long, uint32_t>> v2;
+    for (auto& [a, c] : sites) v2.push_back({ c, a });
+    std::sort(v2.rbegin(), v2.rend());
+    for (size_t i = 0; i < v2.size() && i < 12; i++) {
+        std::string ks;
+        for (auto& [bk, c] : both) if (bk.first == v2[i].second && c / fr >= 20) ks += " " + bk.second + ":" + std::to_string((unsigned long long)(c / fr));
+        fprintf(stderr, "[mcount]   source %08X %8.0f |%s\n", v2[i].second, v2[i].first / fr, ks.c_str());
+    }
+    kinds.clear(); sites.clear(); both.clear(); total = 0; t0 = now; f0 = f;
 }
 
 void on_draw(const void* p)

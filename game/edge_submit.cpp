@@ -45,6 +45,9 @@ void func_003A6880_lifted(ppu_context* ctx);
 extern "C" uint32_t hdfury_native_record(uint32_t pos_io, uint32_t pos_fmt, uint32_t idx_io, uint32_t nidx,
                                         uint32_t mat_table, uint32_t mat_index, uint32_t variant, uint32_t term_slot);
 extern "C" int hdfury_native_gpu_term(void);   /* native_render.cpp: world draws compute the light term */
+extern "C" int hdfury_native_records(void);    /* native_render.cpp: jobs drawn from their record, no commands */
+extern "C" void hdfury_native_record_arrays(uint32_t mark, uint32_t mask, const uint32_t* words);
+extern "C" uint32_t cellGcm_ea_to_io(uint32_t ea);   /* patch 0049 */
 extern "C" void hdfury_native_record_light(uint32_t mark, const EdgeLightIn* in);
 
 namespace {
@@ -308,6 +311,16 @@ uint32_t reserve(ppu_context* ctx, uint32_t gcm, uint32_t n)
 }
 
 std::atomic<unsigned long long> g_native_calls{0}, g_native_jobs{0}, g_native_fail{0};
+}  // namespace
+/* live_rcs.cpp: two words into the game's command stream (0: no room). */
+extern "C" int hdfury_gcm_put2(ppu_context* ctx, uint32_t gcm, uint32_t w0, uint32_t w1)
+{
+    const uint32_t p = reserve(ctx, gcm, 2);
+    if (!p) return 0;
+    wr32(p, w0); wr32(p + 4, w1);
+    return 1;
+}
+namespace {
 
 /* The part of a draw's class the segment decides (native_render.cpp): its
  * vertex attribute formats, and the renderer's mode bit 0x2000 (RCS op 2B). */
@@ -326,6 +339,54 @@ uint32_t term_slot(const Call& c)
     return 0xFFu;
 }
 
+/* A job as a record with no commands (HDFURY_NATIVE_RECORDS): a 'D' marker
+ * the native renderer draws the job at, then a JUMP over the job's commands
+ * as they would otherwise be (its array offsets, its 'N' marker, the draw):
+ * the fallback, which the renderer turns on by clearing the JUMP when it
+ * declines. Only for a job whose light term the renderer computes (or that
+ * has none): the walker never sees the term's commands. false: not done,
+ * nothing written. */
+std::atomic<unsigned long long> g_rec_jobs{0}, g_rec_plain{0};
+bool build_record(ppu_context* ctx, const Call& c, uint32_t H, uint32_t base, HoleOut& o, bool gpu)
+{
+    hole_words(c, H, o);
+    if (!o.n) return false;
+    if (term_slot(c) != 0xFFu && !(o.have_in && gpu)) { g_rec_plain++; return false; }
+    uint32_t pos_io = 0, pos_fmt = 0;
+    for (unsigned b = 0; b < c.nbound; b++)
+        if (c.bound[b].slot == 0 && !c.bound[b].edge) pos_io = base + c.bound[b].off;
+    for (unsigned i = 0; i < c.nfmt; i++)
+        if (c.fmt_slot[i] == 0) pos_fmt = c.fmt_word[i];
+    const uint32_t mark = pos_io && pos_fmt ? hdfury_native_record(pos_io, pos_fmt, rd32(H + 0x74), rd16(H + 0xA), rd32(c.R + 0xC4), rd32(c.R + 0xCC), layout_variant(c), term_slot(c)) : 0;
+    if (!mark) { g_rec_plain++; return false; }
+    if (o.have_in) hdfury_native_record_light(mark, &o.in);
+    unsigned nb = 0;
+    uint32_t amask = 0, arr[16] = {};
+    for (unsigned b = 0; b < c.nbound; b++)
+        if (!c.bound[b].edge) { nb++; amask |= 1u << c.bound[b].slot; arr[c.bound[b].slot] = (base + c.bound[b].off) | 0x80000000u; }
+    hdfury_native_record_arrays(mark, amask, arr);
+    const uint32_t total = 3 + 2 * nb + 2 + o.n;
+    const uint32_t p = reserve(ctx, c.gcm, total);
+    if (!p) { g_native_fail++; return true; }
+    const uint32_t io = cellGcm_ea_to_io(p);
+    uint32_t q = p;
+    auto put = [&](uint32_t w) { wr32(q, w); q += 4; };
+    if (io != 0xFFFFFFFFu && io + 4 * total < 0x20000000u) {
+        put((1u << 18) | 0x0100u); put(0x44000000u | (mark & 0xFFFFFFu));
+        put(0x20000000u | (io + 4 * total));   /* JUMP: over the fallback */
+        g_rec_jobs++;
+    } else {
+        put(0); put(0); put(0);   /* no IO offset to jump to: the commands only */
+        g_rec_plain++;
+    }
+    for (unsigned b = 0; b < c.nbound; b++)
+        if (!c.bound[b].edge) { put((1u << 18) | (0x1680u + 4u * c.bound[b].slot)); put((base + c.bound[b].off) | 0x80000000u); }
+    put((1u << 18) | 0x0100u); put(mark);
+    for (unsigned i = 0; i < o.n; i++) put(o.w[i]);
+    g_native_jobs++;
+    return true;
+}
+
 void build_native(ppu_context* ctx, const Call& c)
 {
     for (unsigned i = 0; i < c.nfmt; i++) {
@@ -334,8 +395,11 @@ void build_native(ppu_context* ctx, const Call& c)
         wr32(p, (1u << 18) | (0x1740u + 4u * c.fmt_slot[i])); wr32(p + 4, c.fmt_word[i]);
     }
     HoleOut o;
+    static const bool records = hdfury_native_records() != 0;
+    static const bool gpu = hdfury_native_gpu_term() != 0;
     for (uint32_t j = 0; j < c.njobs; j++) {
         const uint32_t H = c.headers + 128 * j, base = rd32(H + 0x78);
+        if (records && build_record(ctx, c, H, base, o, gpu)) continue;
         for (unsigned b = 0; b < c.nbound; b++) {
             if (c.bound[b].edge) continue;
             const uint32_t p = reserve(ctx, c.gcm, 2);
