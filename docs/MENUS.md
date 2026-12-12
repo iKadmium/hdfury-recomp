@@ -220,3 +220,25 @@ The game's name appears as text. No Sony or Studio Liverpool logos or art.
 - The Modern control style: how the automatic air brake reads the corner
   (track direction ahead, steering input, or both), how strong it is, and
   what L2 does on a straight. To be workshopped.
+
+## Status (2026-12-13)
+
+Built (`ui/`, patches 0052 and 0053, `patches/SDL/0001`):
+
+- SDL3 for the window, controllers and (off Windows) audio, in the menus and
+  the runtime alike; the main thread owns the window and its events, the game
+  runs on its own thread.
+- RmlUi drawn by our own Vulkan renderer (`ui/src/render_vk.cpp`), with fonts
+  and documents built into the executable.
+- The launcher (Play, Quit) and the menu over the game (Select: Resume, Quit
+  game), with the game paused, muted and its pads held while it is open.
+- Controller first: D-pad and stick with repeat, the connected pad's own
+  labels in the hints. InputPlumber handhelds (the Odin) work with or without
+  Steam.
+- Developer aids: `HDFURY_MENUS_SCRIPT` and `HDFURY_GAME_SCRIPT` drive the
+  menus with real input events, `HDFURY_MENUS_SHOT` and `shot=` save frames
+  (a desktop capture cannot see a Vulkan window); `tools/ppm2png.py`.
+
+Next: Settings (the component kit: tabs, setting rows, the description
+panel, the timed display-mode confirm), About, first run, then the settings
+themselves taking effect. The renderer has no gradients or images yet.
