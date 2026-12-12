@@ -1075,7 +1075,16 @@ to **02.51**) into native executables, built on
      public source, values only (PSDevWiki refuses automated reads); a
      relayed value with two bytes swapped was caught by the zero padding
      the decrypted metadata info must have.
-     Left: part 2 (the update list and downloads), the Android front end.
+     Part 2 done too: the list over HTTPS that trusts only Sony's own root
+     (SCEI DNAS Root 05, setup/certs/; the server's chain is signed with
+     SHA-1, allowed for that anchor alone), the packages over plain HTTP
+     (b0.ww.np.dl.playstation.net), each checked against the list's size and
+     SHA-1 -- which covers all but a package's last 32 bytes, where the same
+     digest sits (checked too). 'install --download' keeps them in
+     <root>/updates and reuses them; the four come down identical to ours,
+     on Windows, Linux x64 and the Odin. The HTTP client is behind an
+     interface, so a front end can supply its platform's.
+     Left: the Android front end.
      Later: Redump images (encrypted, with the user's per-disc key: no
      shared keys), and reading the disc straight from the ISO at run time
      instead of extracting it (2.2 GB less on a phone).

@@ -36,10 +36,11 @@ Build trees live in the `hdfury-recomp-build` Docker volume.
 
 `hdfury-setup` (built with everything else; `setup/`) turns your disc image and
 the game's four official updates (02.10, 02.30, 02.50, 02.51) into a data root
-(see "Running"):
+(see "Running"). It can fetch the updates from Sony's update server itself:
 
 ```sh
-hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --updates data/updates
+hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --download
+hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --updates data/updates   # or packages you have
 ```
 
 It checks the disc is BCES00664 and that all four updates are there, copies

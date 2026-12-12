@@ -24,9 +24,18 @@ add_library(hdfury_setup STATIC
     src/pkg.cpp
     src/install.cpp
     src/self.cpp
+    src/http.cpp
+    src/updates.cpp
     src/keys.cpp)
 target_include_directories(hdfury_setup PUBLIC include)
-target_link_libraries(hdfury_setup PRIVATE mbedcrypto miniz)
+target_link_libraries(hdfury_setup PRIVATE mbedtls mbedx509 mbedcrypto miniz)
+
+# Sony's root certificate (the update server's chain), embedded as a string.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/certs/scei-dnas-root-05.pem" _sony_root)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gen/sony_root.inc.tmp" "R\"PEM(${_sony_root})PEM\"\n")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/gen/sony_root.inc.tmp" "${CMAKE_CURRENT_BINARY_DIR}/gen/sony_root.inc" COPYONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/certs/scei-dnas-root-05.pem")
+target_include_directories(hdfury_setup PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_compile_features(hdfury_setup PUBLIC cxx_std_20)
 
 add_executable(hdfury-setup cli/main.cpp)

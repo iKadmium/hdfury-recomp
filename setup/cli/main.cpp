@@ -21,6 +21,7 @@
 #include "hdfury/setup/iso9660.h"
 #include "hdfury/setup/pkg.h"
 #include "hdfury/setup/self.h"
+#include "hdfury/setup/updates.h"
 
 namespace fs = std::filesystem;
 using namespace hdfury::setup;
@@ -71,7 +72,8 @@ private:
 int usage()
 {
     std::printf("usage:\n"
-                "  hdfury-setup install --iso <disc.iso> --updates <dir | pkg...> [--out <data root>]\n"
+                "  hdfury-setup install --iso <disc.iso> (--download | --updates <dir | pkg...>) [--out <data root>]\n"
+                "  hdfury-setup updates [--dir <dir>]     download the four updates from Sony (or check them)\n"
                 "  hdfury-setup iso-ls <disc.iso>\n"
                 "  hdfury-setup pkg-ls <update.pkg>\n"
                 "  hdfury-setup self <EBOOT.BIN> <EBOOT.elf>\n"
@@ -84,10 +86,12 @@ int usage()
 int cmd_install(int argc, char** argv)
 {
     InstallOptions opt;
+    bool download = false;
     for (int i = 2; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--iso" && i + 1 < argc) opt.iso = argv[++i];
         else if (a == "--out" && i + 1 < argc) opt.data_root = argv[++i];
+        else if (a == "--download") download = true;
         else if (a == "--updates") {
             while (i + 1 < argc && argv[i + 1][0] != '-') {
                 const fs::path p = argv[++i];
@@ -101,9 +105,15 @@ int cmd_install(int argc, char** argv)
             }
         } else return usage();
     }
-    if (opt.iso.empty() || opt.updates.empty()) return usage();
+    if (opt.iso.empty() || (opt.updates.empty() && !download)) return usage();
     if (opt.data_root.empty()) opt.data_root = default_data_root();
     std::printf("Setting up WipEout HD Fury in %s\n", opt.data_root.string().c_str());
+    if (download && opt.updates.empty()) {   /* kept next to the data, so a second run reuses them */
+        TermProgress dp;
+        const auto http = make_http();
+        opt.updates = download_updates(*http, opt.data_root / "updates", dp);
+        dp.end_line();
+    }
     TermProgress tp;
     const InstallReport rep = install(opt, tp);
     tp.end_line();
@@ -111,6 +121,25 @@ int cmd_install(int argc, char** argv)
                 rep.disc_version.c_str(), (unsigned long long)rep.disc_files, rep.disc_bytes / 1e9, rep.installed_version.c_str(),
                 (unsigned long long)rep.update_files);
     if (rep.eboot_written) std::printf("The game's executable is in place (elf/EBOOT.elf). Done.\n");
+    return 0;
+}
+
+int cmd_updates(int argc, char** argv)
+{
+    fs::path dir = default_data_root() / "updates";
+    for (int i = 2; i < argc; i++) {
+        if (std::string(argv[i]) == "--dir" && i + 1 < argc) dir = argv[++i];
+        else return usage();
+    }
+    const auto http = make_http();
+    TermProgress tp;
+    const auto list = fetch_update_list(*http, tp);
+    tp.end_line();
+    for (const UpdatePackage& p : list)
+        std::printf("  %s  %10llu bytes  sha1 %s  %s\n", p.version.c_str(), (unsigned long long)p.size, p.sha1.c_str(), p.url.c_str());
+    const auto paths = download_updates(*http, dir, tp);
+    tp.end_line();
+    for (const auto& p : paths) std::printf("ok  %s\n", p.string().c_str());
     return 0;
 }
 
@@ -154,6 +183,7 @@ int main(int argc, char** argv)
     const std::string cmd = argv[1];
     try {
         if (cmd == "install") return cmd_install(argc, argv);
+        if (cmd == "updates") return cmd_updates(argc, argv);
         if (cmd == "iso-ls" && argc == 3) return cmd_iso_ls(argv[2]);
         if (cmd == "pkg-ls" && argc == 3) return cmd_pkg_ls(argv[2]);
         if (cmd == "self" && argc == 4) return cmd_self(argv[2], argv[3]);
