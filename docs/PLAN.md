@@ -1063,6 +1063,19 @@ to **02.51**) into native executables, built on
      5. Front ends: a command line first (Windows, Linux); Android calls
         the core through JNI (the ISO through the system file picker).
      Tested byte for byte against the data root tools/prepare-game.sh made.
+     Done (setup/: the hdfury_setup library, the hdfury-setup command
+     line): parts 1, 3, 4 and the command line. A full install from the ISO
+     and the four packages reproduces prepare-game.sh's data root byte for
+     byte (PS3_GAME, PS3_DISC.SFB, hdd0/game/BCES00664, elf/EBOOT.elf), and
+     the game boots from it; the EBOOT decrypter is identical on Linux x64
+     and ARM64 too. Found on the way: an update item's flag bit 31 means
+     overwrite (the later updates' ICON0.PNG leave the first one); the
+     disc's Joliet names keep their ";1". The NPDRM values (the klicensee,
+     its key, the revision 0x19 SELF key) come from the key list in RPCS3's
+     public source, values only (PSDevWiki refuses automated reads); a
+     relayed value with two bytes swapped was caught by the zero padding
+     the decrypted metadata info must have.
+     Left: part 2 (the update list and downloads), the Android front end.
      Later: Redump images (encrypted, with the user's per-disc key: no
      shared keys), and reading the disc straight from the ISO at run time
      instead of extracting it (2.2 GB less on a phone).

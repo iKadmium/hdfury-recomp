@@ -23,6 +23,7 @@ add_library(hdfury_setup STATIC
     src/sfo.cpp
     src/pkg.cpp
     src/install.cpp
+    src/self.cpp
     src/keys.cpp)
 target_include_directories(hdfury_setup PUBLIC include)
 target_link_libraries(hdfury_setup PRIVATE mbedcrypto miniz)

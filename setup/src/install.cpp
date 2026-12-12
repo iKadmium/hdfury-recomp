@@ -6,6 +6,7 @@
 
 #include "hdfury/setup/iso9660.h"
 #include "hdfury/setup/pkg.h"
+#include "hdfury/setup/self.h"
 #include "hdfury/setup/sfo.h"
 
 namespace hdfury::setup {
@@ -94,8 +95,17 @@ InstallReport install(const InstallOptions& opt, Progress& progress)
         for (const PkgItem& it : u.pkg->items()) rep.update_files += it.dir ? 0 : 1;
         rep.installed_version = u.version;
     }
-    /* elf/EBOOT.elf: the 02.51 EBOOT.BIN decrypted (the SELF decrypter: next) */
-    rep.eboot_written = false;
+    /* elf/EBOOT.elf: the 02.51 EBOOT.BIN decrypted, and checked: it must be the
+     * executable this port was built from */
+    progress.stage("Decrypting the game's executable", 0);
+    const auto eb = open_file(game / "USRDIR" / "EBOOT.BIN");
+    std::vector<uint8_t> self((size_t)eb->size());
+    eb->read(0, self.data(), self.size());
+    const std::vector<uint8_t> elf = decrypt_self(self);
+    if (sha256_hex(elf) != kEbootSha256)
+        throw Error("the decrypted executable is not the one this port was built from (a different version of the game?)");
+    write_file(opt.data_root / "elf" / "EBOOT.elf", elf.data(), elf.size());
+    rep.eboot_written = true;
     return rep;
 }
 

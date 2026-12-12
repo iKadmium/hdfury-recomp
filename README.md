@@ -32,6 +32,22 @@ tools/dev.sh cmake --build --preset linux-x64-debug
 
 Build trees live in the `hdfury-recomp-build` Docker volume.
 
+## Setting up the game files (no Docker)
+
+`hdfury-setup` (built with everything else; `setup/`) turns your disc image and
+the game's four official updates (02.10, 02.30, 02.50, 02.51) into a data root
+(see "Running"):
+
+```sh
+hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --updates data/updates
+```
+
+It checks the disc is BCES00664 and that all four updates are there, copies
+the disc (2 GB), installs the updates in order, and decrypts the 02.51
+executable, checked against the one this port was built from. `--out <dir>`
+picks where; the default is the per-user data directory the game looks in.
+`tools/prepare-game.sh` (Docker, RPCS3) does the same for development.
+
 ## Running
 
 The game reads its files from a *data root*: the layout `tools/prepare-game.sh`

@@ -18,6 +18,8 @@ namespace hdfury::setup {
 /* What this port is built for. */
 inline constexpr const char* kTitleId = "BCES00664";            /* WipEout HD Fury, Europe */
 inline constexpr const char* kUpdateChain[] = { "02.10", "02.30", "02.50", "02.51" };
+/* SHA-256 of the 02.51 EBOOT decrypted (elf/EBOOT.elf): what the port was lifted from */
+inline constexpr const char* kEbootSha256 = "f2de635a6654926cf782a688478114347628d2642165c4ea1f72fa2a125eabe2";
 
 struct InstallOptions {
     std::filesystem::path iso;                   /* the decrypted disc image */

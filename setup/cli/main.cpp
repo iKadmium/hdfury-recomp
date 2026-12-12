@@ -20,6 +20,7 @@
 #include "hdfury/setup/install.h"
 #include "hdfury/setup/iso9660.h"
 #include "hdfury/setup/pkg.h"
+#include "hdfury/setup/self.h"
 
 namespace fs = std::filesystem;
 using namespace hdfury::setup;
@@ -73,6 +74,7 @@ int usage()
                 "  hdfury-setup install --iso <disc.iso> --updates <dir | pkg...> [--out <data root>]\n"
                 "  hdfury-setup iso-ls <disc.iso>\n"
                 "  hdfury-setup pkg-ls <update.pkg>\n"
+                "  hdfury-setup self <EBOOT.BIN> <EBOOT.elf>\n"
                 "The disc image is your own WipEout HD Fury (Europe, %s), decrypted. The updates\n"
                 "are the game's four official packages (02.10, 02.30, 02.50, 02.51).\n"
                 "--out defaults to %s\n", kTitleId, default_data_root().string().c_str());
@@ -108,7 +110,7 @@ int cmd_install(int argc, char** argv)
     std::printf("Disc %s %s: %llu files, %.1f GB. Updates installed up to %s (%llu files).\n", rep.disc_title.c_str(),
                 rep.disc_version.c_str(), (unsigned long long)rep.disc_files, rep.disc_bytes / 1e9, rep.installed_version.c_str(),
                 (unsigned long long)rep.update_files);
-    if (!rep.eboot_written) std::printf("Not done yet: the game's executable (elf/EBOOT.elf) is not decrypted by this version.\n");
+    if (rep.eboot_written) std::printf("The game's executable is in place (elf/EBOOT.elf). Done.\n");
     return 0;
 }
 
@@ -119,6 +121,18 @@ int cmd_iso_ls(const char* path)
     std::printf("%s names\n", iso.joliet() ? "Joliet" : "ISO 9660");
     for (const IsoEntry& e : iso.entries())
         std::printf("%12llu  %s%s\n", (unsigned long long)e.size, e.path.c_str(), e.dir ? "/" : "");
+    return 0;
+}
+
+int cmd_self(const char* in, const char* out)
+{
+    const auto src = open_file(in);
+    std::vector<uint8_t> self((size_t)src->size());
+    src->read(0, self.data(), self.size());
+    const std::vector<uint8_t> elf = decrypt_self(self);
+    write_file(out, elf.data(), elf.size());
+    std::printf("%s: %zu bytes, sha256 %s%s\n", out, elf.size(), sha256_hex(elf).c_str(),
+                sha256_hex(elf) == kEbootSha256 ? " (the 02.51 executable this port is built from)" : "");
     return 0;
 }
 
@@ -142,6 +156,7 @@ int main(int argc, char** argv)
         if (cmd == "install") return cmd_install(argc, argv);
         if (cmd == "iso-ls" && argc == 3) return cmd_iso_ls(argv[2]);
         if (cmd == "pkg-ls" && argc == 3) return cmd_pkg_ls(argv[2]);
+        if (cmd == "self" && argc == 4) return cmd_self(argv[2], argv[3]);
     } catch (const Error& e) {
         std::fprintf(stderr, "\nerror: %s\n", e.what());
         return 1;
