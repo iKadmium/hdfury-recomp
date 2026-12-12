@@ -49,7 +49,7 @@ jobs:
         run: tools/dev.sh cmake --preset ${{ matrix.preset }}
 
       - name: Build
-        run: tools/dev.sh cmake --build --preset ${{ matrix.preset }} --target test_vulkan_backend_smoke
+        run: tools/dev.sh cmake --build --preset ${{ matrix.preset }} --target test_vulkan_backend_smoke hdfury-setup
 
       - name: Vulkan smoke test (lavapipe)
         if: startsWith(matrix.preset, 'linux-')

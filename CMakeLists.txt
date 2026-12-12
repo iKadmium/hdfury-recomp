@@ -26,5 +26,9 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# The setup tool: the user's disc and the game's updates to a data root
+# (needs no game data to build).
+add_subdirectory(setup)
+
 # The game itself; skipped when data/elf/EBOOT.elf is absent (e.g. in CI).
 add_subdirectory(game)

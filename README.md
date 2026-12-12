@@ -1,6 +1,6 @@
 # hdfury-recomp
 
-A static recomp of Wipeout HD / Fury. WIP.
+A static recomp of Wipeout HD / Fury. WIP. Licensed under the GNU GPL v3 (LICENSE).
 
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). See [docs/PLAN.md](docs/PLAN.md)
 for decisions and progress.
@@ -31,3 +31,44 @@ tools/dev.sh cmake --build --preset linux-x64-debug
 ```
 
 Build trees live in the `hdfury-recomp-build` Docker volume.
+
+## Setting up the game files (no Docker)
+
+`hdfury-setup` (built with everything else; `setup/`) turns your disc image and
+the game's four official updates (02.10, 02.30, 02.50, 02.51) into a data root
+(see "Running"). It can fetch the updates from Sony's update server itself:
+
+```sh
+hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --download
+hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --updates data/updates   # or packages you have
+```
+
+It checks the disc is BCES00664 and that all four updates are there, copies
+the disc (2 GB), installs the updates in order, and decrypts the 02.51
+executable, checked against the one this port was built from. `--out <dir>`
+picks where; the default is the per-user data directory the game looks in.
+`tools/prepare-game.sh` (Docker, RPCS3) does the same for development.
+
+## Running
+
+The game reads its files from a *data root*: the layout `tools/prepare-game.sh`
+writes, so the repository's `data/` is one.
+
+```
+<data root>/elf/EBOOT.elf             the decrypted 02.51 executable
+<data root>/extracted/disc/PS3_GAME/  the disc's contents
+<data root>/hdd0/game/BCES00664/      the installed 02.51 patch (saves go in hdd0/ too)
+```
+
+`hdfury <data root>` uses that one. With no arguments it looks, in order, in:
+
+1. `$HDFURY_DATA`;
+2. `data/` next to the executable (a portable install), or next to the
+   AppImage file when run from one;
+3. the per-user data directory: `%LOCALAPPDATA%\hdfury-recomp` on Windows,
+   `$XDG_DATA_HOME/hdfury-recomp` (default `~/.local/share/hdfury-recomp`)
+   elsewhere.
+
+If none is complete it says where it looked and what each lacked. The older
+form, `hdfury <EBOOT.elf> [disc root] [hdd0 root]`, still works
+(`tools/run-windows.sh` and the ARM64 driver use it).
