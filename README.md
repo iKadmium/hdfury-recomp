@@ -72,3 +72,16 @@ writes, so the repository's `data/` is one.
 If none is complete it says where it looked and what each lacked. The older
 form, `hdfury <EBOOT.elf> [disc root] [hdd0 root]`, still works
 (`tools/run-windows.sh` and the ARM64 driver use it).
+
+### Saves
+
+Saves and trophies live in their own folder, apart from the game data, so a
+sync tool (Syncthing, OneDrive, ...) can be pointed at just them:
+
+- Windows: `Saved Games\hdfury-recomp` (in your user folder)
+- Linux: `$XDG_DATA_HOME/hdfury-recomp/saves` (default `~/.local/share/hdfury-recomp/saves`)
+- `HDFURY_SAVES=<dir>` picks another; Android will let you choose the folder.
+
+Each save is a directory in it (`BCES00664-AUTO-`, ...), trophies in
+`trophies/`. Saves a build before this one wrote under `gamedata/` in the
+working directory are copied in the first time the folder is empty.

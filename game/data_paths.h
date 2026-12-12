@@ -31,3 +31,19 @@ bool hdfury_find_game_data(GameData* out, std::string* report);
 
 /* The same check for one directory the user named. */
 bool hdfury_game_data_at(const std::string& root, GameData* out, std::string* missing);
+
+/* The player's save folder, apart from the game data so it can be synced on
+ * its own: $HDFURY_SAVES, else the platform's place -- Windows: the "Saved
+ * Games" folder\hdfury-recomp; elsewhere $XDG_DATA_HOME/hdfury-recomp/saves
+ * (~/.local/share/hdfury-recomp/saves). Each save is a directory straight in
+ * it (BCES00664-AUTO-, ...), trophies in trophies/. Android will offer a
+ * folder of the player's choosing (docs/PLAN.md). */
+std::string hdfury_save_dir();
+
+/* At boot, before anything touches saves: the runtime's saves
+ * ($PS3_SAVEDATA_DIR) and trophies ($PS3_GAMEDATA_ROOT) pointed at the save
+ * folder, unless the environment already sets them. If the folder has no
+ * saves yet, the saves and trophies a build before this one wrote under
+ * ./gamedata (the working directory) are copied in -- copied, not moved.
+ * *note says what was done. */
+void hdfury_use_save_dir(std::string* note);
