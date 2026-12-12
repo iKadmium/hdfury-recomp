@@ -314,6 +314,7 @@ add_executable(hdfury
     jm_trace.cpp
     jm_native.cpp
     edge_submit.cpp
+    data_paths.cpp
     light_probes.cpp
     live_rcs.cpp
     autosave_probe.cpp

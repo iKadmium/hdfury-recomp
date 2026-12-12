@@ -1021,6 +1021,19 @@ to **02.51**) into native executables, built on
    intro (PSN check, logo movie) is skipped by default while developing
    (HDFURY_SKIP_INTRO, game/boot_skip.cpp, #36): turn that off for release,
    or make it a user setting.
+   Decided (2026-12-12): shipping the binaries (lifted code inside) is
+   fine, since users still supply the assets and the original game code;
+   the input is the user's decrypted ISO (leaning; other PS3 recomps also
+   take an extracted folder, or an encrypted Redump image with its .dkey);
+   Linux releases as AppImage (x86-64 and ARM64), Windows as a zip.
+   - Done: the game finds its data root without arguments (README,
+     "Running"; game/data_paths.cpp): $HDFURY_DATA, data/ next to the
+     executable or the AppImage, then the per-user data directory.
+   - Still to do: the setup tool (ISO in; update chain downloaded from
+     Sony's server and verified; decryption; the data root written); the
+     other writable paths (ps3recomp's trophy code writes gamedata/ in the
+     working directory); release defaults and settings; the Windows zip
+     self-contained (the C++ runtime, no D3D12); SDL3; the AppImages.
 
 ## Open questions
 

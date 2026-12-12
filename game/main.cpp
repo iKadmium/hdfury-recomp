@@ -44,6 +44,7 @@
 
 #include "ps3emu/guest_host_thread.h"
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
+#include "data_paths.h"       /* where the game's files are */
 
 #include <atomic>
 #include <filesystem>
@@ -828,19 +829,50 @@ static void set_env(const char* name, const char* value)
 #endif
 }
 
+static void usage(const char* argv0, const std::string& searched)
+{
+    printf("usage: %s [<data root> | <EBOOT.elf> [disc root] [hdd0 root]]\n"
+           "  data root: elf/EBOOT.elf, extracted/disc/PS3_GAME, hdd0/game/BCES00664\n"
+           "             (tools/prepare-game.sh makes one); with none named, one is\n"
+           "             looked for in $HDFURY_DATA, data/ next to the executable (or\n"
+           "             the AppImage), then the per-user data directory\n"
+           "  disc root: directory holding PS3_GAME (/dev_bdvd, /app_home)\n"
+           "  hdd0 root: directory holding game/<title id>/ (/dev_hdd0: patch, saves)\n"
+           "  ($PS3_VFS_ROOT / $PS3_HDD0_ROOT do the same)\n", argv0);
+    if (!searched.empty()) printf("No game data found. Looked in:\n%s", searched.c_str());
+}
+
 int main(int argc, char** argv)
 {
-    if (argc < 2) {
-        printf("usage: %s <EBOOT.elf> [disc root] [hdd0 root]\n"
-               "  disc root: directory holding PS3_GAME (/dev_bdvd, /app_home)\n"
-               "  hdd0 root: directory holding game/<title id>/ (/dev_hdd0: patch, saves)\n"
-               "  ($PS3_VFS_ROOT / $PS3_HDD0_ROOT do the same)\n", argv[0]);
-        return 2;
+    /* The game's files: an EBOOT (and optionally the disc and hdd0 roots) on
+     * the command line, a data root on it, or a data root found in the usual
+     * places (data_paths.h). Command-line roots win over the environment, and
+     * the environment over a root found; the runtime reads both lazily, so
+     * they must be in place before anything touches the VFS. */
+    std::string eboot;
+    {
+        std::error_code ec;
+        const bool named_root = argc >= 2 && std::filesystem::is_directory(argv[1], ec);
+        if (argc >= 2 && !named_root) {
+            eboot = argv[1];
+            if (argc > 2) set_env("PS3_VFS_ROOT", argv[2]);
+            if (argc > 3) set_env("PS3_HDD0_ROOT", argv[3]);
+        } else {
+            GameData gd;
+            std::string report;
+            const bool ok = named_root ? hdfury_game_data_at(argv[1], &gd, &report) : hdfury_find_game_data(&gd, &report);
+            if (!ok) {
+                usage(argv[0], named_root ? std::string("  ") + argv[1] + ": " + report + "\n" : report);
+                return 2;
+            }
+            if (!named_root) printf("[boot] game data: %s\n", report.c_str());
+            eboot = gd.elf;
+            const char* v = getenv("PS3_VFS_ROOT");
+            if (!(v && *v)) set_env("PS3_VFS_ROOT", gd.disc.c_str());
+            const char* h = getenv("PS3_HDD0_ROOT");
+            if (!(h && *h)) set_env("PS3_HDD0_ROOT", gd.hdd0.c_str());
+        }
     }
-    /* Command-line roots win over the environment. Both are read lazily by the
-     * runtime, so they must be in place before anything touches the VFS. */
-    if (argc > 2) set_env("PS3_VFS_ROOT", argv[2]);
-    if (argc > 3) set_env("PS3_HDD0_ROOT", argv[3]);
     if (display_1080()) cellVideoOut_set_resolution(1);   /* CELL_VIDEO_OUT_RESOLUTION_1080 */
     /* The audio mixer SPU task relocates DSP plugins into local store at run
      * time and calls them (LS 0x37xxx-0x39xxx). No lift can exist for those,
@@ -959,20 +991,20 @@ int main(int argc, char** argv)
     printf("=== ps3recomp game runner ===\n");
 
     /* Build extensions (port_extension.h): null unless one is registered. */
-    if (auto prepare = port_extension()->prepare) prepare(argv[1]);
+    if (auto prepare = port_extension()->prepare) prepare(eboot.c_str());
 
     if (!alloc_guest_vm()) {
         fprintf(stderr, "ERROR: could not allocate the guest address space\n");
         return 1;
     }
 
-    uint32_t entry = ppu_load_elf(argv[1]);
+    uint32_t entry = ppu_load_elf(eboot.c_str());
     if (!entry) {
-        fprintf(stderr, "ERROR: could not load %s\n", argv[1]);
+        fprintf(stderr, "ERROR: could not load %s\n", eboot.c_str());
         return 1;
     }
 
-    derive_vfs_root(argv[1]);
+    derive_vfs_root(eboot.c_str());
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
     {
         const char* hdd0 = getenv("PS3_HDD0_ROOT");
@@ -1009,7 +1041,7 @@ int main(int argc, char** argv)
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */
     g_ps3_guest_caller = harness_guest_caller;
-    if (auto start = port_extension()->start) start(argv[1]);
+    if (auto start = port_extension()->start) start(eboot.c_str());
     /* stop runs once at process exit, whichever path ends the run. */
     if (port_extension()->stop) std::atexit(port_extension_stop_once);
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
