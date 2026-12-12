@@ -58,7 +58,9 @@ extern "C" const uint8_t* volatile g_gcm_method_bits;   /* patch 0043 */
 extern "C" uint32_t hdfury_resolve_current(void);         /* native_resolve.cpp */
 extern "C" void hdfury_resolve_check(uint32_t id);
 extern "C" void hdfury_resolve_marker(uint32_t v);
-extern "C" void hdfury_resolve_apply(uint32_t id);
+extern "C" void hdfury_resolve_apply_at(uint32_t id, int last);
+extern "C" int hdfury_rcs_behind(void);
+extern "C" void hdfury_rcs_sync(void);
 extern "C" const rsx_dispatch* hdfury_rcs_state(void);
 extern "C" uint64_t hdfury_rcs_state_gen(int which);
 extern "C" uint8_t g_gcm_method_dirty;
@@ -106,7 +108,7 @@ void on_method(uint32_t ea, uint32_t m, uint32_t v)
 {
     if (g_prev_mobs) g_prev_mobs(ea, m, v);
     if ((m & 0x1FFFCu) == 0x0100u && (v & 0xFF000000u) == kMarkerTag) g_armed = v & 0xFFFFFFu;
-    if ((m & 0x1FFFCu) == 0x0100u && (v >> 24) == 0x52u) hdfury_resolve_apply(v & 0xFFFFFFu);   /* HDFURY_RESOLVE=native: a draw's state */
+    if ((m & 0x1FFFCu) == 0x0100u && ((v >> 24) == 0x52u || (v >> 24) == 0x4Cu)) hdfury_resolve_apply_at(v & 0xFFFFFFu, (v >> 24) == 0x4Cu);   /* HDFURY_RESOLVE=native: a draw's state ('L': the stream's last) */
     if ((m & 0x1FFFCu) == 0x0100u && ((v >> 24) == 0x53u || (v >> 24) == 0x45u)) hdfury_resolve_marker(v);   /* a stream's ends */
     {   /* the active vertex program changed: its identity is recomputed at the next draw */
         const uint32_t mm = m & 0x1FFFCu;
@@ -892,6 +894,7 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
         if (rsx_vk_native_begin(d->depth_handle, &c) != 0 || !nvk_init(&c)) return nullptr;
     }
     rsx_engine_translation t;
+    hdfury_rcs_sync();   /* the engine translates from the walker's registers */
     { const uint64_t t0 = clk_ns();
       const int tr = rsx_draw_engine_translate(&t);
       g_c_tr.add(clk_ns() - t0);
@@ -1786,6 +1789,7 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
     if (surf_mask) {   /* all the render-target units at once, as the engine resolves a draw's */
         uint32_t h[16];
         rsx_be_sampler_desc es[16];
+        hdfury_rcs_sync();   /* the engine resolves them from the walker's registers */
         if (!rsx_draw_engine_texture_units(surf_mask, h, es)) { g_wd_tex++; return 0; }   /* the engine would not bind them: its path decides */
         for (uint32_t u = 0; u < 16; u++) {
             if (!(surf_mask >> u & 1u)) continue;
@@ -2112,7 +2116,17 @@ void rest_census(const rsx_engine_native_draw* d, uint32_t id)
 
 /* The engine's native hook (patch 0042): before the engine fetches the
  * geometry or looks up a pipeline. */
+int native_draw_inner(const rsx_engine_native_draw* d);
+/* The engine's hook. Declining while the walker is behind the native RCS
+ * state (native_resolve.cpp, lazy): the walker is given it first, and -1
+ * has the engine decode the draw again (patch 0048). */
 int native_draw(const rsx_engine_native_draw* d)
+{
+    const int r = native_draw_inner(d);
+    if (r == 0 && hdfury_rcs_behind()) { hdfury_rcs_sync(); return -1; }
+    return r;
+}
+int native_draw_inner(const rsx_engine_native_draw* d)
 {
     const uint32_t id = g_armed;
     g_armed = 0;
@@ -2124,6 +2138,7 @@ int native_draw(const rsx_engine_native_draw* d)
     if (g_ns_st) {
         of_state(g_ns_st, *d, nd, nrs);
         if (ns_mode() == 2) state_check(*d, nd);
+        if (d->rs_drawn) *d->rs_drawn = nrs;   /* the engine's "written" marks follow what is drawn */
         d = &nd;
     }
     census(d, id != 0);
@@ -2329,6 +2344,7 @@ extern "C" int hdfury_native_on(void)
             /* another observer needs every method; nor for an A/B */
             if (!g_prev_mobs && !(getenv("HDFURY_NATIVE_BITS") && *getenv("HDFURY_NATIVE_BITS") == '0')) method_table();
             g_rsx_engine_native = native_draw;
+            g_rsx_engine_unoffered = [] { hdfury_rcs_sync(); };
             if ((g_mode == 5 || g_mode == 6) && !(getenv("HDFURY_NATIVE_LATE") && *getenv("HDFURY_NATIVE_LATE") == '0'))
                 g_rsx_engine_late = late_draw;
             g_rsx_vk_native_close = native_close;

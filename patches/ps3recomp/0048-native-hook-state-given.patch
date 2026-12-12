@@ -1,0 +1,62 @@
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1752,6 +1752,7 @@
+ /* A port's native draw (local patch; rsx_draw_engine.h). */
+ int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
+ int (*volatile g_rsx_engine_late)(const rsx_engine_late_draw* l);
++void (*volatile g_rsx_engine_unoffered)(void);
+ static u64 s_pipeline_key;   /* eng_pipeline_get's last (local patch) */
+ u32 (*volatile g_rsx_engine_scene_read)(u32 handle, u32 tw, u32 th, u32 w, u32 h, u64 serial,
+                                         const rsx_dsp_surface* sf);
+@@ -4144,8 +4145,10 @@
+      * "written" serial. */
+     rsx_engine_native_draw late_nd;
+     int late = 0;
++    rsx_be_render_state nrs;   /* late_nd.rs points here: lives as long as it */
++    int offer = 1;             /* 0 once the port has declined with -1 (rsx_draw_engine.h) */
++redo_native:
+     if (g_rsx_engine_native) {
+-        rsx_be_render_state nrs;
+         rsx_draw_engine_decode_render_state(&g.rsx, &nrs);
+         if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE) nrs.color_mask = 0;
+         const u32 zs = eng_zdepth_get(sf.zeta_location, sf.zeta_offset, sf.clip_w, sf.clip_h);
+@@ -4209,7 +4212,10 @@
+                 }
+             }
+             for (u32 i = 0; i < n_targets; i++) nd.colors[i] = g.surfaces[targets[i]].handle;
+-            if (g_rsx_engine_native(&nd)) {
++            nd.rs_drawn = &nrs;
++            const int took = offer ? g_rsx_engine_native(&nd) : 0;
++            if (took < 0) { offer = 0; goto redo_native; }   /* the walker's state changed: decode it again */
++            if (took) {
+                 g.guest_draws++;
+                 if (nrs.color_mask) eng_surfaces_wrote(targets, n_targets);
+                 if (nrs.depth_test && nrs.depth_write) {
+@@ -4220,6 +4226,8 @@
+             }
+             late_nd = nd;
+             late = 1;
++        } else if (g_rsx_engine_unoffered) {
++            g_rsx_engine_unoffered();   /* not offered: the port gives the walker what it keeps */
+         }
+     }
+ 
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -384,7 +384,16 @@
+     u32 stencil_ref;
+     float blend_color[4];            /* the CONSTANT_COLOR factor, as the engine decodes it */
+     float depth_bounds[2];
++    /* The render state the "written" marks follow (rs's storage): a port
++     * that drew with a render state of its own writes it here. */
++    rsx_be_render_state* rs_drawn;
+ } rsx_engine_native_draw;
++/* The hook may also return -1: declined, after it gave the walker state the
++ * draw reads (a port keeping some of a draw's state itself). The engine then
++ * decodes the draw again from its registers and draws it, without offering
++ * it again. A draw the hook is not offered (no depth target) calls
++ * g_rsx_engine_unoffered first, if set, for the same purpose. */
++extern void (*volatile g_rsx_engine_unoffered)(void);
+ extern int (*volatile g_rsx_engine_native)(const rsx_engine_native_draw* d);
+ /* A port's native draw, offered again (local patch) when the hook above
+  * declined it and the engine has done its own work up to recording it: the

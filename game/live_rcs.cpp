@@ -173,7 +173,7 @@ extern "C" void hdfury_resolve_stream(void);
 extern "C" void hdfury_resolve_material(uint32_t Rc, int after);
 extern "C" int hdfury_resolve_native(void);
 extern "C" void hdfury_resolve_output(uint32_t begin, uint32_t end);
-extern "C" uint32_t hdfury_resolve_mark(void);
+extern "C" uint32_t hdfury_resolve_mark(int last);
 extern "C" int hdfury_resolve_call(int op, uint32_t Rc, uint32_t toc);
 extern "C" void hdfury_resolve_call_after(int op, uint32_t Rc, uint32_t toc, uint32_t out_begin, uint32_t out_end);
 extern "C" void hdfury_resolve_game_ns(int op, uint64_t ns);   /* native_resolve.cpp: what the game's own calls cost */
@@ -324,7 +324,7 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
                    call_state(func_003A5EE8, i + 1); break;
         case 0x30: if (!shadow) { hdfury_framemap_rcs_draw(Rc, a); hdfury_resolve_rcs(Rc); }
                    if (redirect)   /* the draw's state, where the game's commands for it would have been: before the Edge builder's */
-                       if (const uint32_t m = hdfury_resolve_mark()) hdfury_gcm_put2(ctx, rd32(Rc + 0x154), (1u << 18) | 0x0100u, m);
+                       if (const uint32_t m = hdfury_resolve_mark(i + 1 == last_draw)) hdfury_gcm_put2(ctx, rd32(Rc + 0x154), (1u << 18) | 0x0100u, m);
                    call_guest(ctx, func_003A6880, Rc, a);
                    if (!shadow) hdfury_resolve_rcs_done();
                    break;

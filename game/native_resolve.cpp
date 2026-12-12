@@ -427,10 +427,59 @@ namespace {
 rsx_dispatch* g_ns;     /* the walker's thread only */
 bool g_ns_on;           /* inside a stream, every draw so far resolved */
 uint64_t g_ns_gen[2];   /* changes when the vertex program [0] or the transform block's inputs [1] may have */
-struct NSTally { unsigned long long streams = 0, draws = 0, broken = 0, checked = 0, clean = 0; uint64_t ns_begin = 0, ns_apply = 0; };
+/* Lazy (HDFURY_RESOLVE_LAZY, on unless 0): the walker is not given each
+ * draw's state, only the stream's at its last draw (an 'L' marker), and
+ * before anything else reads it (hdfury_rcs_sync: a native draw declining, a
+ * draw not offered to it, a draw whose state is not resolved). What the
+ * stream wrote since the walker was last given it: */
+bool g_behind;
+uint32_t g_tgen = 1, g_rtouch[0x800], g_ctouch[RSX_DSP_NUM_CONSTANTS];
+std::vector<uint16_t> g_treg, g_tcon;
+uint32_t g_tvp_lo = ~0u, g_tvp_hi = 0;   /* program instructions [lo, hi) */
+bool lazy() { static const bool l = !(getenv("HDFURY_RESOLVE_LAZY") && *getenv("HDFURY_RESOLVE_LAZY") == '0'); return l; }
+struct NSTally { unsigned long long streams = 0, draws = 0, broken = 0, checked = 0, clean = 0; uint64_t ns_begin = 0, ns_apply = 0;
+                 unsigned long long lazy = 0, syncs = 0, at_last = 0, on_demand = 0, at_mark = 0, sync_regs = 0, sync_vec4 = 0, sync_vp = 0; };
 NSTally g_nst;
 std::map<uint32_t, unsigned long long> g_nsdiff;
 bool ns_check_on() { static const bool c = getenv("HDFURY_RESOLVE_STATE") && !strcmp(getenv("HDFURY_RESOLVE_STATE"), "check"); return c; }
+void touched_clear()
+{
+    if (++g_tgen == 0) { memset(g_rtouch, 0, sizeof g_rtouch); memset(g_ctouch, 0, sizeof g_ctouch); g_tgen = 1; }
+    g_treg.clear(); g_tcon.clear();
+    g_tvp_lo = ~0u; g_tvp_hi = 0;
+}
+/* Give the walker what the stream wrote since it was last given it: the
+ * values that differ (program instructions in runs, constants, registers). */
+void ns_sync()
+{
+    if (!g_behind) return;
+    const uint64_t t0 = tick();
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    g_nst.syncs++;
+    for (uint32_t i = g_tvp_lo; i < g_tvp_hi;) {
+        if (!memcmp(&w->vp[4 * i], &g_ns->vp[4 * i], 16)) { i++; continue; }
+        uint32_t e = i + 1;
+        while (e < g_tvp_hi && memcmp(&w->vp[4 * e], &g_ns->vp[4 * e], 16)) e++;
+        put(0x1E9C, i);
+        for (uint32_t k = 0; k < 4 * (e - i); k++) put(0x0B80 + 4 * (k & 31), g_ns->vp[4 * i + k]);
+        g_nst.sync_vp += e - i;
+        i = e;
+    }
+    for (const uint16_t c : g_tcon) {
+        if (!memcmp(w->constants[c], g_ns->constants[c], 16)) continue;
+        put(0x1EFC, c);
+        for (int q = 0; q < 4; q++) put(0x1F00 + 4 * q, g_ns->constants[c][q]);
+        g_nst.sync_vec4++;
+    }
+    for (const uint16_t i : g_treg) {
+        if (w->regs[i] == g_ns->regs[i]) continue;
+        put(4u * i, g_ns->regs[i]);
+        g_nst.sync_regs++;
+    }
+    touched_clear();
+    g_behind = false;
+    g_ns_inject += tick() - t0;
+}
 void ns_begin(const rsx_dispatch* w)
 {
     const uint64_t t0 = tick();
@@ -443,6 +492,7 @@ void ns_begin(const rsx_dispatch* w)
     memcpy(g_ns->vp, w->vp, sizeof g_ns->vp);
     memcpy(g_ns->constants, w->constants, sizeof g_ns->constants);
     g_ns_gen[0]++; g_ns_gen[1]++;
+    touched_clear();
     g_ns_on = true;
     g_nst.streams++;
     g_nst.ns_begin += tick() - t0;
@@ -451,14 +501,22 @@ void ns_apply(const Resolved& r)
 {
     const uint64_t t0 = tick();
     for (const auto& c : r.consts)
-        for (uint32_t k = 0; k < c.count && c.reg + k < RSX_DSP_NUM_CONSTANTS; k++) memcpy(g_ns->constants[c.reg + k], &r.values[c.first + 4 * k], 16);
-    if (r.vp_code && r.vp_start + r.vp_count <= RSX_DSP_VP_INSTR)
+        for (uint32_t k = 0; k < c.count && c.reg + k < RSX_DSP_NUM_CONSTANTS; k++) {
+            memcpy(g_ns->constants[c.reg + k], &r.values[c.first + 4 * k], 16);
+            if (g_ctouch[c.reg + k] != g_tgen) { g_ctouch[c.reg + k] = g_tgen; g_tcon.push_back((uint16_t)(c.reg + k)); }
+        }
+    if (r.vp_code && r.vp_start + r.vp_count <= RSX_DSP_VP_INSTR) {
         for (uint32_t i = 0; i < 4 * r.vp_count; i++) g_ns->vp[4 * r.vp_start + i] = rd32(r.vp_code + 4 * i);
+        g_tvp_lo = std::min(g_tvp_lo, r.vp_start);
+        g_tvp_hi = std::max(g_tvp_hi, r.vp_start + r.vp_count);
+    }
     bool vp = r.vp_code != 0, vc = !r.consts.empty();
     for (auto& [m, v] : r.regs) {
-        uint32_t& reg = g_ns->regs[(m >> 2) & 0x7FF];
+        const uint32_t i = (m >> 2) & 0x7FF;
+        uint32_t& reg = g_ns->regs[i];
         if (reg == v) continue;
         reg = v;
+        if (g_rtouch[i] != g_tgen) { g_rtouch[i] = g_tgen; g_treg.push_back((uint16_t)i); }
         if (m == 0x1EA0) vp = true;                    /* the program's start */
         if (m == 0x1EE0 || m == 0x1FF4) vc = true;     /* in the transform block: point state, outputs */
     }
@@ -487,22 +545,33 @@ extern "C" const rsx_dispatch* hdfury_rcs_state(void) { return g_ns_on ? g_ns : 
 /* Changes whenever its vertex program (which 0) or what the transform
  * constant block is built from (1) may have. */
 extern "C" uint64_t hdfury_rcs_state_gen(int which) { return g_ns_gen[which & 1]; }
+/* Is the walker behind the native state (lazy)? Then hdfury_rcs_sync gives
+ * it the state before something of the walker's reads it. */
+extern "C" int hdfury_rcs_behind(void) { return g_behind; }
+extern "C" void hdfury_rcs_sync(void) { if (g_behind) { g_nst.on_demand++; ns_sync(); } }
 
 /* native_render.cpp, at a draw's marker (the walker's thread): the draw's
  * state, before the walker reaches the draw. */
-extern "C" void hdfury_resolve_apply(uint32_t id)
+extern "C" void hdfury_resolve_apply_at(uint32_t id, int last)
 {
     if (mode() != 3) return;
     const Resolved& r = g_res[id % kRing];
     g_nt.draws++;
     g_nst.draws++;
     const bool ok = (r.id & 0xFFFFFFu) == (id & 0xFFFFFFu) && r.valid;
-    if ((r.id & 0xFFFFFFu) != (id & 0xFFFFFFu)) g_nt.lost++;   /* overwritten: the walker is too far behind */
-    else if (!r.valid) g_nt.invalid++;
-    else { const uint64_t t0 = tick(); inject(r); g_ns_inject += tick() - t0; }
-    if (g_ns_on) {
-        if (ok) ns_apply(r);
-        else { g_ns_on = false; g_nst.broken++; }
+    if (!ok) {
+        if ((r.id & 0xFFFFFFu) != (id & 0xFFFFFFu)) g_nt.lost++;   /* overwritten: the walker is too far behind */
+        else g_nt.invalid++;
+        ns_sync();
+        if (g_ns_on) { g_ns_on = false; g_nst.broken++; }
+    } else if (g_ns_on && lazy()) {   /* kept here; the walker given it later */
+        ns_apply(r);
+        g_behind = true;
+        g_nst.lazy++;
+        if (last) { g_nst.at_last++; ns_sync(); }
+    } else {
+        const uint64_t t0 = tick(); inject(r); g_ns_inject += tick() - t0;
+        if (g_ns_on) ns_apply(r);
     }
     if (due()) {
         const double d = (double)std::max(1ull, g_nt.draws);
@@ -525,6 +594,10 @@ extern "C" void hdfury_resolve_apply(uint32_t id)
         const double s = (double)std::max(1ull, g_nst.streams);
         fprintf(stderr, "[resolve] state: %llu streams (%.1f draws each, %llu with one unresolved), %.2f us taking the walker's at a stream's start, "
                 "%.2f us a draw writing the resolved in\n", g_nst.streams, g_nst.draws / s, g_nst.broken, g_nst.ns_begin / s / 1000.0, g_nst.ns_apply / d / 1000.0);
+        fprintf(stderr, "[resolve] state: %llu draws kept here, the walker given the state %llu times (%llu at a stream's last draw, "
+                "%llu on demand, %llu at a marker): %.2f registers, %.2f constants, %.2f program instructions each\n",
+                g_nst.lazy, g_nst.syncs, g_nst.at_last, g_nst.on_demand, g_nst.at_mark, (double)g_nst.sync_regs / std::max(1ull, g_nst.syncs),
+                (double)g_nst.sync_vec4 / std::max(1ull, g_nst.syncs), (double)g_nst.sync_vp / std::max(1ull, g_nst.syncs));
         if (ns_check_on())
             fprintf(stderr, "[resolve] state check: %llu draws, %llu equal to the walker; differing:%s\n", g_nst.checked, g_nst.clean, top(g_nsdiff, 40).c_str());
     }
@@ -580,9 +653,9 @@ extern "C" void hdfury_resolve_game_ns(int op, uint64_t ns)
     g_n_game[i]++;
 }
 /* live_rcs.cpp, at opcode 0x30 (native only): the marker that gives the walker the draw's state. */
-extern "C" uint32_t hdfury_resolve_mark(void)
+extern "C" uint32_t hdfury_resolve_mark(int last)
 {
-    return mode() == 3 && t_current ? 0x52000000u | (t_current & 0xFFFFFFu) : 0;
+    return mode() == 3 && t_current ? (last ? 0x4C000000u : 0x52000000u) | (t_current & 0xFFFFFFu) : 0;
 }
 /* Opcode 0x1C, around its call: did it load the effect (Rc+0xEC changed)? */
 extern "C" void hdfury_resolve_material(uint32_t Rc, int after)
@@ -633,13 +706,14 @@ extern "C" void hdfury_resolve_check(uint32_t id)
     if (!mode()) return;
     if (g_mode == 2) { mirror(id ? &g_res[id % kRing] : nullptr); return; }
     if (g_mode == 1 && id) verify(g_res[id % kRing]);
-    if (g_mode == 3 && g_ns_on && ns_check_on()) ns_check();
+    if (g_mode == 3 && g_ns_on && !g_behind && ns_check_on()) ns_check();
 }
 /* At a stream marker. */
 extern "C" void hdfury_resolve_marker(uint32_t v)
 {
     const rsx_dispatch* w = rsx_draw_engine_state();
     if (mode() == 3) {
+        if (g_behind) { g_nst.at_mark++; ns_sync(); }   /* a stream without its last draw's marker */
         if ((v >> 24) == 0x53) ns_begin(w);
         else g_ns_on = false;
         return;

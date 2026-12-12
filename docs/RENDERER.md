@@ -534,8 +534,22 @@ B. native draws read their render state (and stencil reference, depth
    method flags. HDFURY_NATIVE_STATE=check computes each from both: 597 k
    draws, no difference in any; pictures right, no GPU errors; =0 reads the
    walker's. Injection still on, so no saving yet.
-C. the walker given the state only at a stream's last draw (what follows the
-   stream sees it as before), and on demand when a native draw declines.
+C. lazy (HDFURY_RESOLVE_LAZY, on; =0 gives every draw its state as
+   before): a draw's resolved state goes only into the native state; the
+   walker is given what the stream changed (the differing values) at the
+   stream's last draw (an 'L' marker in place of 'R'), and on demand before
+   it reads it itself: a native draw declining (it then returns -1 and the
+   engine decodes the draw again, patch 0048), a draw not offered to the
+   hook, a pipeline's first translation, render-target texture units. The
+   engine's "written" marks follow the render state drawn (patch 0048).
+   Per stream ~2.9 hand-overs, each ~14 registers, 3.7 constants, 15
+   program instructions. Checked at every draw where the walker was just
+   given the state: equal; pictures right, no GPU errors.
+   Walker cost per draw: laptop 1.6 + 0.17 us -> 0.11 + 0.83 (writing the
+   resolved state in now pays for reading the PPU thread's records first);
+   Odin 1.45 + 0.32 -> 0.25 + 0.67: about 0.85 us a draw less, ~0.2 ms a
+   frame. Odin A-B-B-A (lazy / per draw / per draw / lazy, same clocks):
+   RSX work p50 8.17 / 7.63 / 8.10 / 8.10 ms: within the runs' spread.
 
 So the native renderer can take an RCS draw's whole state from these
 records: programs and inputs from E, constants and textures from the
