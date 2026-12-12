@@ -9,6 +9,7 @@
         <div class="title big">WipEout HD Fury</div>
         <div class="menu">
             <div class="mi f" id="play"><span class="lab">Play</span><span class="small" id="game-line"></span></div>
+            <div class="mi f" id="settings"><span class="lab">Settings</span></div>
             <div class="mi f" id="quit"><span class="lab">Quit</span></div>
         </div>
         <div class="spacer"/>

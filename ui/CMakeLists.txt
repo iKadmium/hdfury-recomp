@@ -31,6 +31,8 @@ add_library(hdfury_ui STATIC
     src/shell.cpp
     src/game_menu.cpp
     src/rml_host.cpp
+    src/settings.cpp
+    src/settings_screen.cpp
     src/vk.cpp
     src/vk_host.cpp
     src/render_vk.cpp

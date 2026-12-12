@@ -239,6 +239,14 @@ Built (`ui/`, patches 0052 and 0053, `patches/SDL/0001`):
   menus with real input events, `HDFURY_MENUS_SHOT` and `shot=` save frames
   (a desktop capture cannot see a Vulkan window); `tools/ppm2png.py`.
 
-Next: Settings (the component kit: tabs, setting rows, the description
-panel, the timed display-mode confirm), About, first run, then the settings
-themselves taking effect. The renderer has no gradients or images yet.
+Settings (2026-12-13): tabs, setting rows (choices, toggles, a slider), the
+description panel and the timed display-mode confirm, from the launcher and
+from the menu over the game; every row does something (README, "Settings"):
+resolution, display mode, edge smoothing, vibration, button prompts, swap
+confirm and back, volume, the save folder, skip intro, start in. Left for
+later, until something stands behind them: Control style (Original, Modern,
+Custom) and button remapping, the frame-rate choice, separate music and
+effects volumes, the game language (the game asks for it itself), Touch
+controls (Android), changing the save folder from the menu.
+
+Next: About, first run. The renderer has no gradients or images yet.

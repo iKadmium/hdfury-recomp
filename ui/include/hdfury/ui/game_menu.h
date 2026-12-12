@@ -28,6 +28,9 @@ public:
     /* Main thread: "resume", "quit" or "" (nothing chosen yet). */
     std::string take_choice();
 
+    /* Shown on Settings, Saves. */
+    void set_save_dir(const std::string& dir);
+
     /* Developer aid: the next frame with the menu on it, saved as a PPM. */
     void save_next_frame(const std::string& path);
 };

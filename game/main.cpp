@@ -47,10 +47,13 @@
 #include "data_paths.h"       /* where the game's files are */
 #include "hdfury/ui/shell.h"   /* the window and the menus */
 #include "hdfury/ui/game_menu.h"   /* the menu over the game */
+#include "hdfury/ui/settings.h"    /* the player's settings */
 #include "hdfury/ui/dev_script.h"   /* scripted input (developer aid) */
 extern "C" void cellPad_hold_input(int hold);
 extern "C" void cellPad_mask_buttons(unsigned mask);
 extern "C" void cellAudio_host_mute(int mute);
+extern "C" void cellAudio_host_volume(float volume);
+extern "C" void cellPad_rumble_enable(int on);
 #include <SDL3/SDL.h>
 
 #include <atomic>
@@ -908,7 +911,7 @@ static int run_windowed(const std::string& eboot)
     }
     const char* l = getenv("HDFURY_LAUNCHER");
     if (!(l && *l == '0')) {
-        const auto choice = shell.run_launcher({"Europe \xC2\xB7 02.51", "hdfury-recomp (development build)"});
+        const auto choice = shell.run_launcher({"Europe \xC2\xB7 02.51", "hdfury-recomp (development build)", hdfury_save_dir()});
         if (choice == hdfury::ui::LauncherChoice::Quit) return 0;
     }
     shell.release_gpu();
@@ -934,6 +937,7 @@ static int run_windowed(const std::string& eboot)
      * game is paused: no frames, its sound muted, its pads at rest. */
     hdfury::ui::GameMenu& menu = hdfury::ui::GameMenu::get();
     menu.install();
+    menu.set_save_dir(hdfury_save_dir());
     cellPad_mask_buttons(1u << 0);   /* CELL_PAD_CTRL_SELECT */
     auto set_paused = [&](bool on) {
         if (on) menu.open(); else menu.close();
@@ -952,6 +956,7 @@ static int run_windowed(const std::string& eboot)
     /* Steam's desktop configuration sends a key along with each pad button
      * (B is also Esc): a key within this long of a pad press is that echo. */
     Uint64 last_pad_ms = 0;
+    uint64_t seen_settings = hdfury::ui::Settings::get().generation();
     const float density = SDL_GetWindowPixelDensity(w);
 
     /* HDFURY_GAME_SCRIPT (developer aid): steps once the game runs, one a
@@ -982,6 +987,18 @@ static int run_windowed(const std::string& eboot)
             if (choice == "resume") set_paused(false);
             else if (choice == "quit") { set_paused(false); request_quit(); }
         }
+        /* Live settings (Settings, from the menu over the game). */
+        if (const uint64_t g = hdfury::ui::Settings::get().generation(); g != seen_settings) {
+            seen_settings = g;
+            const hdfury::ui::Settings& s = hdfury::ui::Settings::get();
+            cellAudio_host_volume(s.volume / 100.0f);
+            cellPad_rumble_enable(s.vibration ? 1 : 0);
+            const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
+            if (full != s.fullscreen) {
+                if (SDL_SetWindowFullscreen(w, s.fullscreen)) { if (s.fullscreen) SDL_HideCursor(); else SDL_ShowCursor(); }
+                rsx_vulkan_backend_window_changed();
+            }
+        }
         if (!SDL_WaitEventTimeout(&e, menu.is_open() ? 8 : 50)) continue;
         do {
             const bool open = menu.is_open();
@@ -1000,14 +1017,15 @@ static int run_windowed(const std::string& eboot)
                 if (!open && e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) set_paused(true);
                 else if (open) menu.input(e);
                 break;
+            case SDL_EVENT_GAMEPAD_BUTTON_UP:   /* releases too: the menu's held-direction repeat stops on them */
             case SDL_EVENT_GAMEPAD_AXIS_MOTION:
                 if (open) menu.input(e);
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
-                    const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
-                    if (SDL_SetWindowFullscreen(w, !full)) { if (full) SDL_ShowCursor(); else SDL_HideCursor(); }
-                    rsx_vulkan_backend_window_changed();
+                    /* The setting follows F11; the loop above applies it. */
+                    hdfury::ui::Settings::get().fullscreen = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) == 0;
+                    hdfury::ui::Settings::get().changed();
                     break;
                 }
                 if (last_pad_ms && SDL_GetTicks() - last_pad_ms < 150) break;   /* a pad button's key echo */
@@ -1064,6 +1082,18 @@ int main(int argc, char** argv)
         std::string note;
         hdfury_use_save_dir(&note);
         printf("[boot] %s\n", note.c_str());
+    }
+    /* The player's settings (settings.h): those read at start go into the
+     * environment unless it already says (developer runs win); the live ones
+     * are set now and again whenever they change (run_windowed). */
+    {
+        hdfury::ui::Settings& s = hdfury::ui::Settings::get();
+        std::string note;
+        s.load(&note);
+        printf("[boot] %s\n", note.c_str());
+        s.apply_at_start();
+        cellAudio_host_volume(s.volume / 100.0f);
+        cellPad_rumble_enable(s.vibration ? 1 : 0);
     }
     if (display_1080()) cellVideoOut_set_resolution(1);   /* CELL_VIDEO_OUT_RESOLUTION_1080 */
     /* The audio mixer SPU task relocates DSP plugins into local store at run
