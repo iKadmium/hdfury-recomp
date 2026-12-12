@@ -1771,12 +1771,15 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
     const rsx_dispatch* ts = st();                     /* the material's */
     if (!g_default_sampler) { rsx_be_sampler_desc z{}; g_default_sampler = rsx_vk_native_sampler(&z); }
     VkImageView views[16]; VkSampler samps[16];
-    /* A unit whose registers (its 8-word block and control3) are what they
-     * were when it last resolved to a native texture takes that view and
-     * sampler again; render targets are resolved every draw. */
-    struct TexMemo { uint32_t key[9]; unsigned frame; int cube; VkImageView view; VkSampler samp; bool ok; };
-    const unsigned frame = cellGcm_flip_request_count();   /* the memo serves within a frame: the texture is checked for writes once a frame */
-    static TexMemo memo[16];
+    /* A texture whose registers (its 8-word block and control3) resolved to a
+     * view and sampler earlier this frame takes them again, whichever unit and
+     * material it is on now; one that was a render target goes straight to
+     * the engine's resolution. A table by those registers, emptied each frame
+     * (the texture is checked for writes once a frame). */
+    struct TexMemo { uint32_t key[9]; unsigned frame; int cube; VkImageView view; VkSampler samp; bool ok, target; };
+    const unsigned frame = cellGcm_flip_request_count();
+    constexpr uint32_t kMemo = 1024;
+    static TexMemo memo[kMemo];
     static VkImageView unbound[2];
     if (!unbound[0]) { unbound[0] = rsx_vk_native_unbound_view(0); unbound[1] = rsx_vk_native_unbound_view(1); }
     uint32_t surf_mask = 0;   /* units the engine resolved (render targets) */
@@ -1788,18 +1791,35 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
         uint32_t key[9];
         for (uint32_t i = 0; i < 8; i++) key[i] = rsx_dsp_reg(ts, 0x1A00u + 32u * u + 4u * i);
         key[8] = rsx_dsp_reg(ts, 0x1840u + 4u * u);
-        TexMemo& tm = memo[u];
-        if (tm.ok && tm.frame == frame && tm.cube == cube && !memcmp(tm.key, key, sizeof key)) {
-            views[u] = tm.view; samps[u] = tm.samp;
+        uint32_t hk = 2166136261u ^ (uint32_t)cube;
+        for (uint32_t i = 0; i < 9; i++) hk = (hk ^ key[i]) * 16777619u;
+        TexMemo* tp = nullptr;
+        for (uint32_t probe = 0; probe < 4; probe++) {   /* a few slots; else the first is taken over */
+            TexMemo& c = memo[(hk + probe) & (kMemo - 1)];
+            if (c.ok && c.frame == frame && c.cube == cube && !memcmp(c.key, key, sizeof key)) { tp = &c; break; }
+        }
+        if (tp) {
+            if (tp->target) { surf_mask |= 1u << u; continue; }
+            views[u] = tp->view; samps[u] = tp->samp;
             continue;
         }
+        TexMemo* free_slot = &memo[hk & (kMemo - 1)];
+        for (uint32_t probe = 0; probe < 4; probe++) {
+            TexMemo& c = memo[(hk + probe) & (kMemo - 1)];
+            if (!c.ok || c.frame != frame) { free_slot = &c; break; }
+        }
+        TexMemo& tm = *free_slot;
         tm.ok = false;
         rsx_dsp_texture t;
         rsx_dsp_get_texture(ts, u, &t);
         if (!t.enabled) continue;
         static const bool eng_tex = getenv("HDFURY_NATIVE_ENGTEX") != nullptr;   /* diagnostics: every unit through the engine */
         const long long hnd = eng_tex ? -1 : native_texture(t);
-        if (hnd < 0) { surf_mask |= 1u << u; continue; }   /* a render target: resolved below, with the others */
+        if (hnd < 0) {   /* a render target: resolved below, with the others */
+            surf_mask |= 1u << u;
+            memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.ok = true; tm.target = true;
+            continue;
+        }
         if (hnd == 0) { g_wd_tex++; return 0; }
         if (VkImageView iv = rsx_vk_native_texture_view((uint32_t)hnd, cube)) {
             views[u] = iv;
@@ -1808,7 +1828,7 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
             samps[u] = rsx_vk_native_sampler(&sd);
         }
         if (!views[u] || !samps[u]) { g_wd_tex++; return 0; }
-        memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.view = views[u]; tm.samp = samps[u]; tm.ok = true;
+        memcpy(tm.key, key, sizeof key); tm.frame = frame; tm.cube = cube; tm.view = views[u]; tm.samp = samps[u]; tm.ok = true; tm.target = false;
     }
     if (surf_mask) {   /* all the render-target units at once, as the engine resolves a draw's */
         uint32_t h[16];
