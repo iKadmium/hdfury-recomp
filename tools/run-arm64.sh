@@ -34,11 +34,13 @@ if [ "$local_sum" != "$remote_sum" ]; then
 fi
 scp -q -o BatchMode=yes "$ROOT/tools/arm64/drive.sh" "$HOST:hdfury/drive.sh"
 
-# The runtime settings to pass through, quoted for the remote shell.
+# The runtime settings to pass through, quoted for the remote shell (and the
+# display: WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 shows a
+# window on the device's desktop session).
 envs=""
 while IFS='=' read -r k v; do
     case "$k" in
-        PS3RECOMP_*|PS3_*|HDFURY_*|AUDIO_*|SPU_*|SPURS_*|RSX_*|VK_*|GCM_*|EDGE_*|DRIVE_*)
+        PS3RECOMP_*|PS3_*|HDFURY_*|AUDIO_*|SPU_*|SPURS_*|RSX_*|VK_*|GCM_*|EDGE_*|DRIVE_*|SDL_*|WAYLAND_DISPLAY|XDG_RUNTIME_DIR)
             [ "$k" = HDFURY_ARM64_HOST ] && continue
             envs+="$k=$(printf %q "$v") " ;;
     esac

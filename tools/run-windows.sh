@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copy the Windows build out of the Docker build volume and run it on the host.
 #   tools/run-windows.sh [preset]
-# Default preset: windows-x64-debug. Game data paths are the ones
+# Default preset: windows-x64-release. Game data paths are the ones
 # tools/prepare-game.sh lays out under data/. Output goes to out/<preset>/.
 #
 # Useful environment (prefix the command, e.g. HDFURY_WATCHDOG=60 tools/run-windows.sh):
@@ -12,7 +12,7 @@
 #   HDFURY_SKIP_INTRO=0              play the intro (PSN check, logo movie); skipped by default
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PRESET="${1:-windows-x64-debug}"
+PRESET="${1:-windows-x64-release}"
 export MSYS_NO_PATHCONV=1
 HOST_ROOT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))"
 

@@ -73,6 +73,18 @@ If none is complete it says where it looked and what each lacked. The older
 form, `hdfury <EBOOT.elf> [disc root] [hdd0 root]`, still works
 (`tools/run-windows.sh` and the ARM64 driver use it).
 
+### Menus
+
+The game opens on a launcher (Play, Quit). In the game, **Select** opens
+the menu over it (Esc on a keyboard): the game pauses, its sound is muted,
+and B, Select or Start resume. Select is the menu's alone; the game never
+sees it. F11 or Alt+Enter switches fullscreen. `HDFURY_LAUNCHER=0` starts
+straight in the game; `PS3RECOMP_VK_WINDOW=0` runs headless (no window,
+no menus). The design and plans: [docs/MENUS.md](docs/MENUS.md).
+
+On handhelds whose controls go through InputPlumber (the Odin on Armada
+OS), the controller is found with or without Steam running.
+
 ### Saves
 
 Saves and trophies live in their own folder, apart from the game data, so a

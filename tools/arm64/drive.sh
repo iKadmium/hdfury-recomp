@@ -8,6 +8,21 @@
 # Output in ~/hdfury/out: race.log, ff_NNN.ppm.
 set -uo pipefail
 cd "$HOME/hdfury"
+
+# Never two games at once: they fill the device's memory between them and it
+# swaps until everything freezes. Found by executable, not by name (the game
+# renames its main thread, which renames the process, so pkill -x misses it).
+# A game already running (the player's, or a stuck test) is left alone and
+# this run does not start.
+for p in /proc/[0-9]*; do
+    exe=$(readlink "$p/exe" 2>/dev/null) || continue
+    case "$(basename "${exe% (deleted)}")" in
+        hdfury)
+            echo "[drive] not starting: a game is already running (pid ${p#/proc/}, $(ps -o etimes= -p "${p#/proc/}" | tr -d ' ') s, $exe)" >&2
+            exit 3 ;;
+    esac
+done
+
 AFTER="${1:-60}"
 OUT="$PWD/out"
 rm -rf "$OUT"; mkdir -p "$OUT"

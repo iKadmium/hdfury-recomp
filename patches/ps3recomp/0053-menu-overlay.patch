@@ -1,0 +1,283 @@
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -170,6 +170,10 @@
+ /* Output mix buffer (stereo, one block worth) */
+ static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+ 
++/* The host mutes the game while a menu is over it (local patch). */
++static volatile int s_host_mute;
++void cellAudio_host_mute(int mute) { s_host_mute = mute; }
++
+ /* ---------------------------------------------------------------------------
+  * Host audio output backend
+  * -----------------------------------------------------------------------*/
+@@ -687,6 +691,7 @@
+             if ((++_n % 200) == 0 || (pk > 0.001f && _n < 40))
+                 fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
+         audio_dump_mix();
++        if (s_host_mute) memset(s_mix_buffer, 0, sizeof(float) * 2 * CELL_AUDIO_BLOCK_SAMPLES);   /* menu open (local patch) */
+         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+         /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
+         { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
+@@ -765,6 +770,7 @@
+ 
+         audio_mix_one_block();
+         audio_dump_mix();
++        if (s_host_mute) memset(s_mix_buffer, 0, sizeof(float) * 2 * CELL_AUDIO_BLOCK_SAMPLES);   /* menu open (local patch) */
+         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+         audio_notify_event_queues();
+         /* AUDIO_PEAK=1: the loudest sample of every second of mixed output (187.5 blocks of 256). */
+--- a/libs/audio/cellAudio.h
++++ b/libs/audio/cellAudio.h
+@@ -72,6 +72,9 @@
+ /* NID: 0x0B168F92 */
+ s32 cellAudioInit(void);
+ 
++/* Host side (local patch): 1 silences the game (a menu is over it); 0 lets it play. */
++void cellAudio_host_mute(int mute);
++
+ /* NID: 0xCA5AC370 */
+ s32 cellAudioQuit(void);
+ 
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -105,6 +105,10 @@
+  * open (local patch): nothing pressed, sticks centred, keyboard ignored. */
+ static volatile int s_pad_held;
+ void cellPad_hold_input(int hold) { s_pad_held = hold; }
++/* Buttons the host keeps for itself (local patch): never reported to the game
++ * (e.g. Select, which opens the port's menu). CELL_PAD_CTRL_* bits. */
++static volatile unsigned s_pad_mask;
++void cellPad_mask_buttons(unsigned mask) { s_pad_mask = mask; }
+ 
+ #if PAD_BACKEND_SDL2
+ /* PS3 port i's controller, by SDL instance id (-1 = none); the port keeps the
+@@ -466,6 +470,7 @@
+         if (gp->wButtons & XINPUT_GAMEPAD_A)              btns |= CELL_PAD_CTRL_CROSS;
+         if (gp->wButtons & XINPUT_GAMEPAD_X)              btns |= CELL_PAD_CTRL_SQUARE;
+ 
++        btns &= (u16)~s_pad_mask;   /* the host's own buttons (local patch) */
+         s_host_state[i].buttons = btns;
+ 
+         /* Analog sticks. PS3 Y axis is inverted vs XInput (up = 0). Reflect about
+@@ -684,6 +689,7 @@
+         if (lt > 3000) btns |= CELL_PAD_CTRL_L2;
+         if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
+ 
++        btns &= (u16)~s_pad_mask;   /* the host's own buttons (local patch) */
+         s_host_state[i].buttons = btns;
+ 
+         /* Analog sticks */
+--- a/libs/input/cellPad.h
++++ b/libs/input/cellPad.h
+@@ -179,6 +179,9 @@
+ /* Host side (local patch): 1 holds every pad at rest -- nothing pressed,
+  * sticks centred -- while a menu over the game takes the input; 0 lets go. */
+ void cellPad_hold_input(int hold);
++/* Host side (local patch): buttons (CELL_PAD_CTRL_* bits) never reported to
++ * the game -- the host keeps them for itself (Select opens the port's menu). */
++void cellPad_mask_buttons(unsigned mask);
+ 
+ /* NID: 0x4D9B75D5 */
+ s32 cellPadEnd(void);
+--- /dev/null
++++ b/libs/video/rsx_vk_overlay.h
+@@ -0,0 +1,53 @@
++/*
++ * rsx_vk_overlay.h -- a port's drawing over the game's frame (local patch).
++ *
++ * When a port sets g_rsx_vk_overlay, every frame shown in the window passes
++ * through it after the frame has been blitted into the swapchain image and
++ * before it is presented. The image is in TRANSFER_DST_OPTIMAL (written by a
++ * transfer); cb is recording and will be submitted to the backend's queue.
++ * The overlay returns 0 to leave the image alone, or 1 after it has drawn
++ * and left the image in PRESENT_SRC_KHR. It runs on whichever thread shows
++ * the frame. Uploads of its own go through rsx_vulkan_backend_queue_submit.
++ */
++#ifndef RSX_VK_OVERLAY_H
++#define RSX_VK_OVERLAY_H
++
++#ifndef VK_NO_PROTOTYPES
++#define VK_NO_PROTOTYPES
++#endif
++#include <stdint.h>
++#include <vulkan/vulkan.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct rsx_vk_overlay_frame {
++    VkInstance instance;
++    VkPhysicalDevice phys;
++    VkDevice device;
++    uint32_t queue_family;
++    PFN_vkGetInstanceProcAddr get_instance_proc_addr;
++    VkCommandBuffer cb;
++    VkImage image;             /* the swapchain image, TRANSFER_DST_OPTIMAL */
++    uint32_t image_index, image_count;
++    VkFormat format;
++    VkExtent2D extent;
++    uint64_t swapchain_generation;   /* changes whenever the images do */
++    uint32_t frame_x, frame_y, frame_w, frame_h;   /* where the game's frame is in it */
++} rsx_vk_overlay_frame;
++
++extern int (*g_rsx_vk_overlay)(const rsx_vk_overlay_frame* frame);
++
++/* The backend's queue, under its lock: a port's own submissions (uploads). */
++VkResult rsx_vulkan_backend_queue_submit(const VkSubmitInfo* submit, VkFence fence);
++
++/* Shows the last frame again, through the overlay: for a paused game, whose
++ * frames have stopped. 0 when nothing could be shown. */
++int rsx_vulkan_backend_present_again(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RSX_VK_OVERLAY_H */
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -69,6 +69,7 @@
+ #include <dlfcn.h>
+ #endif
+ #include "rsx_vk_thread.h"
++#include "rsx_vk_overlay.h"   /* a port's menus over the frame (local patch) */
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -256,6 +257,9 @@
+     VkSurfaceKHR     surface;
+     VkSwapchainKHR   swapchain;
+     VkExtent2D       sc_extent;
++    VkFormat         sc_format;       /* local patch: for a port's overlay */
++    int              sc_color_ok;     /* swapchain images can be drawn on   */
++    uint64_t         sc_generation;   /* bumped on every swapchain made     */
+     u32              sc_count;
+     VkImage          sc_images[8];
+     VkSemaphore      sc_done[8];      /* per image: the present waits on it */
+@@ -2037,7 +2041,8 @@
+         .surface = s_vk.surface, .minImageCount = count,
+         .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace,
+         .imageExtent = ext, .imageArrayLayers = 1,
+-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        /* + colour attachment where offered (local patch): a port draws its menus on it */
++        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         .preTransform = caps.currentTransform, .compositeAlpha = alpha,
+         .presentMode = VK_PRESENT_MODE_FIFO_KHR,   /* the one mode every driver has */
+@@ -2049,6 +2054,9 @@
+     s_vk.swapchain = VK_NULL_HANDLE;
+     if (r != VK_SUCCESS) { VK_LOG("vkCreateSwapchainKHR failed (VkResult %d)\n", (int)r); return -1; }
+     s_vk.swapchain = sc;
++    s_vk.sc_format = fmt.format;
++    s_vk.sc_color_ok = (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
++    s_vk.sc_generation++;   /* a port's overlay remakes its views */
+ 
+     u32 n = 0;
+     VK_CHECK(pvkGetSwapchainImagesKHR(s_vk.device, sc, &n, NULL), "vkGetSwapchainImagesKHR");
+@@ -2142,6 +2150,18 @@
+     pvkCmdBlitImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
+                     s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     1, &blit, VK_FILTER_LINEAR);
++    /* A port's overlay (local patch: the menus over the game) draws on the
++     * image now; when it did, it left the image ready to present. */
++    if (g_rsx_vk_overlay && s_vk.sc_color_ok) {
++        const rsx_vk_overlay_frame f = {
++            .instance = s_vk.instance, .phys = s_vk.phys, .device = s_vk.device,
++            .queue_family = s_vk.queue_family, .get_instance_proc_addr = pvkGetInstanceProcAddr,
++            .cb = cb, .image = s_vk.sc_images[idx], .image_index = idx, .image_count = s_vk.sc_count,
++            .format = s_vk.sc_format, .extent = s_vk.sc_extent, .swapchain_generation = s_vk.sc_generation,
++            .frame_x = fit.x, .frame_y = fit.y, .frame_w = fit.w, .frame_h = fit.h,
++        };
++        if (g_rsx_vk_overlay(&f)) return;
++    }
+     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+     b.dstAccessMask = 0;
+     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+@@ -2204,6 +2224,85 @@
+     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+ }
+ 
++/* Local patch: a port's overlay (rsx_vk_overlay.h). */
++int (*g_rsx_vk_overlay)(const rsx_vk_overlay_frame* frame);
++
++VkResult rsx_vulkan_backend_queue_submit(const VkSubmitInfo* submit, VkFence fence)
++{
++    if (!s_vk.device) return VK_ERROR_DEVICE_LOST;
++    return vk_queue_submit(submit, fence);
++}
++
++/* Its own command buffer, fence and acquire semaphore: the present slots'
++ * buffers may still be in flight (direct presents are not waited for). */
++static VkCommandBuffer s_again_cb;
++static VkFence s_again_fence;
++static VkSemaphore s_again_acquire;
++static int s_again_busy;
++
++int rsx_vulkan_backend_present_again(void)
++{
++    if (!s_vk.device || !s_vk.windowed) return 0;
++    pthread_mutex_lock(&s_vk.present_mu);
++    int shown = 0;
++    if (!s_again_cb) {
++        VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++                                           .commandPool = s_vk.present_pool,
++                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
++        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++        VkSemaphoreCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
++        if (pvkAllocateCommandBuffers(s_vk.device, &ai, &s_again_cb) != VK_SUCCESS ||
++            pvkCreateFence(s_vk.device, &fi, NULL, &s_again_fence) != VK_SUCCESS ||
++            pvkCreateSemaphore(s_vk.device, &si, NULL, &s_again_acquire) != VK_SUCCESS) {
++            VK_LOG("present again: could not make its command buffer\n");
++            s_again_cb = VK_NULL_HANDLE;
++            pthread_mutex_unlock(&s_vk.present_mu);
++            return 0;
++        }
++    }
++    if (s_again_busy) {
++        pvkWaitForFences(s_vk.device, 1, &s_again_fence, VK_TRUE, UINT64_MAX);
++        s_again_busy = 0;
++    }
++    int window = s_vk.windowed && (s_vk.swapchain || s_vk_resized) && !vk_window_hidden();
++    if (window && s_vk_resized) {
++        vk_swapchain_lost();
++        window = s_vk.windowed && s_vk.swapchain && !s_vk_resized;
++    }
++    u32 idx = 0;
++    if (window) {
++        const VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, 100000000ull, s_again_acquire,
++                                                  VK_NULL_HANDLE, &idx);
++        if (r == VK_ERROR_OUT_OF_DATE_KHR) { vk_swapchain_lost(); window = 0; }
++        else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) window = 0;
++    }
++    if (window) {
++        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
++        pvkResetCommandBuffer(s_again_cb, 0);
++        pvkBeginCommandBuffer(s_again_cb, &bi);
++        vk_record_window_blit(s_again_cb, idx);   /* s_vk.color still holds the last frame shown */
++        pvkEndCommandBuffer(s_again_cb);
++        const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
++        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++                            .waitSemaphoreCount = 1, .pWaitSemaphores = &s_again_acquire, .pWaitDstStageMask = &wait,
++                            .commandBufferCount = 1, .pCommandBuffers = &s_again_cb,
++                            .signalSemaphoreCount = 1, .pSignalSemaphores = &s_vk.sc_done[idx] };
++        pvkResetFences(s_vk.device, 1, &s_again_fence);
++        if (vk_queue_submit(&si, s_again_fence) == VK_SUCCESS) {
++            s_again_busy = 1;
++            VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
++                                    .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sc_done[idx],
++                                    .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx };
++            const VkResult r = vk_queue_present(&pi);
++            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
++            shown = 1;
++        }
++    }
++    pthread_mutex_unlock(&s_vk.present_mu);
++    return shown;
++}
++
+ static double vk_now_seconds(void)
+ {
+     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);

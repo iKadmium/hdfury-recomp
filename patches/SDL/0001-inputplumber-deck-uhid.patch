@@ -1,0 +1,12 @@
+diff --git a/src/joystick/controller_list.h b/src/joystick/controller_list.h
+index 6157bfc1a..840f97ba6 100644
+--- a/src/joystick/controller_list.h
++++ b/src/joystick/controller_list.h
+@@ -644,6 +644,7 @@ static const ControllerDescription_t arrControllers[] = {
+ 	{ MAKE_CONTROLLER_ID( 0x28de, 0x1201 ), k_eControllerType_SteamControllerV2, NULL },	// Valve wired Steam Controller (HEADCRAB)
+ 	{ MAKE_CONTROLLER_ID( 0x28de, 0x1202 ), k_eControllerType_SteamControllerV2, NULL },	// Valve Bluetooth Steam Controller (HEADCRAB)
+ 	{ MAKE_CONTROLLER_ID( 0x28de, 0x1205 ), k_eControllerType_SteamControllerNeptune, NULL },	// Valve Steam Deck Builtin Controller
++	{ MAKE_CONTROLLER_ID( 0x28de, 0x12f0 ), k_eControllerType_SteamControllerNeptune, NULL },	// InputPlumber deck-uhid (Steam Deck protocol; hdfury local patch)
+ 	{ MAKE_CONTROLLER_ID( 0x28de, 0x1302 ), k_eControllerType_SteamControllerTriton, NULL },	// Valve Steam Triton Controller
+ 	{ MAKE_CONTROLLER_ID( 0x28de, 0x1303 ), k_eControllerType_SteamControllerTriton, NULL },	// Valve Steam Triton Controller (BLE)
+ 	{ MAKE_CONTROLLER_ID( 0x28de, 0x1304 ), k_eControllerType_SteamControllerTriton, NULL },	// Valve Steam Proteus Dongle (Proprietary)

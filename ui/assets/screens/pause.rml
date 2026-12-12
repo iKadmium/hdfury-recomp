@@ -1,0 +1,24 @@
+<rml>
+<head>
+    <title>Paused</title>
+    <link type="text/rcss" href="menus.rcss"/>
+</head>
+<body class="overlay">
+    <div class="panel">
+        <div class="content">
+            <div class="eyebrow">PAUSED</div>
+            <div class="title">WipEout HD Fury</div>
+            <div class="menu">
+                <div class="mi f" id="resume"><span class="lab">Resume</span></div>
+                <div class="mi f" id="quit"><span class="lab">Quit game</span></div>
+            </div>
+            <div class="spacer"/>
+        </div>
+        <div class="hints">
+            <span class="left"></span>
+            <div class="hint"><span class="glyph" id="glyph-back">B</span><span>Resume</span></div>
+            <div class="hint"><span class="glyph" id="glyph-confirm">A</span><span>Select</span></div>
+        </div>
+    </div>
+</body>
+</rml>

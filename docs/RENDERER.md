@@ -587,3 +587,19 @@ walker rebuilds for the same draw, before any draw relies on it.
   marker into the segment; the walker hands the marker to the native
   renderer, which draws into the same Vulkan targets at that point of the
   frame.
+
+## Known issues (to chase)
+
+- **The ship's shadow is in the ship's colours** (reported on the Odin,
+  2026-12-13; Steam screenshots kept outside the repo). The shadow sits where
+  the light puts it, but instead of a dark shape it is the craft's livery and
+  lighting, flattened: teal in the blue tunnel sections, yellow elsewhere.
+  Stable, not flickering; the colour changes with the track section, as the
+  light probes do. Suspect: the 512x512 colour target the game draws each
+  race frame (2 draws, see "Zone mode") is the ship seen from the light, meant
+  to be drawn with a flat shadow material; drawn natively with the ship's own
+  material it would project the livery. To check: dump that target in a race
+  (a dark silhouette expected), and run the track with `HDFURY_NATIVE=0` and
+  with the light-probe switches (`HDFURY_PROBES_GPU=0`,
+  `HDFURY_LIGHT_PROBES=0`). The start straight the drive scripts reach does
+  not show it; it needs the reported track.

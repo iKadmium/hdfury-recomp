@@ -45,6 +45,13 @@
 #include "ps3emu/guest_host_thread.h"
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 #include "data_paths.h"       /* where the game's files are */
+#include "hdfury/ui/shell.h"   /* the window and the menus */
+#include "hdfury/ui/game_menu.h"   /* the menu over the game */
+#include "hdfury/ui/dev_script.h"   /* scripted input (developer aid) */
+extern "C" void cellPad_hold_input(int hold);
+extern "C" void cellPad_mask_buttons(unsigned mask);
+extern "C" void cellAudio_host_mute(int mute);
+#include <SDL3/SDL.h>
 
 #include <atomic>
 #include <filesystem>
@@ -304,6 +311,12 @@ static DWORD WINAPI hitch_sampler(LPVOID)
 extern "C" void ppu_gcm_pump(void);
 extern "C" void* cellGcm_fifo_kick_event(void);
 static volatile LONG g_vblank_thread = 0;
+
+/* The menu over the game is open (run_windowed): no vblanks, no flips, no
+ * FIFO drain, so the game waits where it is, as it would for a stalled RSX;
+ * the frame clock shows the last frame again with the menu on it. */
+static std::atomic<int> g_menu_paused{0};
+extern "C" int rsx_vulkan_backend_present_again(void);
 static void vblank_clock(void*)
 {
     SetThreadDescription(GetCurrentThread(), L"vblank");
@@ -327,6 +340,7 @@ static void vblank_clock(void*)
             if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t, INFINITE);
         }
         do { YieldProcessor(); QueryPerformanceCounter(&n); } while ((double)n.QuadPart < next);
+        if (g_menu_paused.load(std::memory_order_acquire)) { next += period; continue; }   /* paused: no vblank */
         hdfury_tl('V', 0, 0);
         cellGcmTickVBlank();
         cellGcmTickFlip();
@@ -390,6 +404,17 @@ static DWORD WINAPI frame_clock(LPVOID)
          * a ring recycle, and, opted in, an SPU write of put). Nothing kicks:
          * the same 4 ms. GCM_FIFO_KICK=0 restores the plain sleep. */
         cellGcm_fifo_kick_wait(4);
+        if (g_menu_paused.load(std::memory_order_acquire)) {
+            /* The menu is open: the last frame again, with the menu on it, ~60 Hz
+             * (the window's own pace), and the close request still heard. */
+            if (rsx_ok) {
+                rsx_vulkan_backend_present_again();
+                if (rsx_backend_pump() != 0) { rsx_ok = 0; ps3_host_quit("window closed"); }
+            }
+            Sleep(12);
+            next_tick = GetTickCount64();
+            continue;
+        }
         ULONGLONG now = GetTickCount64();
 
         int fired = 0;
@@ -842,6 +867,166 @@ static void usage(const char* argv0, const std::string& searched)
     if (!searched.empty()) printf("No game data found. Looked in:\n%s", searched.c_str());
 }
 
+static int boot_game(const std::string& eboot);
+
+/* ---------------------------------------------------------------------------
+ * The window, the menus and the game's thread (docs/MENUS.md)
+ *
+ * With a window, the main thread owns it and its events (SDL on Windows
+ * needs one thread for both). The launcher runs first; on Play the menus let
+ * go of the GPU, the runtime adopts the window, the game boots on a thread
+ * of its own (the 256 MB host stack every guest thread gets), and the main
+ * thread goes on pumping the window's events, passing resizes and close
+ * requests to the runtime. The process ends when the game does (exit).
+ * HDFURY_LAUNCHER=0 boots straight into the game in that window; headless
+ * runs (PS3RECOMP_VK_WINDOW=0) boot on the main thread as before.
+ * -----------------------------------------------------------------------*/
+extern "C" void rsx_vulkan_backend_adopt_window(void* sdl_window);
+extern "C" void rsx_vulkan_backend_window_changed(void);
+extern "C" void rsx_vulkan_backend_window_close(void);
+
+static std::string g_boot_eboot;
+static void boot_thread(void*)
+{
+#ifdef _WIN32
+    SetThreadDescription(GetCurrentThread(), L"ppu boot");
+#endif
+    const int rc = boot_game(g_boot_eboot);
+    fflush(stdout);
+    std::exit(rc);
+}
+
+static int run_windowed(const std::string& eboot)
+{
+    hdfury::ui::Shell shell;
+    std::string err;
+    const char* title = getenv("PS3_TITLE");
+    if (!shell.open(title && *title ? title : "WipEout HD Fury (recomp)", &err)) {
+        fprintf(stderr, "[menus] no window (%s): running headless\n", err.c_str());
+        set_env("PS3RECOMP_VK_WINDOW", "0");
+        return boot_game(eboot);
+    }
+    const char* l = getenv("HDFURY_LAUNCHER");
+    if (!(l && *l == '0')) {
+        const auto choice = shell.run_launcher({"Europe \xC2\xB7 02.51", "hdfury-recomp (development build)"});
+        if (choice == hdfury::ui::LauncherChoice::Quit) return 0;
+    }
+    shell.release_gpu();
+    rsx_vulkan_backend_adopt_window(shell.window());
+
+    g_boot_eboot = eboot;
+    if (ps3_guest_host_thread_start(boot_thread, nullptr) != 0) {
+        fprintf(stderr, "ERROR: could not start the game's thread\n");
+        return 1;
+    }
+    SDL_Window* w = shell.window();
+    /* Closing always ends the game: the window (or SIGTERM/SIGINT, which SDL
+     * turns into a quit request) asks the runtime to quit, and if the game
+     * has not exited 2 s later, this thread ends the process. */
+    Uint64 quit_by = 0;
+    auto request_quit = [&] {
+        rsx_vulkan_backend_window_close();
+        if (!quit_by) quit_by = SDL_GetTicks() + 2000;
+    };
+
+    /* The menu over the game (docs/MENUS.md): Select opens it (Select is the
+     * menu's alone: the game never sees it), Esc too. While it is open the
+     * game is paused: no frames, its sound muted, its pads at rest. */
+    hdfury::ui::GameMenu& menu = hdfury::ui::GameMenu::get();
+    menu.install();
+    cellPad_mask_buttons(1u << 0);   /* CELL_PAD_CTRL_SELECT */
+    auto set_paused = [&](bool on) {
+        if (on) menu.open(); else menu.close();
+        g_menu_paused.store(on ? 1 : 0, std::memory_order_release);
+        cellPad_hold_input(on ? 1 : 0);
+        cellAudio_host_mute(on ? 1 : 0);
+        fprintf(stderr, "[menus] game %s\n", on ? "paused (menu open)" : "resumed");
+    };
+    {
+        int n = 0;   /* pads report events to this thread once opened (the launcher may have) */
+        if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
+            for (int i = 0; i < n; i++) SDL_OpenGamepad(ids[i]);
+            SDL_free(ids);
+        }
+    }
+    /* Steam's desktop configuration sends a key along with each pad button
+     * (B is also Esc): a key within this long of a pad press is that echo. */
+    Uint64 last_pad_ms = 0;
+    const float density = SDL_GetWindowPixelDensity(w);
+
+    /* HDFURY_GAME_SCRIPT (developer aid): steps once the game runs, one a
+     * second -- wait=<s>, shot=<file.ppm> (the menu's next frame), and the
+     * input steps of HDFURY_MENUS_SCRIPT (pad-select opens the menu). */
+    const std::vector<std::string> script = hdfury::ui::menu_script_steps("HDFURY_GAME_SCRIPT");
+    size_t script_at = 0;
+    Uint64 script_next = SDL_GetTicks() + 1000;
+
+    for (;;) {
+        SDL_Event e;
+        if (quit_by && SDL_GetTicks() >= quit_by) {
+            fprintf(stderr, "[boot] the game did not quit within 2 s of the close request: ending it\n");
+            fflush(stdout);
+            fflush(stderr);
+            _exit(0);
+        }
+        if (script_at < script.size() && SDL_GetTicks() >= script_next) {
+            const std::string& st = script[script_at++];
+            fprintf(stderr, "[menus] game script: %s\n", st.c_str());
+            script_next = SDL_GetTicks() + 1000;
+            if (st.rfind("wait=", 0) == 0) script_next = SDL_GetTicks() + (Uint64)(atof(st.c_str() + 5) * 1000);
+            else if (st.rfind("shot=", 0) == 0) menu.save_next_frame(st.substr(5));
+            else hdfury::ui::push_script_input(st);
+        }
+        {
+            const std::string choice = menu.take_choice();
+            if (choice == "resume") set_paused(false);
+            else if (choice == "quit") { set_paused(false); request_quit(); }
+        }
+        if (!SDL_WaitEventTimeout(&e, menu.is_open() ? 8 : 50)) continue;
+        do {
+            const bool open = menu.is_open();
+            switch (e.type) {
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                if (open) set_paused(false);
+                request_quit();
+                break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            case SDL_EVENT_WINDOW_RESTORED:
+            case SDL_EVENT_WINDOW_MAXIMIZED: rsx_vulkan_backend_window_changed(); break;
+            case SDL_EVENT_GAMEPAD_ADDED: SDL_OpenGamepad(e.gdevice.which); break;
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+                last_pad_ms = SDL_GetTicks();
+                if (!open && e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) set_paused(true);
+                else if (open) menu.input(e);
+                break;
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+                if (open) menu.input(e);
+                break;
+            case SDL_EVENT_KEY_DOWN:
+                if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+                    const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
+                    if (SDL_SetWindowFullscreen(w, !full)) { if (full) SDL_ShowCursor(); else SDL_HideCursor(); }
+                    rsx_vulkan_backend_window_changed();
+                    break;
+                }
+                if (last_pad_ms && SDL_GetTicks() - last_pad_ms < 150) break;   /* a pad button's key echo */
+                if (!open && !e.key.repeat && e.key.key == SDLK_ESCAPE) set_paused(true);
+                else if (open) menu.input(e);
+                break;
+            case SDL_EVENT_MOUSE_MOTION:
+                if (open) { SDL_Event m = e; m.motion.x *= density; m.motion.y *= density; menu.input(m); }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                if (open) { SDL_Event m = e; m.button.x *= density; m.button.y *= density; menu.input(m); }
+                break;
+            default: break;
+            }
+        } while (SDL_PollEvent(&e));
+    }
+}
+
 int main(int argc, char** argv)
 {
     /* The game's files: an EBOOT (and optionally the disc and hdd0 roots) on
@@ -995,6 +1180,17 @@ int main(int argc, char** argv)
     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: do not lose prints on a kill */
 #endif
 
+    {
+        const char* w = getenv("PS3RECOMP_VK_WINDOW");
+        if (w && *w && *w != '0') return run_windowed(eboot);
+    }
+    return boot_game(eboot);
+}
+
+/* Everything from here on runs the game: on the main thread when headless,
+ * on its own thread when windowed (run_windowed). */
+static int boot_game(const std::string& eboot)
+{
     printf("=== ps3recomp game runner ===\n");
 
     /* Build extensions (port_extension.h): null unless one is registered. */

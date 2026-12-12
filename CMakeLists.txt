@@ -19,12 +19,18 @@ endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/apply-patches.sh)
 
+# The menus' libraries first: the runtime takes its SDL3 from them.
+include(cmake/UiDeps.cmake)
+
 add_subdirectory("${PS3RECOMP_DIR}" ps3recomp)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The menus (SDL3, FreeType and RmlUi come from cmake/UiDeps.cmake above).
+add_subdirectory(ui)
 
 # The setup tool: the user's disc and the game's updates to a data root
 # (needs no game data to build).
