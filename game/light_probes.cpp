@@ -33,6 +33,8 @@
 #include "ppu_recomp.h"
 
 void func_0004DF2C_lifted(ppu_context* ctx);
+void func_00479C50_lifted(ppu_context* ctx);
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 extern "C" int hdfury_probe_request(uint32_t out, uint32_t w, uint32_t h, const uint32_t* in, const uint16_t* wt);   /* native_render.cpp */
 
 namespace {
@@ -43,7 +45,7 @@ int mode()
 {
     static const int m = [] {
         const char* e = getenv("HDFURY_LIGHT_PROBES");
-        const int v = !e ? 1 : !strcmp(e, "check") ? 2 : 0;
+        const int v = !e ? 1 : !strcmp(e, "check") ? 2 : !strcmp(e, "nojob") ? 3 : 0;   /* nojob: diagnostics, no job at all (the game waits) */
         fprintf(stderr, "[probes] %s\n", v == 1 ? "ship reflection maps blended natively" : v == 2 ? "check: the game's job, compared" : "the game's job");
         return v;
     }();
@@ -82,7 +84,16 @@ void blend(const Blend& b, uint8_t* dst)
     }
 }
 
-std::atomic<unsigned long long> g_native{0}, g_gpu{0}, g_declined{0}, g_checked{0}, g_bad{0}, g_ns{0};
+std::atomic<unsigned long long> g_native{0}, g_gpu{0}, g_declined{0}, g_checked{0}, g_bad{0}, g_ns{0}, g_tokens{0};
+/* Since a queue barrier last returned, has a token job gone in? (see below) */
+std::atomic<bool> g_need_token{true};
+/* Kick mode (default; HDFURY_LIGHT_PROBES_KICK=0: a token job instead): no
+ * job at all; the LightProbes queue's workers are woken just before its
+ * barrier instead, as a submit would wake them, so they reach the sync. */
+std::atomic<uint32_t> g_lp_queue{0};     /* the queue object the builder submits to */
+std::atomic<bool> g_lp_pending{false};   /* maps filed since its last barrier */
+std::atomic<unsigned long long> g_kicks{0};
+bool kick_mode() { static const bool k = !(getenv("HDFURY_LIGHT_PROBES_KICK") && *getenv("HDFURY_LIGHT_PROBES_KICK") == '0'); return k; }
 std::mutex g_ck_mu;
 struct Two { Blend a, b; int n = 0; };
 std::unordered_map<uint32_t, Two> g_last;   /* check: the last two calls per output (the job may not have run the last yet) */
@@ -98,8 +109,8 @@ void report()
     if (mode() == 2)
         fprintf(stderr, "[probes] check: %llu outputs compared, %llu differ\n", g_checked.load(), g_bad.load());
     else
-        fprintf(stderr, "[probes] %llu maps blended here, %llu on the GPU (%.1f us a call), %llu left to the job\n", g_native.load(), g_gpu.load(),
-                g_ns.load() / 1000.0 / (double)(g_native.load() + g_gpu.load() ? g_native.load() + g_gpu.load() : 1), g_declined.load());
+        fprintf(stderr, "[probes] %llu maps blended here, %llu on the GPU (%.1f us a call), %llu left to the job, %llu token jobs, %llu queue wake-ups\n", g_native.load(), g_gpu.load(),
+                g_ns.load() / 1000.0 / (double)(g_native.load() + g_gpu.load() ? g_native.load() + g_gpu.load() : 1), g_declined.load(), g_tokens.load(), g_kicks.load());
 }
 }  // namespace
 
@@ -108,6 +119,7 @@ void (func_0004DF2C)(ppu_context* ctx)
     const int m = mode();
     Blend b;
     if (!m || !read_call(ctx, b)) { if (m) g_declined++; func_0004DF2C_lifted(ctx); return; }
+    if (m == 3) { blend(b, vm_base + b.out); g_native++; return; }
     if (m == 2) {   /* what the job made of the last call for this output, against the blend */
         Two two;
         {
@@ -141,8 +153,21 @@ void (func_0004DF2C)(ppu_context* ctx)
     if (hdfury_probe_request(b.out, b.w, b.h, b.in, b.wt)) g_gpu++;   /* blended on the GPU, sampled from there */
     else { blend(b, vm_base + b.out); g_native++; }
     g_ns += (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-    /* The game waits for the job: it still gets one, but of 4 pixels (the
-     * first four, which it writes as the blend here made them). */
+    /* The game's queue barrier (0x00479C50, below) waits for the job manager's
+     * workers to pass the sync command it adds after these jobs, and it is a
+     * job going in that wakes them: with none, the barrier never returns. So
+     * the first map after a barrier still gets a job, of 4 pixels (the first
+     * four, written as the blend here made them); the rest none. */
+    if (kick_mode()) {   /* the queue (the builder's: a global's + 0x10), woken at its barrier */
+        const uint32_t toc = (uint32_t)ctx->gpr[2];
+        g_lp_queue.store(rd32(toc - 0x6CF4) + 0x10);
+        g_lp_pending.store(true);
+        report();
+        return;
+    }
+    bool expected = true;
+    if (!g_need_token.compare_exchange_strong(expected, false)) { report(); return; }
+    g_tokens++;
     const uint32_t P = (uint32_t)ctx->gpr[3];
     uint8_t* q = vm_base + P;
     const uint8_t saved[4] = { q[0], q[1], q[2], q[3] };
@@ -150,4 +175,26 @@ void (func_0004DF2C)(ppu_context* ctx)
     func_0004DF2C_lifted(ctx);
     memcpy(q, saved, 4);
     report();
+}
+
+/* The Wws job queue's barrier (guest 0x00479C50, every queue's; r3 the queue
+ * object): it waits until the job manager's workers have consumed the queue
+ * up to its latest sync command. A submit wakes them (0x004794C0, the game's
+ * call of cellSpursReadyCountStore with the queue's SPURS and workload); the
+ * sync alone does not. For the LightProbes queue with maps filed and no job,
+ * that wake-up is made here first. Token mode: knowing a barrier returned. */
+void (func_00479C50)(ppu_context* ctx)
+{
+    const uint32_t q = (uint32_t)ctx->gpr[3];
+    if (q && q == g_lp_queue.load() && g_lp_pending.exchange(false)) {
+        const uint64_t r3 = ctx->gpr[3], r4 = ctx->gpr[4], lr = ctx->lr;
+        ctx->gpr[4] = 1;            /* one worker, as the builder's submit asks */
+        ctx->lr = 0x00479C50;       /* (a return address inside the library) */
+        func_004794C0(ctx);
+        while (g_trampoline_fn) { void (*f)(void*) = g_trampoline_fn; g_trampoline_fn = 0; f(ctx); }
+        ctx->gpr[3] = r3; ctx->gpr[4] = r4; ctx->lr = lr;
+        g_kicks++;
+    }
+    func_00479C50_lifted(ctx);
+    g_need_token.store(true);
 }

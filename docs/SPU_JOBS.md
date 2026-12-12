@@ -326,6 +326,28 @@ clocks, the last 30 s of a race): process CPU 2.39 / 2.81 / 2.80 / 2.58
 cores busy, about 0.3 cores (11%) less; RSX work p50 5.13 / 5.29 / 5.13 /
 5.24 ms, the same; 59.5 fps (vsync) throughout, no GPU errors.
 
-Next: the job manager's completion done natively (no job at all); the
+No job at all (the job queue, clean-room notes). The queue's command line
+(128 bytes, e.g. 0x00794C80) takes 16 commands of 8 bytes: run a job
+(0x00600001 / 0x00800001 + the descriptor's address; the submit 0x0047A1A4
+via 0x00479F18) or sync (0x00000002 + a sync object; via 0x00479FC4). The
+game's barrier (0x00479C50, every queue's; r3 the queue object) waits until
+the job manager's workers have consumed the queue up to its latest sync: a
+row of u16 read positions, one per worker, against the queue's write
+position. A submit also wakes the workers (0x004794C0: cellSpursReadyCount
+Store with the queue's SPURS and workload id, +4 and +8 of the queue
+object); a sync does not. With no job submitted, nothing woke the workers,
+they never reached the sync, and the barrier spun for ever (the hang; found
+by sampling the stuck run, PS3_SAMPLE). So the port now owns the barrier as
+well: for the LightProbes queue (the builder's: a global at TOC-0x6CF4, +
+0x10), when maps were filed since its last barrier and no job went in, it
+makes the game's own wake-up call first; the workers wake, pass the sync,
+and the barrier returns. Race: 9,041 maps, 0 jobs, 565 wake-ups (one a
+batch), pictures right. HDFURY_LIGHT_PROBES_KICK=0: one token job a batch
+instead; HDFURY_LIGHT_PROBES=nojob (diagnostics): the hang.
+
+The same applies to any queue whose jobs the port does itself: Edge's
+(38 k jobs a second, its cost almost all dispatch) is next.
+
+Next for reflections: the
 probe streaming (likely the second module) natively too; better looks, e.g.
 the probes as prefiltered cube maps rather than a 64x32 blur.
