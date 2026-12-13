@@ -14,8 +14,10 @@ tools/release.sh v0.1.0 --no-release     # build and fetch only (out/release/v0.
 ```
 
 The build machine is named by `HDFURY_RELEASE_HOST` or `out/release-host`
-(e.g. `jesse@gaming-rig`). Its clone is `~/hdfury-release` (cloned on first
-use; `HDFURY_RELEASE_DIR` for another).
+(e.g. `jesse@gaming-rig`). Its clone is `~/hdfury-release`, cloned on first
+use; `HDFURY_RELEASE_DIR` names another (absolute paths like
+`C:/Work/Code/hdfury-recomp` work). The release commit is checked out there, so
+the script refuses a clone with uncommitted changes.
 
 What it makes, for Windows x64, Linux x64 and Linux arm64: the game and
 `hdfury-setup`, stripped, with LICENSE, README and BUILD.txt (the commit):
@@ -54,11 +56,10 @@ Once:
    (a 32 GB laptop with 24 GB for WSL did, at 12).
 2. **Git for Windows** (Git Bash).
 3. **OpenSSH Server** (Settings > System > Optional features), its service set
-   to Automatic, with Git Bash as its shell (an elevated PowerShell):
-   ```powershell
-   New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell `
-       -Value "C:\Program Files\Git\bin\bash.exe" -PropertyType String -Force
-   ```
+   to Automatic. Any login shell will do (cmd, PowerShell, Nushell, bash):
+   `tools/release.sh` finds Git Bash itself and skips WSL's `bash` (on Windows
+   a plain `bash` is often WSL's, whose paths Docker Desktop cannot use).
+   `HDFURY_RELEASE_BASH` names the command outright if it guesses wrong.
 4. **The releasing machine's SSH key** in `authorized_keys`: for an
    administrator account Windows reads
    `C:\ProgramData\ssh\administrators_authorized_keys` instead of

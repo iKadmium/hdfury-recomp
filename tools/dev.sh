@@ -7,6 +7,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export MSYS_NO_PATHCONV=1
 HOST_ROOT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))"
+# WSL's bash (Windows' plain `bash`) gives Docker Desktop paths it cannot
+# find (/mnt/c/...): this wants Git Bash there.
+if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && [ "${ROOT#/mnt/}" != "$ROOT" ]; then
+    echo "tools/dev.sh: this is WSL's bash; run it from Git Bash (C:/Program Files/Git/bin/bash.exe)" >&2
+    exit 1
+fi
 IMAGE=hdfury/dev
 
 # CI builds the image itself (with a layer cache) and sets HDFURY_SKIP_IMAGE_BUILD=1.
