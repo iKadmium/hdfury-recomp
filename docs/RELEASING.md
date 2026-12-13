@@ -56,11 +56,10 @@ Once:
    (a 32 GB laptop with 24 GB for WSL did, at 12).
 2. **Git for Windows** (Git Bash).
 3. **OpenSSH Server** (Settings > System > Optional features), its service set
-   to Automatic, with Git Bash as its shell (an elevated PowerShell):
-   ```powershell
-   New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell `
-       -Value "C:\Program Files\Git\bin\bash.exe" -PropertyType String -Force
-   ```
+   to Automatic. Any login shell will do (cmd, PowerShell, Nushell, bash):
+   `tools/release.sh` finds Git Bash itself and skips WSL's `bash` (on Windows
+   a plain `bash` is often WSL's, whose paths Docker Desktop cannot use).
+   `HDFURY_RELEASE_BASH` names the command outright if it guesses wrong.
 4. **The releasing machine's SSH key** in `authorized_keys`: for an
    administrator account Windows reads
    `C:\ProgramData\ssh\administrators_authorized_keys` instead of
