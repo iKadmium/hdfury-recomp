@@ -11,6 +11,7 @@
 #   HDFURY_RELEASE_DIR    its clone: relative to its home (default hdfury-release;
 #                         cloned on first use), or absolute (C:/Work/hdfury-release)
 #   HDFURY_RELEASE_BASH   the command that starts Git Bash there (found by itself)
+#   HDFURY_RELEASE_JOBS   parallel compiles there (see docs/RELEASING.md: ~3 GB each)
 #
 # The build machine needs git, bash and Docker (Windows: OpenSSH Server, any
 # login shell; Git for Windows; Docker Desktop running);
@@ -64,9 +65,9 @@ fi
 echo "[release] build machine's bash: $RBASH"
 
 # The build, on the build machine (bash there reads the script from here).
-ssh -o BatchMode=yes "$HOST" "$RBASH -s -- $DIR $URL $SHA $TAG" <<'REMOTE'
+ssh -o BatchMode=yes "$HOST" "$RBASH -s -- $DIR $URL $SHA $TAG ${HDFURY_RELEASE_JOBS:-0}" <<'REMOTE'
 set -euo pipefail
-dir=$1; url=$2; sha=$3; tag=$4
+dir=$1; url=$2; sha=$3; tag=$4; jobs=$5
 cd ~
 [ -d "$dir/.git" ] || git clone -q "$url" "$dir"
 cd "$dir"
@@ -80,7 +81,7 @@ git checkout -q --detach "$sha"
 git submodule sync -q --recursive
 git submodule update -q --init --recursive --force   # clean submodules: configure re-applies our patches
 [ "$(git rev-parse HEAD)" = "$sha" ] || { echo "checkout is not $sha" >&2; exit 1; }
-bash tools/build-release.sh "$tag"
+if [ "$jobs" != 0 ]; then HDFURY_RELEASE_JOBS=$jobs bash tools/build-release.sh "$tag"; else bash tools/build-release.sh "$tag"; fi
 REMOTE
 
 # The packages, checked here against the build machine's SHA256SUMS.
