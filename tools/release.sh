@@ -8,11 +8,12 @@
 #     --publish     publish the release (default: a draft, to write notes first)
 #     --no-release  build and fetch the packages only
 #   HDFURY_RELEASE_HOST   the build machine for ssh (or out/release-host)
-#   HDFURY_RELEASE_DIR    its clone, relative to its home (default hdfury-release;
-#                         cloned on first use)
+#   HDFURY_RELEASE_DIR    its clone: relative to its home (default hdfury-release;
+#                         cloned on first use), or absolute (C:/Work/hdfury-release)
+#   HDFURY_RELEASE_BASH   the command that starts Git Bash there (found by itself)
 #
-# The build machine needs git, bash and Docker (Windows: OpenSSH Server with
-# Git Bash as its default shell, Git for Windows, Docker Desktop running);
+# The build machine needs git, bash and Docker (Windows: OpenSSH Server, any
+# login shell; Git for Windows; Docker Desktop running);
 # see docs/RELEASING.md. Here: git, ssh/scp and gh, signed in.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -40,13 +41,40 @@ git branch -r --contains "$SHA" | grep -q "origin/" || { echo "$REF ($SHA) is no
 if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then echo "tag $TAG already exists on origin" >&2; exit 1; fi
 echo "[release] $TAG = $SHA ($REF), built on $HOST:$DIR"
 
+# A bash on the build machine, whatever its SSH login shell is (bash, cmd,
+# PowerShell, Nushell ...), and not WSL's: on Windows, a plain `bash` is often
+# C:\Windows\System32\bash.exe (WSL), and the build needs Git Bash, whose
+# docker is Docker Desktop's. HDFURY_RELEASE_BASH sets the command outright
+# (as the remote shell would run it).
+GITBASH="C:/Program Files/Git/bin/bash.exe"
+if [ -n "${HDFURY_RELEASE_BASH:-}" ]; then
+    RBASH="$HDFURY_RELEASE_BASH"
+else
+    RBASH=""
+    for cand in "bash" "^'$GITBASH'" "\"$GITBASH\"" "& '$GITBASH'"; do
+        out="$(ssh -o BatchMode=yes "$HOST" "$cand -c \"echo HDFURY_BASH; uname -sr\"" 2>/dev/null || true)"
+        case "$out" in
+            *HDFURY_BASH*)
+                case "$out" in *[Mm]icrosoft*) continue ;; esac   # WSL
+                RBASH="$cand"; break ;;
+        esac
+    done
+    [ -n "$RBASH" ] || { echo "no usable bash on $HOST (Git Bash, not WSL): set HDFURY_RELEASE_BASH" >&2; exit 1; }
+fi
+echo "[release] build machine's bash: $RBASH"
+
 # The build, on the build machine (bash there reads the script from here).
-ssh -o BatchMode=yes "$HOST" bash -s -- "$DIR" "$URL" "$SHA" "$TAG" <<'REMOTE'
+ssh -o BatchMode=yes "$HOST" "$RBASH -s -- $DIR $URL $SHA $TAG" <<'REMOTE'
 set -euo pipefail
 dir=$1; url=$2; sha=$3; tag=$4
 cd ~
 [ -d "$dir/.git" ] || git clone -q "$url" "$dir"
 cd "$dir"
+# The release commit is checked out here: never over someone's uncommitted work.
+if [ -n "$(git status --porcelain --untracked-files=no --ignore-submodules=all)" ]; then
+    echo "$PWD has uncommitted changes: not touching it (use a clone of its own: HDFURY_RELEASE_DIR)" >&2
+    exit 1
+fi
 git fetch -q --tags origin
 git checkout -q --detach "$sha"
 git submodule sync -q --recursive
@@ -59,7 +87,10 @@ REMOTE
 LOCAL="out/release/$TAG"
 rm -rf "$LOCAL"
 mkdir -p "$LOCAL"
-scp -q -o BatchMode=yes "$HOST:$DIR/out/release/$TAG/*" "$LOCAL/"
+# An absolute Windows path (C:/...) is /C:/... to the SSH server's file transfer.
+SDIR="$DIR"
+case "$DIR" in [A-Za-z]:/*|[A-Za-z]:\\*) SDIR="/${DIR//\\//}" ;; esac
+scp -q -o BatchMode=yes "$HOST:$SDIR/out/release/$TAG/*" "$LOCAL/"
 (cd "$LOCAL" && sha256sum -c SHA256SUMS)
 
 if [ "$RELEASE" = 1 ]; then

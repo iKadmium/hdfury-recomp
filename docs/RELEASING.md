@@ -14,8 +14,10 @@ tools/release.sh v0.1.0 --no-release     # build and fetch only (out/release/v0.
 ```
 
 The build machine is named by `HDFURY_RELEASE_HOST` or `out/release-host`
-(e.g. `jesse@gaming-rig`). Its clone is `~/hdfury-release` (cloned on first
-use; `HDFURY_RELEASE_DIR` for another).
+(e.g. `jesse@gaming-rig`). Its clone is `~/hdfury-release`, cloned on first
+use; `HDFURY_RELEASE_DIR` names another (absolute paths like
+`C:/Work/Code/hdfury-recomp` work). The release commit is checked out there, so
+the script refuses a clone with uncommitted changes.
 
 What it makes, for Windows x64, Linux x64 and Linux arm64: the game and
 `hdfury-setup`, stripped, with LICENSE, README and BUILD.txt (the commit):
