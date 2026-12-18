@@ -135,6 +135,18 @@ bool VkHost::init(SDL_Window* window, std::string* error)
     return true;
 }
 
+/* VK_SUBOPTIMAL_KHR: a new swapchain only when the surface's size changed.
+ * Android also says it for every frame whose transform is not the display's
+ * (a landscape game on a portrait panel), where a new swapchain would be the
+ * same again: the compositor rotates the image instead. */
+bool VkHost::suboptimal_needs_new()
+{
+    VkSurfaceCapabilitiesKHR caps;
+    if (vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface_, &caps) != VK_SUCCESS) return true;
+    if (caps.currentExtent.width == 0xFFFFFFFFu) return true;
+    return caps.currentExtent.width != extent_.width || caps.currentExtent.height != extent_.height;
+}
+
 bool VkHost::create_swapchain()
 {
     int w = 0, h = 0;
@@ -233,7 +245,7 @@ VkCommandBuffer VkHost::begin_frame(const float clear[4], VkExtent2D* extent, ui
     VkResult r = vk.vkAcquireNextImageKHR(device, swapchain_, UINT64_MAX, acquired_[frame_], VK_NULL_HANDLE, &image_);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { swapchain_dirty_ = true; return VK_NULL_HANDLE; }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return VK_NULL_HANDLE;
-    if (r == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;   /* this frame still goes out */
+    if (r == VK_SUBOPTIMAL_KHR && suboptimal_needs_new()) swapchain_dirty_ = true;   /* this frame still goes out */
     vk.vkResetFences(device, 1, &done_[frame_]);
 
     VkCommandBuffer cb = cmd_[frame_];
@@ -321,7 +333,7 @@ void VkHost::end_frame()
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &image_;
     const VkResult r = vk.vkQueuePresentKHR(queue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && suboptimal_needs_new())) swapchain_dirty_ = true;
 
     if (cap_buf) {   /* a binary PPM, RGB */
         vk.vkWaitForFences(device, 1, &done_[frame_], VK_TRUE, UINT64_MAX);

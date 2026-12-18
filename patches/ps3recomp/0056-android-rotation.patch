@@ -1,0 +1,78 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2044,7 +2044,13 @@
+         /* + colour attachment where offered (local patch): a port draws its menus on it */
+         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+-        .preTransform = caps.currentTransform, .compositeAlpha = alpha,
++        /* Identity where offered (local patch): the frame is drawn upright and
++         * Android's compositor turns it for a panel mounted the other way
++         * (most tablets and handhelds: portrait panels). The display's own
++         * transform would need the frame drawn turned, which the blit cannot. */
++        .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
++                            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform,
++        .compositeAlpha = alpha,
+         .presentMode = VK_PRESENT_MODE_FIFO_KHR,   /* the one mode every driver has */
+         .clipped = VK_TRUE, .oldSwapchain = old,
+     };
+@@ -2090,6 +2096,17 @@
+     return w <= 0 || h <= 0;
+ }
+ 
++/* VK_SUBOPTIMAL_KHR (local patch): a new swapchain only when the surface's
++ * size changed. Android also says it for every frame whose transform is not
++ * the display's, where a new swapchain would be the same again. */
++static int vk_suboptimal_needs_new(void)
++{
++    VkSurfaceCapabilitiesKHR caps;
++    if (pvkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_vk.phys, s_vk.surface, &caps) != VK_SUCCESS) return 1;
++    if (caps.currentExtent.width == 0xFFFFFFFFu) return 1;
++    return caps.currentExtent.width != s_vk.sc_extent.width || caps.currentExtent.height != s_vk.sc_extent.height;
++}
++
+ static void vk_swapchain_lost(void)
+ {
+     if (vk_window_hidden()) { s_vk_resized = 1; return; }   /* recreated once it is shown again */
+@@ -2220,8 +2237,8 @@
+     r = vk_queue_present(&pi);
+     if (s_vk.fps_on && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+         metal_frame_rate_presented(&s_vk.fps, vk_now_seconds());
+-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+-    else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
++    if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && vk_suboptimal_needs_new())) vk_swapchain_lost();
++    else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+ }
+ 
+ /* Local patch: a port's overlay (rsx_vk_overlay.h). */
+@@ -2295,7 +2312,7 @@
+                                     .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sc_done[idx],
+                                     .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx };
+             const VkResult r = vk_queue_present(&pi);
+-            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
++            if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && vk_suboptimal_needs_new())) vk_swapchain_lost();
+             shown = 1;
+         }
+     }
+@@ -2482,8 +2499,8 @@
+             .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx,
+         };
+         VkResult r = vk_queue_present(&pi);
+-        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+-        else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
++        if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && vk_suboptimal_needs_new())) vk_swapchain_lost();
++        else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+     }
+ }
+ 
+@@ -3225,8 +3242,8 @@
+             .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx,
+         };
+         const VkResult r = vk_queue_present(&pi);
+-        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+-        else if (r != VK_SUCCESS) VK_LOG("present thread: vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
++        if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && vk_suboptimal_needs_new())) vk_swapchain_lost();
++        else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) VK_LOG("present thread: vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+     }
+     timing->blit_ns = rsx_present_thread_now() - t1;
+     return 1;

@@ -40,6 +40,7 @@ public:
 
 private:
     bool create_swapchain();
+    bool suboptimal_needs_new();   /* VK_SUBOPTIMAL_KHR for a real change, not a rotation */
     void destroy_swapchain();
 
     SDL_Window* window_ = nullptr;
