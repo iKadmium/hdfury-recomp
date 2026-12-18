@@ -64,6 +64,7 @@ void hdfury_android_init();   /* android_host.cpp: folders and the log */
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <system_error>
 #include <stdint.h>
@@ -991,6 +992,21 @@ static int run_windowed(std::string eboot)
         cellAudio_host_mute(on ? 1 : 0);
         fprintf(stderr, "[menus] game %s\n", on ? "paused (menu open)" : "resumed");
     };
+    /* Android: the app is leaving the screen, and its window's surface goes
+     * with it. The game waits under the menu over it (no flips, no sound)
+     * until the player is back, and the renderer lets the surface go and
+     * makes a new one for the window it gets then. SDL never queues this
+     * event: it calls its watchers, on this thread (the one pumping events),
+     * just before the app blocks. */
+    static std::function<void()> on_background;
+    on_background = [&] {
+        if (!menu.is_open()) set_paused(true);
+        rsx_vulkan_backend_surface_lost();
+    };
+    SDL_AddEventWatch([](void*, SDL_Event* ev) {
+        if (ev->type == SDL_EVENT_WILL_ENTER_BACKGROUND && on_background) on_background();
+        return true;
+    }, nullptr);
     {
         int n = 0;   /* pads report events to this thread once opened (the launcher may have) */
         if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
@@ -1056,15 +1072,6 @@ static int run_windowed(std::string eboot)
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_RESTORED:
             case SDL_EVENT_WINDOW_MAXIMIZED: rsx_vulkan_backend_window_changed(); break;
-            case SDL_EVENT_WILL_ENTER_BACKGROUND:
-                /* Android: the app is leaving the screen and its window's
-                 * surface goes with it. The game waits under the menu over
-                 * it (no flips, no sound) until the player is back, and the
-                 * renderer lets the surface go and makes a new one for the
-                 * window it gets then. */
-                if (!open) set_paused(true);
-                rsx_vulkan_backend_surface_lost();
-                break;
             case SDL_EVENT_GAMEPAD_ADDED: SDL_OpenGamepad(e.gdevice.which); break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
                 last_pad_ms = SDL_GetTicks();
