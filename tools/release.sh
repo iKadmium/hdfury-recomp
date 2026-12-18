@@ -76,10 +76,23 @@ if [ -n "$(git status --porcelain --untracked-files=no --ignore-submodules=all)"
     echo "$PWD has uncommitted changes: not touching it (use a clone of its own: HDFURY_RELEASE_DIR)" >&2
     exit 1
 fi
+# LF checkouts, submodules included: our patches (patches/ps3recomp) are LF,
+# and Git for Windows' system config (core.autocrlf=true) would check the
+# submodules out with CRLF, which no patch applies to. This repository's own
+# .gitattributes already says LF; the submodules have none.
+git config core.autocrlf false
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
 git fetch -q --tags origin
 git checkout -q --detach "$sha"
 git submodule sync -q --recursive
 git submodule update -q --init --recursive --force   # clean submodules: configure re-applies our patches
+# A submodule checked out with CRLF before (an earlier release here): again, with LF.
+git submodule foreach -q --recursive '
+    git config core.autocrlf false
+    if git ls-files --eol | grep -q "i/lf *w/crlf"; then
+        echo "[release] $displaypath: checked out with CRLF; checking it out again with LF"
+        git rm -r -q --cached . && git reset -q --hard
+    fi'
 [ "$(git rev-parse HEAD)" = "$sha" ] || { echo "checkout is not $sha" >&2; exit 1; }
 if [ "$jobs" != 0 ]; then HDFURY_RELEASE_JOBS=$jobs bash tools/build-release.sh "$tag"; else bash tools/build-release.sh "$tag"; fi
 REMOTE
