@@ -1,6 +1,6 @@
 # The recompiled game. Adapted from ps3recomp's templates/project (MIT).
 #
-# Input: the decrypted 02.51 EBOOT (tools/prepare-game.sh writes data/elf/EBOOT.elf).
+# Input: the decrypted 02.51 EBOOT (`hdfury-setup eboot` writes data/elf/EBOOT.elf; README).
 # It is lifted at configure time into the build tree; nothing generated is
 # ever written to the source tree.
 
@@ -12,7 +12,7 @@ set(GAME_LIFT_DIR "${CMAKE_BINARY_DIR}/../lifted" CACHE PATH
 get_filename_component(GAME_LIFT_DIR "${GAME_LIFT_DIR}" ABSOLUTE)
 
 if(NOT EXISTS "${GAME_ELF}")
-    message(STATUS "Game:            skipped (no ${GAME_ELF}; run tools/prepare-game.sh)")
+    message(STATUS "Game:            skipped (no ${GAME_ELF}; run hdfury-setup eboot; README, \"Getting started\")")
     return()
 endif()
 

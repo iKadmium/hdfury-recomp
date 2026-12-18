@@ -55,9 +55,15 @@ Each lifted file needs ~2.3 GB of memory to compile, so only a few compile at
 once (`HDFURY_LIFT_JOBS`, default 4). Lower it if the container runs out of
 memory.
 
-To *run* the build you also need the game's data from your disc: see
-"Setting up the game files" below. (`tools/prepare-game.sh`, the older
-Docker + RPCS3 route, still works too.)
+To *run* the build you also need the game's data from your disc. With the
+ISO in `data/`, this makes the repository's `data/` a complete data root
+(what `tools/run-windows.sh` uses), reusing the updates from step 2:
+
+```sh
+tools/dev.sh build/linux-x64-debug/setup/hdfury-setup install --iso "data/WipEout HD Fury (Europe).iso" --updates data/updates --out data
+```
+
+The scripts in `tools/` are listed in [tools/README.md](tools/README.md).
 
 ## Setting up the game files
 
@@ -81,8 +87,8 @@ Releases are built the same way as steps 1-4, without a disc
 
 ## Running
 
-The game reads its files from a *data root*: the layout `tools/prepare-game.sh`
-writes, so the repository's `data/` is one.
+The game reads its files from a *data root*: the layout `hdfury-setup install`
+writes (with `--out data`, the repository's `data/` is one).
 
 ```
 <data root>/elf/EBOOT.elf             the decrypted 02.51 executable
