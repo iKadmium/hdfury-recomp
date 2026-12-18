@@ -2812,3 +2812,52 @@ extern "C" int hdfury_native_records(void)
 {
     return hdfury_native_on() == 5 && !(getenv("HDFURY_NATIVE_RECORDS") && *getenv("HDFURY_NATIVE_RECORDS") == '0');
 }
+
+/* ---- the shader catalogue (shader_catalogue.cpp) ---------------------------
+ * The native renderer's own pipeline code, run against the pipeline list's
+ * stand-in device (rsx_vk_pipeline_list.h, capturing): it describes the
+ * pipeline a world draw of a translated state would build, exactly as
+ * build_pipeline makes it, without a GPU. Only before the game's renderer
+ * has started (first run, the launcher, HDFURY_PREPARE_SHADERS): _end puts
+ * the native renderer back as it was, unstarted. */
+#include "rsx_vk_pipeline_list.h"
+
+extern "C" int hdfury_native_catalogue_begin(void)
+{
+    const PFN_vkGetInstanceProcAddr gipa = rsx_vkpl_capture_begin();
+    g_vk = Vk{};
+    g_nvk = NVk{};
+    rsx_vk_native_ctx c{};
+    uint64_t fake = 0x1000;
+    memcpy(&c.instance, &fake, sizeof c.instance);
+    memcpy(&c.phys, &fake, sizeof c.phys);
+    c.device = rsx_vkpl_capture_device();
+    c.get_instance_proc = gipa;
+    c.pipeline_cache = VK_NULL_HANDLE;
+    return nvk_init(&c) ? 0 : -1;
+}
+
+extern "C" int hdfury_native_catalogue_pipeline(const rsx_engine_state_translation* s, unsigned term_attr, int gpu)
+{
+    rsx_engine_translation t{};
+    t.vs_hlsl = s->vs_hlsl;
+    t.ps_hlsl = s->ps_hlsl;
+    t.key = s->key;
+    t.fixed = s->fixed;
+    t.fp_nconst = s->fp_nconst;
+    t.tex_used = s->tex_used;
+    t.layout = s->layout;
+    t.rs = s->rs;
+    t.rt_fmt = s->rt_fmt;
+    t.rt_count = 1;
+    const NPipe np = build_pipeline(t, term_attr, gpu != 0);
+    return np.pipe ? 0 : -1;
+}
+
+extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipelines)
+{
+    const void* list = rsx_vkpl_capture_end(size, pipelines);
+    g_vk = Vk{};
+    g_nvk = NVk{};
+    return list;
+}

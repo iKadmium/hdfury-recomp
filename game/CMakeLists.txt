@@ -318,6 +318,7 @@ set(HDFURY_SOURCES
     edge_submit.cpp
     data_paths.cpp
     shader_prep.cpp
+    shader_catalogue.cpp
     light_probes.cpp
     live_rcs.cpp
     autosave_probe.cpp
@@ -432,7 +433,7 @@ if(PS3RECOMP_VULKAN_INCLUDE_DIR)
     target_include_directories(hdfury PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
 endif()
 # hdfury_ui first: it uses the runtime's overlay hook (static link order)
-target_link_libraries(hdfury PRIVATE hdfury_ui ps3recomp_runtime)
+target_link_libraries(hdfury PRIVATE hdfury_ui ps3recomp_runtime miniz)
 # Linux: libstdc++ and libgcc linked in, so a release (an AppImage) needs only
 # glibc from the host; the host's own libstdc++ stays the graphics drivers'.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

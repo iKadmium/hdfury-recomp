@@ -136,7 +136,7 @@ diff --git a/libs/video/rsx_vk_pipeline_list.h b/libs/video/rsx_vk_pipeline_list
 new file mode 100644
 --- /dev/null
 +++ b/libs/video/rsx_vk_pipeline_list.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,82 @@
 +/*
 + * ps3recomp - the pipeline list (local patch): every graphics pipeline a run
 + * builds, recorded with everything needed to build it again, and built again
@@ -185,6 +185,18 @@ new file mode 100644
 +/* The translator: this SPIR-V is that HLSL's (stage: RSX_SHADER_STAGE_*). */
 +void rsx_vkpl_note_hlsl(const char* hlsl, int stage, const uint32_t* spirv, uint32_t words);
 +
++/* ---- capturing: describing pipelines with no GPU ------------------------ */
++
++/* A stand-in device whose create calls succeed with made-up handles: a
++ * renderer's own code, given this vkGetInstanceProcAddr (and the device from
++ * rsx_vkpl_capture_device), describes the pipelines it would build into a
++ * list in memory instead. One capture at a time; nothing else records
++ * meanwhile. _end gives the list (a file's bytes; valid until the next
++ * capture) and how many pipelines are in it. */
++PFN_vkGetInstanceProcAddr rsx_vkpl_capture_begin(void);
++VkDevice rsx_vkpl_capture_device(void);
++const void* rsx_vkpl_capture_end(size_t* size, unsigned* pipelines);
++
 +/* ---- building ahead of time --------------------------------------------- */
 +
 +typedef struct rsx_vkpl_progress {
@@ -211,7 +223,7 @@ diff --git a/libs/video/rsx_vk_pipeline_list.cpp b/libs/video/rsx_vk_pipeline_li
 new file mode 100644
 --- /dev/null
 +++ b/libs/video/rsx_vk_pipeline_list.cpp
-@@ -0,0 +1,953 @@
+@@ -0,0 +1,1033 @@
 +/*
 + * ps3recomp - the pipeline list (local patch; rsx_vk_pipeline_list.h).
 + *
@@ -443,7 +455,14 @@ new file mode 100644
 +    std::unordered_map<uint64_t, std::pair<int, std::string>> hlsl;      /* SPIR-V's FNV -> stage, HLSL */
 +    std::unordered_set<uint64_t> written_shaders, written_pipes;
 +    unsigned recorded = 0;
-+} R;
++    std::vector<uint8_t>* mem = nullptr;   /* capturing: the list goes here, not to a file */
++};
++/* The recorder writing $PS3RECOMP_PIPELINE_LIST, and the one capturing a
++ * list in memory from a stand-in device (rsx_vkpl_capture_begin); R is
++ * whichever is active. */
++Recorder R_file, R_cap;
++Recorder* Rp = &R_file;
++#define R (*Rp)
 +
 +template <class H> uint64_t hk(H h) { uint64_t v = 0; memcpy(&v, &h, sizeof h); return v; }
 +
@@ -453,7 +472,8 @@ new file mode 100644
 +    o.u8((uint8_t)type);
 +    o.u32((uint32_t)payload.size());
 +    o.bytes(payload.data(), payload.size());
-+    fwrite(o.b.data(), 1, o.b.size(), R.f);
++    if (R.mem) R.mem->insert(R.mem->end(), o.b.begin(), o.b.end());
++    else fwrite(o.b.data(), 1, o.b.size(), R.f);
 +}
 +
 +/* Reads a list's keys (so a run does not write what an earlier one did). */
@@ -608,7 +628,7 @@ new file mode 100644
 +    po.u64(key);
 +    po.bytes(o.b.data(), o.b.size());
 +    record('P', po.b);
-+    fflush(R.f);
++    if (R.f) fflush(R.f);
 +    R.recorded++;
 +}
 +
@@ -635,6 +655,78 @@ new file mode 100644
 +}
 +
 +}  // namespace
++
++namespace {
++
++/* ---- capturing: a stand-in device ---------------------------------------
++ * Its create calls succeed with made-up handles and touch no GPU; the
++ * recorder's wrappers in front of them write each pipeline's description,
++ * as recording does against a real device. A renderer's own code, run
++ * against it, thereby describes the pipelines it would build. */
++std::vector<uint8_t> g_cap_buf;
++uint64_t g_cap_next = 1;
++template <class H> H cap_handle() { H h{}; const uint64_t v = (g_cap_next++) << 4; memcpy(&h, &v, sizeof h); return h; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_module(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* o)
++{ *o = cap_handle<VkShaderModule>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_dsl(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout* o)
++{ *o = cap_handle<VkDescriptorSetLayout>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_pl(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout* o)
++{ *o = cap_handle<VkPipelineLayout>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_rp(VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass* o)
++{ *o = cap_handle<VkRenderPass>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_gp(VkDevice, VkPipelineCache, uint32_t n, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* o)
++{ for (uint32_t i = 0; i < n; i++) o[i] = cap_handle<VkPipeline>(); return VK_SUCCESS; }
++VKAPI_ATTR void VKAPI_CALL cap_destroy_module(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
++VKAPI_ATTR void VKAPI_CALL cap_noop(void) {}   /* everything else: nothing (never drawn with) */
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cap_gdpa(VkDevice, const char* name)
++{
++    if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)cap_create_module;
++    if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)cap_destroy_module;
++    if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)cap_create_dsl;
++    if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkVoidFunction)cap_create_pl;
++    if (!strcmp(name, "vkCreateRenderPass")) return (PFN_vkVoidFunction)cap_create_rp;
++    if (!strcmp(name, "vkCreateGraphicsPipelines")) return (PFN_vkVoidFunction)cap_create_gp;
++    return (PFN_vkVoidFunction)cap_noop;
++}
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cap_gipa(VkInstance, const char* name)
++{
++    if (name && !strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)cap_gdpa;
++    return (PFN_vkVoidFunction)cap_noop;
++}
++
++}  // namespace
++
++extern "C" PFN_vkGetInstanceProcAddr rsx_vkpl_capture_begin(void)
++{
++    {
++        std::lock_guard<std::mutex> l(R_cap.m);
++        g_cap_buf.clear();
++        Out o; o.u32(kMagic); o.u32(kVersion);
++        g_cap_buf = o.b;
++        R_cap.tried = true; R_cap.on = true; R_cap.mem = &g_cap_buf; R_cap.f = nullptr;
++        R_cap.device = cap_handle<VkDevice>();
++        R_cap.gdpa = cap_gdpa;
++        R_cap.create_module = cap_create_module; R_cap.destroy_module = cap_destroy_module;
++        R_cap.create_dsl = cap_create_dsl; R_cap.create_pl = cap_create_pl;
++        R_cap.create_rp = cap_create_rp; R_cap.create_gp = cap_create_gp;
++        R_cap.real_gipa = cap_gipa;
++        R_cap.modules.clear(); R_cap.dsl.clear(); R_cap.pl.clear(); R_cap.rp.clear(); R_cap.hlsl.clear();
++        R_cap.written_shaders.clear(); R_cap.written_pipes.clear(); R_cap.recorded = 0;
++    }
++    Rp = &R_cap;
++    return rec_gipa;
++}
++
++extern "C" VkDevice rsx_vkpl_capture_device(void) { return R_cap.device; }
++
++extern "C" const void* rsx_vkpl_capture_end(size_t* size, unsigned* pipelines)
++{
++    Rp = &R_file;
++    R_cap.on = false;
++    if (size) *size = g_cap_buf.size();
++    if (pipelines) *pipelines = R_cap.recorded;
++    return g_cap_buf.data();
++}
 +
 +extern "C" int rsx_vkpl_recording(void)
 +{
