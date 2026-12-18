@@ -46,6 +46,7 @@
 #include "rsx_dispatch.h"
 #include "rsx_draw_engine.h"
 #include "rsx_shader_spirv.h"
+#include "rsx_vk_pipeline_list.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_vulkan_backend.h"
@@ -202,7 +203,12 @@ struct Vk {
     std::map<VkFormat, VkRenderPass> passes;
     std::map<VkImageView, VkFramebuffer> fbs;
     std::map<uint64_t, VkPipeline> pipes;
-} g_vk;
+} g_vk_live;
+/* The device state code below uses: the live renderer's, except on a thread
+ * describing pipelines for the shader catalogue (hdfury_native_catalogue_*),
+ * which has its own and leaves the live renderer alone. */
+thread_local Vk* t_vk = &g_vk_live;
+#define g_vk (*t_vk)
 
 const char* kShadowVS =
     "struct VSIn { float3 p : ATTR0; };\n"
@@ -588,7 +594,9 @@ struct NVk {
     VkDescriptorSetLayout set_array = VK_NULL_HANDLE, set_split = VK_NULL_HANDLE;
     VkPipelineLayout pl_array = VK_NULL_HANDLE, pl_split = VK_NULL_HANDLE;
     std::map<std::tuple<int, uint32_t, int>, VkRenderPass> passes;   /* colour format, targets, depth format */
-} g_nvk;
+} g_nvk_live;
+thread_local NVk* t_nvk = &g_nvk_live;
+#define g_nvk (*t_nvk)
 unsigned long long g_np_built, g_np_failed;
 
 bool nvk_init(const rsx_vk_native_ctx* c)
@@ -675,7 +683,23 @@ VkShaderModule module_from(const char* hlsl, int stage)
         fprintf(shaders_log, "%d %016llx\n", stage, (unsigned long long)h);
         fflush(shaders_log);
     }
-    static std::vector<uint32_t> spv(1u << 18);
+    if (t_vk != &g_vk_live) {
+        /* describing for the shader catalogue: the code is never run, and
+         * the list keeps the HLSL; it is compiled when the list is built (on
+         * its worker threads, through the SPIR-V cache). A stand-in, unique
+         * to the text, that the recorder maps back to it. */
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const char* c = hlsl; *c; c++) { h ^= (uint8_t)*c; h *= 0x100000001b3ull; }
+        const uint32_t code[4] = { 0x07230203u, (uint32_t)h, (uint32_t)(h >> 32), (uint32_t)stage };
+        rsx_vkpl_note_hlsl(hlsl, stage, code, 4);
+        VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        smi.codeSize = sizeof code;
+        smi.pCode = code;
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (g_vk.CreateShaderModule(g_vk.dev, &smi, nullptr, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return m;
+    }
+    static thread_local std::vector<uint32_t> spv(1u << 18);
     uint32_t n = 0;
     char log[256] = "";
     const uint64_t t0 = clk_ns();
@@ -2859,13 +2883,23 @@ extern "C" int hdfury_native_records(void)
 
 extern "C" int rsx_vk_assume_depth_bounds(int on);   /* patch 0061 */
 static int g_cat_depth_bounds;
+static thread_local bool g_cat_live;
 
-extern "C" int hdfury_native_catalogue_begin(void)
+/* live: the game's renderer is running (describe pipelines as its device
+ * would have them); else there is no device yet, and the features the state
+ * depends on are assumed present (the list's builder drops what its device
+ * lacks). */
+extern "C" int hdfury_native_catalogue_begin(int live)
 {
     const PFN_vkGetInstanceProcAddr gipa = rsx_vkpl_capture_begin();
-    g_cat_depth_bounds = rsx_vk_assume_depth_bounds(1);
-    g_vk = Vk{};
-    g_nvk = NVk{};
+    if (!live) g_cat_depth_bounds = rsx_vk_assume_depth_bounds(1);
+    g_cat_live = live != 0;
+    static thread_local Vk cat_vk;
+    static thread_local NVk cat_nvk;
+    cat_vk = Vk{};
+    cat_nvk = NVk{};
+    t_vk = &cat_vk;
+    t_nvk = &cat_nvk;
     rsx_vk_native_ctx c{};
     uint64_t fake = 0x1000;
     memcpy(&c.instance, &fake, sizeof c.instance);
@@ -2896,8 +2930,8 @@ extern "C" int hdfury_native_catalogue_pipeline(const rsx_engine_state_translati
 extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipelines)
 {
     const void* list = rsx_vkpl_capture_end(size, pipelines);
-    rsx_vk_assume_depth_bounds(g_cat_depth_bounds);
-    g_vk = Vk{};
-    g_nvk = NVk{};
+    if (!g_cat_live) rsx_vk_assume_depth_bounds(g_cat_depth_bounds);
+    t_vk = &g_vk_live;
+    t_nvk = &g_nvk_live;
     return list;
 }

@@ -101,10 +101,24 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      s_vk.depth_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
      if (s_vk.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
          s_vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
-@@ -4675,6 +4705,16 @@
+@@ -4675,6 +4705,30 @@
      o->ndyn = s_vk.depth_bounds_ok ? 6u : 5u;
  }
  
++/* The device, for building pipelines on it ahead of their first use (local
++ * patch; rsx_vk_pipeline_list.h, rsx_vkpl_build_on): 0 once the backend has
++ * one. Not through the pipeline list's recorder: these are not the game's. */
++int rsx_vk_build_device(rsx_vkpl_device* d)
++{
++    if (!d || !s_vk.device || !s_vk.pipe_cache) return -1;
++    d->instance = s_vk.instance;
++    d->physical_device = s_vk.phys;
++    d->device = s_vk.device;
++    d->get_instance_proc = pvkGetInstanceProcAddr;
++    d->pipeline_cache = s_vk.pipe_cache;
++    return 0;
++}
++
 +/* Describing pipelines with no device (local patch; rsx_vk_pipeline_list.h,
 + * capturing): the device features the state depends on are assumed present
 + * (the list's builder drops what its device lacks). Returns the old value. */
@@ -118,7 +132,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  /* For a port's native pipeline: the state an engine pipeline would have. */
  int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
                                   rsx_vk_native_pstate* out)
-@@ -6020,7 +6060,7 @@
+@@ -6020,7 +6074,7 @@
      vk_cmd_after_everything(s_vk.cmd);
      memset(c, 0, sizeof *c);
      c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
@@ -127,7 +141,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      c->pipeline_cache = s_vk.pipe_cache;
      c->cmd = s_vk.cmd;
      c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
-@@ -6053,7 +6093,7 @@
+@@ -6053,7 +6107,7 @@
      vk_cmd_after_everything(s_vk.cmd);
      memset(c, 0, sizeof *c);
      c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
@@ -136,7 +150,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      c->pipeline_cache = s_vk.pipe_cache;
      c->cmd = s_vk.cmd;
      c->n_color = 1; c->color_view[0] = o->im.view; c->color_image[0] = o->im.img;
-@@ -6430,24 +6470,10 @@
+@@ -6430,24 +6484,10 @@
      VkPhysicalDeviceFeatures have, want;
      memset(&want, 0, sizeof want);
      pvkGetPhysicalDeviceFeatures(s_vk.phys, &have);
@@ -162,7 +176,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      s_zp_precise = have.occlusionQueryPrecise ? 1 : 0;
      s_vk.indep_blend_ok = have.independentBlend ? 1 : 0;
      VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-@@ -6458,6 +6484,15 @@
+@@ -6458,6 +6498,15 @@
      VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
      if (vk_load_device_functions()) return -1;
      vk_pipe_cache_open();
@@ -202,7 +216,7 @@ diff --git a/libs/video/rsx_vk_pipeline_list.h b/libs/video/rsx_vk_pipeline_list
 new file mode 100644
 --- /dev/null
 +++ b/libs/video/rsx_vk_pipeline_list.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,96 @@
 +/*
 + * ps3recomp - the pipeline list (local patch): every graphics pipeline a run
 + * builds, recorded with everything needed to build it again, and built again
@@ -278,6 +292,20 @@ new file mode 100644
 + * pipelines built. */
 +int rsx_vkpl_build(const void* const* lists, const size_t* sizes, int n_lists,
 +                   const char* cache_path, rsx_vkpl_progress* progress, unsigned* built);
++/* The same, on a device someone else made (the game's, while it runs: a
++ * race's pipelines built during its loading screen), into that device's
++ * pipeline cache; nothing is written. Pipelines are made and destroyed: the
++ * cache is what keeps them. threads: worker threads (0: one). */
++typedef struct rsx_vkpl_device {
++    VkInstance instance;
++    VkPhysicalDevice physical_device;
++    VkDevice device;
++    PFN_vkGetInstanceProcAddr get_instance_proc;
++    VkPipelineCache pipeline_cache;
++    unsigned threads;
++} rsx_vkpl_device;
++int rsx_vkpl_build_on(const rsx_vkpl_device* device, const void* const* lists, const size_t* sizes, int n_lists,
++                      rsx_vkpl_progress* progress, unsigned* built);
 +/* How many pipelines the lists hold (duplicates counted once). */
 +unsigned rsx_vkpl_count(const void* const* lists, const size_t* sizes, int n_lists);
 +
@@ -289,7 +317,7 @@ diff --git a/libs/video/rsx_vk_pipeline_list.cpp b/libs/video/rsx_vk_pipeline_li
 new file mode 100644
 --- /dev/null
 +++ b/libs/video/rsx_vk_pipeline_list.cpp
-@@ -0,0 +1,1050 @@
+@@ -0,0 +1,1091 @@
 +/*
 + * ps3recomp - the pipeline list (local patch; rsx_vk_pipeline_list.h).
 + *
@@ -528,7 +556,8 @@ new file mode 100644
 + * list in memory from a stand-in device (rsx_vkpl_capture_begin); R is
 + * whichever is active. */
 +Recorder R_file, R_cap;
-+Recorder* Rp = &R_file;
++thread_local Recorder* Rp = &R_file;   /* a capture is its thread's alone */
++std::mutex g_cap_one;                 /* one capture at a time */
 +#define R (*Rp)
 +
 +template <class H> uint64_t hk(H h) { uint64_t v = 0; memcpy(&v, &h, sizeof h); return v; }
@@ -765,6 +794,7 @@ new file mode 100644
 +
 +extern "C" PFN_vkGetInstanceProcAddr rsx_vkpl_capture_begin(void)
 +{
++    g_cap_one.lock();
 +    {
 +        std::lock_guard<std::mutex> l(R_cap.m);
 +        g_cap_buf.clear();
@@ -792,6 +822,7 @@ new file mode 100644
 +    R_cap.on = false;
 +    if (size) *size = g_cap_buf.size();
 +    if (pipelines) *pipelines = R_cap.recorded;
++    g_cap_one.unlock();
 +    return g_cap_buf.data();
 +}
 +
@@ -1255,6 +1286,28 @@ new file mode 100644
 +    return pipe != VK_NULL_HANDLE;
 +}
 +
++/* Every pipeline of the lists, on worker threads; how many were built. */
++unsigned build_all(Vk& v, const Lists& l, VkPipelineCache cache, rsx_vkpl_progress* progress, unsigned threads)
++{
++    const unsigned total = (unsigned)l.pipes.size();
++    std::atomic<unsigned> next{0}, done{0}, ok{0};
++    Objects obj(v);
++    std::vector<std::thread> pool;
++    for (unsigned t = 0; t < threads; t++)
++        pool.emplace_back([&] {
++            for (;;) {
++                if (progress && progress->cancel && *progress->cancel) return;
++                const unsigned i = next.fetch_add(1);
++                if (i >= total) return;
++                if (build_one(v, obj, cache, l, l.pipes[i])) ok.fetch_add(1);
++                const unsigned d = done.fetch_add(1) + 1;
++                if (progress && progress->report) progress->report(progress->user, d, total);
++            }
++        });
++    for (auto& t : pool) t.join();
++    return ok.load();
++}
++
 +std::vector<uint8_t> read_file(const char* path)
 +{
 +    std::vector<uint8_t> d;
@@ -1297,27 +1350,11 @@ new file mode 100644
 +        if (v.CreatePipelineCache(v.dev, &ci, nullptr, &cache) != VK_SUCCESS) { vk_close(v); return -1; }
 +    }
 +
++    unsigned threads = std::thread::hardware_concurrency();
++    threads = threads > 2 ? threads - 1 : 1;
++    if (threads > 8) threads = 8;
 +    const unsigned total = (unsigned)l.pipes.size();
-+    std::atomic<unsigned> next{0}, done{0}, ok{0};
-+    {
-+        Objects obj(v);
-+        unsigned threads = std::thread::hardware_concurrency();
-+        threads = threads > 2 ? threads - 1 : 1;
-+        if (threads > 8) threads = 8;
-+        std::vector<std::thread> pool;
-+        for (unsigned t = 0; t < threads; t++)
-+            pool.emplace_back([&] {
-+                for (;;) {
-+                    if (progress && progress->cancel && *progress->cancel) return;
-+                    const unsigned i = next.fetch_add(1);
-+                    if (i >= total) return;
-+                    if (build_one(v, obj, cache, l, l.pipes[i])) ok.fetch_add(1);
-+                    const unsigned d = done.fetch_add(1) + 1;
-+                    if (progress && progress->report) progress->report(progress->user, d, total);
-+                }
-+            });
-+        for (auto& t : pool) t.join();
-+    }
++    const unsigned good = build_all(v, l, cache, progress, threads);
 +
 +    size_t n = 0;
 +    if (cache_path && v.GetPipelineCacheData(v.dev, cache, &n, nullptr) == VK_SUCCESS && n) {
@@ -1336,7 +1373,39 @@ new file mode 100644
 +    }
 +    v.DestroyPipelineCache(v.dev, cache, nullptr);
 +    vk_close(v);
-+    if (built) *built = ok.load();
-+    fprintf(stderr, "[pipeline list] built %u of %u pipelines into %s\n", ok.load(), total, cache_path ? cache_path : "(no file)");
++    if (built) *built = good;
++    fprintf(stderr, "[pipeline list] built %u of %u pipelines into %s\n", good, total, cache_path ? cache_path : "(no file)");
++    return 0;
++}
++
++extern "C" int rsx_vkpl_build_on(const rsx_vkpl_device* d, const void* const* lists, const size_t* sizes, int n_lists,
++                                 rsx_vkpl_progress* progress, unsigned* built)
++{
++    if (built) *built = 0;
++    if (!d || !d->device || !d->get_instance_proc || !d->pipeline_cache) return -1;
++    Lists l;
++    for (int i = 0; i < n_lists; i++) if (lists[i] && sizes[i]) l.read(lists[i], sizes[i]);
++    if (l.pipes.empty()) return 0;
++    Vk v;
++    v.gipa = d->get_instance_proc;
++    v.inst = d->instance; v.phys = d->physical_device; v.dev = d->device;
++    v.gdpa = (PFN_vkGetDeviceProcAddr)v.gipa(v.inst, "vkGetDeviceProcAddr");
++    if (!v.gdpa) return -1;
++    /* the backend's choices on this device, as vk_open makes them */
++    if (auto gpfp = (PFN_vkGetPhysicalDeviceFormatProperties)v.gipa(v.inst, "vkGetPhysicalDeviceFormatProperties"))
++        v.depth = rsx_vk_choose_depth_format(v.phys, gpfp);
++    if (auto feats = (PFN_vkGetPhysicalDeviceFeatures)v.gipa(v.inst, "vkGetPhysicalDeviceFeatures")) {
++        VkPhysicalDeviceFeatures have{}, want{};
++        feats(v.phys, &have);
++        rsx_vk_wanted_features(&have, &want);
++        v.depth_bounds = want.depthBounds != VK_FALSE;
++    }
++#define F(n) v.n = (PFN_vk##n)v.gdpa(v.dev, "vk" #n); if (!v.n) return -1;
++    F(CreateShaderModule) F(DestroyShaderModule) F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout)
++    F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateRenderPass) F(DestroyRenderPass) F(CreateGraphicsPipelines)
++    F(DestroyPipeline)
++#undef F
++    const unsigned good = build_all(v, l, d->pipeline_cache, progress, d->threads ? d->threads : 1);
++    if (built) *built = good;
 +    return 0;
 +}

@@ -52,7 +52,7 @@ struct Inputs {
         if (const char* root = std::getenv("PS3_VFS_ROOT"); with_catalogue && root && *root) {
             ShaderCatalogueStats s;
             const auto t0 = std::chrono::steady_clock::now();
-            const bool made = hdfury_shader_catalogue(std::string(root) + "/PS3_GAME/USRDIR", &catalogue, &s);
+            const bool made = hdfury_shader_catalogue(std::string(root) + "/PS3_GAME/USRDIR", {}, &catalogue, &s, false);
             std::printf("[shaders] catalogue made in %.1f s\n",
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             if (made) {

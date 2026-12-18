@@ -45,7 +45,8 @@
 #include "ps3emu/guest_host_thread.h"
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 #include "data_paths.h"       /* where the game's files are */
-#include "shader_prep.h"      /* preparing the shaders ahead of time */
+#include "shader_prep.h"
+#include "shader_race.h"      /* preparing the shaders ahead of time */
 #include "hdfury/ui/shell.h"   /* the window and the menus */
 #include "hdfury/ui/game_menu.h"   /* the menu over the game */
 #include "hdfury/ui/settings.h"    /* the player's settings */
@@ -921,6 +922,9 @@ static void boot_thread(void*)
 #ifdef _WIN32
     SetThreadDescription(GetCurrentThread(), L"ppu boot");
 #endif
+    /* what the game loads: its pipelines are built as it loads them */
+    if (const char* root = getenv("PS3_VFS_ROOT"); root && *root)
+        hdfury_race_shaders_start(std::string(root) + "/PS3_GAME/USRDIR");
     const int rc = boot_game(g_boot_eboot);
     fflush(stdout);
     std::exit(rc);

@@ -23,6 +23,9 @@
 #include <miniz.h>
 
 #include <algorithm>
+#include <chrono>
+#include <functional>
+#include <mutex>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +37,7 @@
 #include <unordered_set>
 #include <vector>
 
-extern "C" int hdfury_native_catalogue_begin(void);
+extern "C" int hdfury_native_catalogue_begin(int live);
 extern "C" int hdfury_native_catalogue_pipeline(const rsx_engine_state_translation* t, unsigned term_attr, int gpu);
 extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipelines);
 
@@ -125,6 +128,53 @@ struct Psarc {
         }
         if (out.size() > want) out.resize((size_t)want);
         return out;
+    }
+};
+
+/* The disc's archives and an index of their files. */
+struct Archives {
+    std::vector<std::unique_ptr<Psarc>> arcs;
+    std::vector<int> numbers;                                             /* dataNN.psarc's NN, per archive */
+    std::unordered_map<std::string, std::pair<size_t, size_t>> files;   /* name -> (archive, entry) */
+    std::vector<std::vector<std::pair<uint64_t, std::string>>> starts;  /* per archive: (data offset, name), sorted */
+
+    bool open(const std::string& usrdir)
+    {
+        for (int i = 0; i < 100; i++) {
+            char name[32];
+            snprintf(name, sizeof name, "/data%02d.psarc", i);
+            auto a = std::make_unique<Psarc>();
+            std::vector<std::string> names;
+            if (!a->open(usrdir + name, &names)) { if (i >= 10) break; continue; }
+            std::vector<std::pair<uint64_t, std::string>> st;
+            for (size_t k = 1; k < a->ents.size() && k - 1 < names.size(); k++) {
+                files[names[k - 1]] = { arcs.size(), k };
+                st.push_back({ a->ents[k].off, names[k - 1] });
+            }
+            std::sort(st.begin(), st.end());
+            starts.push_back(std::move(st));
+            numbers.push_back(i);
+            arcs.push_back(std::move(a));
+        }
+        return !arcs.empty();
+    }
+    std::vector<uint8_t> read(const std::string& n, uint64_t max = ~0ull) const
+    {
+        const auto it = files.find(n);
+        if (it == files.end()) return {};
+        return arcs[it->second.first]->read(arcs[it->second.first]->ents[it->second.second], max);
+    }
+    /* The file whose data holds byte `off` of archive dataNN, or nullptr. */
+    const std::string* file_at(int nn, uint64_t off) const
+    {
+        for (size_t i = 0; i < numbers.size(); i++) {
+            if (numbers[i] != nn) continue;
+            const auto& st = starts[i];
+            auto it = std::upper_bound(st.begin(), st.end(), std::make_pair(off, std::string("\xff")));
+            if (it == st.begin()) return nullptr;
+            return &std::prev(it)->second;
+        }
+        return nullptr;
     }
 };
 
@@ -400,28 +450,26 @@ void put_texture(rsx_dispatch* st, uint32_t u, const TexWords& t)
 
 }  // namespace
 
-bool hdfury_shader_catalogue(const std::string& usrdir, std::vector<uint8_t>* list, ShaderCatalogueStats* stats)
+CatalogueGroup hdfury_catalogue_group(const std::string& model)
+{
+    auto under = [&](const char* d) { return model.compare(0, strlen(d), d) == 0; };
+    if (under("data/environments/")) return CatalogueGroup::Track;
+    if (under("data/ships/") && !under("data/ships/ship_damage") && !under("data/ships/drone/") && !under("data/ships/zone/"))
+        return CatalogueGroup::Ship;
+    return CatalogueGroup::Shared;
+}
+
+bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool(const std::string&)>& want,
+                             std::vector<uint8_t>* list, ShaderCatalogueStats* stats, bool live)
 {
     ShaderCatalogueStats st_{};
     ShaderCatalogueStats& S = stats ? *stats : st_;
-    /* the archives and an index of their files */
-    std::vector<std::unique_ptr<Psarc>> arcs;
-    std::unordered_map<std::string, std::pair<size_t, size_t>> files;   /* name -> (archive, entry) */
-    for (int i = 0; i < 10; i++) {
-        char name[32];
-        snprintf(name, sizeof name, "/data%02d.psarc", i);
-        auto a = std::make_unique<Psarc>();
-        std::vector<std::string> names;
-        if (!a->open(usrdir + name, &names)) continue;
-        for (size_t k = 1; k < a->ents.size() && k - 1 < names.size(); k++) files[names[k - 1]] = { arcs.size(), k };
-        arcs.push_back(std::move(a));
-    }
-    if (arcs.empty()) return false;
-    auto read = [&](const std::string& n, uint64_t max = ~0ull) -> std::vector<uint8_t> {
-        const auto it = files.find(n);
-        if (it == files.end()) return {};
-        return arcs[it->second.first]->read(arcs[it->second.first]->ents[it->second.second], max);
-    };
+    const auto f0 = std::chrono::steady_clock::now();
+    Archives ar;
+    if (!ar.open(usrdir)) return false;
+    S.files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - f0).count();
+    const auto& files = ar.files;
+    auto read = [&](const std::string& n, uint64_t max = ~0ull) { return ar.read(n, max); };
 
     const auto kinds = pass_kinds();
     std::unordered_map<uint32_t, uint32_t> palette;   /* name key -> palette entry */
@@ -431,13 +479,14 @@ bool hdfury_shader_catalogue(const std::string& usrdir, std::vector<uint8_t>* li
     std::unordered_map<std::string, Gtf> gtfs;
     std::unordered_set<uint64_t> done;
     std::unique_ptr<rsx_dispatch> st(new rsx_dispatch);
-    static char vs[256 * 1024], ps[256 * 1024];
+    static thread_local char vs[256 * 1024], ps[256 * 1024];
 
     FILE* log = nullptr;
     if (const char* e = std::getenv("HDFURY_CATALOGUE_LOG"); e && *e) log = std::fopen(e, "w");
-    if (hdfury_native_catalogue_begin() != 0) { if (log) std::fclose(log); return false; }
+    if (hdfury_native_catalogue_begin(live ? 1 : 0) != 0) { if (log) std::fclose(log); return false; }
     std::vector<std::string> models;
-    for (const auto& [n, at] : files) if (n.size() > 9 && n.compare(n.size() - 9, 9, ".rcsmodel") == 0) models.push_back(n);
+    for (const auto& [n, at] : files)
+        if (n.size() > 9 && n.compare(n.size() - 9, 9, ".rcsmodel") == 0 && (!want || want(n))) models.push_back(n);
     std::sort(models.begin(), models.end());
     for (const std::string& mn : models) {
         std::vector<Instance> insts;
@@ -534,7 +583,10 @@ bool hdfury_shader_catalogue(const std::string& usrdir, std::vector<uint8_t>* li
                         if (!done.insert(vkey).second) { S.duplicates++; continue; }
                         rsx_engine_state_translation tr{};
                         tr.vs_hlsl = vs; tr.vs_size = sizeof vs; tr.ps_hlsl = ps; tr.ps_size = sizeof ps;
-                        if (rsx_engine_translate_state(st.get(), t.vp.data(), t.vp_n, t.fp.data(), (uint32_t)t.fp.size(), 1, 1, &tr) != 0) {
+                        const auto c0 = std::chrono::steady_clock::now();
+                        const int trc = rsx_engine_translate_state(st.get(), t.vp.data(), t.vp_n, t.fp.data(), (uint32_t)t.fp.size(), 1, 1, &tr);
+                        S.translate_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+                        if (trc != 0) {
                             S.untranslated++;
                             continue;
                         }
@@ -549,7 +601,9 @@ bool hdfury_shader_catalogue(const std::string& usrdir, std::vector<uint8_t>* li
                                 if (FILE* h = std::fopen(path, "wb")) { std::fputs(tr.ps_hlsl, h); std::fclose(h); }
                             }
                         }
+                        const auto c1 = std::chrono::steady_clock::now();
                         if (hdfury_native_catalogue_pipeline(&tr, term, gpu ? 1 : 0) != 0) S.failed++;
+                        S.describe_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - c1).count();
                     }
                 }
             }
@@ -562,4 +616,54 @@ bool hdfury_shader_catalogue(const std::string& usrdir, std::vector<uint8_t>* li
     S.pipelines = n;
     if (list) list->assign((const uint8_t*)l, (const uint8_t*)l + size);
     return true;
+}
+
+/* ---- what the game loads ---------------------------------------------------
+ * The game reads its files out of the archives itself; the file layer tells
+ * us each read (patch 0064), and a read's offset says which file it is in. */
+extern "C" void ppu_fs_set_read_observer(void (*fn)(const char* path, uint64_t offset, uint64_t bytes));
+namespace {
+std::mutex g_watch_mu;
+Archives* g_watch_ar;
+std::vector<std::string> g_watch_models;
+std::unordered_set<std::string> g_watch_seen;
+void on_read(const char* path, uint64_t offset, uint64_t bytes)
+{
+    (void)bytes;
+    const char* p = strstr(path, "data");
+    const size_t n = strlen(path);
+    if (n < 12 || strcmp(path + n - 6, ".psarc") != 0) return;
+    const char* d = path + n - 12;   /* "dataNN.psarc" */
+    if (strncmp(d, "data", 4) != 0 || !isdigit((unsigned char)d[4]) || !isdigit((unsigned char)d[5])) return;
+    (void)p;
+    std::lock_guard<std::mutex> lk(g_watch_mu);
+    if (!g_watch_ar) return;
+    const std::string* f = g_watch_ar->file_at((d[4] - '0') * 10 + (d[5] - '0'), offset);
+    if (!f || f->size() < 9 || f->compare(f->size() - 9, 9, ".rcsmodel") != 0) return;
+    if (!g_watch_seen.insert(*f).second) return;
+    g_watch_models.push_back(*f);
+    static const bool log = [] { const char* e = std::getenv("HDFURY_MODEL_LOG"); return e && *e == '1'; }();
+    if (log) fprintf(stderr, "[shaders] the game loads %s\n", f->c_str());
+}
+}  // namespace
+
+bool hdfury_catalogue_watch(const std::string& usrdir)
+{
+    auto ar = std::make_unique<Archives>();
+    if (!ar->open(usrdir)) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_watch_mu);
+        delete g_watch_ar;
+        g_watch_ar = ar.release();
+    }
+    ppu_fs_set_read_observer(on_read);
+    return true;
+}
+
+std::vector<std::string> hdfury_catalogue_loaded_models()
+{
+    std::lock_guard<std::mutex> lk(g_watch_mu);
+    std::vector<std::string> out;
+    out.swap(g_watch_models);
+    return out;
 }
