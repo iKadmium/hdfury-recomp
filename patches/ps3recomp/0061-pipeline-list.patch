@@ -52,7 +52,73 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  static int vk_pick_device(void)
  {
      u32 n = 0;
-@@ -6020,7 +6045,7 @@
+@@ -1101,7 +1126,9 @@
+ /* ---------------------------------------------------------------------------
+  * Render pass, framebuffer, pipelines
+  * -------------------------------------------------------------------------*/
+-static int vk_pick_depth_format(void)
++/* The depth format the backend uses on a device (local patch: shared with
++ * the pipeline list's builder, whose render passes must be the backend's). */
++VkFormat rsx_vk_choose_depth_format(VkPhysicalDevice phys, PFN_vkGetPhysicalDeviceFormatProperties gpfp)
+ {
+     /* With stencil first -- titles use it for shadows, reflections and UI
+      * masks -- and D32 first within each group: a D32 depth aspect copies out
+@@ -1114,23 +1141,26 @@
+                                       VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+     for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+         VkFormatProperties fp;
+-        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, candidates[i], &fp);
+-        if ((fp.optimalTilingFeatures & need) == need) {
+-            s_vk.depth_format = candidates[i]; goto chosen;
+-        }
++        gpfp(phys, candidates[i], &fp);
++        if ((fp.optimalTilingFeatures & need) == need) return candidates[i];
+     }
+     /* TRANSFER_DST is a 1.1 format feature bit; 1.0 drivers may not report
+      * it although clears work. Retry on the attachment bit alone. */
+     for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+         VkFormatProperties fp;
+-        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, candidates[i], &fp);
+-        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+-            s_vk.depth_format = candidates[i]; goto chosen;
+-        }
++        gpfp(phys, candidates[i], &fp);
++        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) return candidates[i];
++    }
++    return VK_FORMAT_UNDEFINED;
++}
++
++static int vk_pick_depth_format(void)
++{
++    s_vk.depth_format = rsx_vk_choose_depth_format(s_vk.phys, pvkGetPhysicalDeviceFormatProperties);
++    if (s_vk.depth_format == VK_FORMAT_UNDEFINED) {
++        VK_LOG("no usable depth format\n");
++        return -1;
+     }
+-    VK_LOG("no usable depth format\n");
+-    return -1;
+-chosen:
+     s_vk.depth_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+     if (s_vk.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+         s_vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
+@@ -4675,6 +4705,16 @@
+     o->ndyn = s_vk.depth_bounds_ok ? 6u : 5u;
+ }
+ 
++/* Describing pipelines with no device (local patch; rsx_vk_pipeline_list.h,
++ * capturing): the device features the state depends on are assumed present
++ * (the list's builder drops what its device lacks). Returns the old value. */
++int rsx_vk_assume_depth_bounds(int on)
++{
++    const int old = s_vk.depth_bounds_ok;
++    s_vk.depth_bounds_ok = on;
++    return old;
++}
++
+ /* For a port's native pipeline: the state an engine pipeline would have. */
+ int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
+                                  rsx_vk_native_pstate* out)
+@@ -6020,7 +6060,7 @@
      vk_cmd_after_everything(s_vk.cmd);
      memset(c, 0, sizeof *c);
      c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
@@ -61,7 +127,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      c->pipeline_cache = s_vk.pipe_cache;
      c->cmd = s_vk.cmd;
      c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
-@@ -6053,7 +6078,7 @@
+@@ -6053,7 +6093,7 @@
      vk_cmd_after_everything(s_vk.cmd);
      memset(c, 0, sizeof *c);
      c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
@@ -70,7 +136,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      c->pipeline_cache = s_vk.pipe_cache;
      c->cmd = s_vk.cmd;
      c->n_color = 1; c->color_view[0] = o->im.view; c->color_image[0] = o->im.img;
-@@ -6430,24 +6455,10 @@
+@@ -6430,24 +6470,10 @@
      VkPhysicalDeviceFeatures have, want;
      memset(&want, 0, sizeof want);
      pvkGetPhysicalDeviceFeatures(s_vk.phys, &have);
@@ -96,7 +162,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      s_zp_precise = have.occlusionQueryPrecise ? 1 : 0;
      s_vk.indep_blend_ok = have.independentBlend ? 1 : 0;
      VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-@@ -6458,6 +6469,15 @@
+@@ -6458,6 +6484,15 @@
      VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
      if (vk_load_device_functions()) return -1;
      vk_pipe_cache_open();
@@ -223,7 +289,7 @@ diff --git a/libs/video/rsx_vk_pipeline_list.cpp b/libs/video/rsx_vk_pipeline_li
 new file mode 100644
 --- /dev/null
 +++ b/libs/video/rsx_vk_pipeline_list.cpp
-@@ -0,0 +1,1033 @@
+@@ -0,0 +1,1050 @@
 +/*
 + * ps3recomp - the pipeline list (local patch; rsx_vk_pipeline_list.h).
 + *
@@ -260,6 +326,7 @@ new file mode 100644
 +#endif
 +
 +extern "C" void rsx_vk_wanted_features(const VkPhysicalDeviceFeatures* have, VkPhysicalDeviceFeatures* want);
++extern "C" VkFormat rsx_vk_choose_depth_format(VkPhysicalDevice phys, PFN_vkGetPhysicalDeviceFormatProperties gpfp);
 +
 +namespace {
 +
@@ -817,6 +884,8 @@ new file mode 100644
 +    VkInstance inst = VK_NULL_HANDLE;
 +    VkPhysicalDevice phys = VK_NULL_HANDLE;
 +    VkDevice dev = VK_NULL_HANDLE;
++    VkFormat depth = VK_FORMAT_UNDEFINED;   /* the backend's depth format here */
++    bool depth_bounds = false;              /* the device has depthBounds */
 +    PFN_vkGetDeviceProcAddr gdpa = nullptr;
 +#define F(n) PFN_vk##n n = nullptr;
 +    F(DestroyInstance) F(DestroyDevice) F(CreateShaderModule) F(DestroyShaderModule) F(CreateDescriptorSetLayout)
@@ -902,6 +971,7 @@ new file mode 100644
 +    memset(&want, 0, sizeof want);
 +    feats(v.phys, &have);
 +    rsx_vk_wanted_features(&have, &want);
++    v.depth_bounds = want.depthBounds != VK_FALSE;
 +    float prio = 1.0f;
 +    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
 +    qci.queueFamilyIndex = best_family;
@@ -914,6 +984,8 @@ new file mode 100644
 +    dci.ppEnabledExtensionNames = want_exts.empty() ? nullptr : want_exts.data();
 +    dci.pEnabledFeatures = &want;
 +    if (create_device(v.phys, &dci, nullptr, &v.dev) != VK_SUCCESS) return false;
++    if (auto gpfp = (PFN_vkGetPhysicalDeviceFormatProperties)v.gipa(v.inst, "vkGetPhysicalDeviceFormatProperties"))
++        v.depth = rsx_vk_choose_depth_format(v.phys, gpfp);
 +#define F(n) v.n = (PFN_vk##n)v.gdpa(v.dev, "vk" #n); if (!v.n) return false;
 +    F(DestroyDevice) F(CreateShaderModule) F(DestroyShaderModule) F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout)
 +    F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateRenderPass) F(DestroyRenderPass) F(CreateGraphicsPipelines)
@@ -1004,6 +1076,8 @@ new file mode 100644
 +            a.stencilLoadOp = (VkAttachmentLoadOp)in.u32(); a.stencilStoreOp = (VkAttachmentStoreOp)in.u32();
 +            a.initialLayout = (VkImageLayout)in.u32(); a.finalLayout = (VkImageLayout)in.u32();
 +        }
++        /* a list made with no device (the catalogue) leaves the depth
++         * attachment's format to the device: the backend's own */
 +        struct Sub { std::vector<VkAttachmentReference> input, color, resolve, depth; std::vector<uint32_t> preserve; };
 +        std::vector<Sub> subs(in.u32());
 +        std::vector<VkSubpassDescription> sd(subs.size());
@@ -1029,6 +1103,9 @@ new file mode 100644
 +            d.srcSubpass = in.u32(); d.dstSubpass = in.u32(); d.srcStageMask = in.u32(); d.dstStageMask = in.u32();
 +            d.srcAccessMask = in.u32(); d.dstAccessMask = in.u32(); d.dependencyFlags = in.u32();
 +        }
++        for (const auto& s : subs)
++            for (const auto& d : s.depth)
++                if (d.attachment < att.size() && att[d.attachment].format == VK_FORMAT_UNDEFINED) att[d.attachment].format = v.depth;
 +        ci.attachmentCount = (uint32_t)att.size(); ci.pAttachments = att.data();
 +        ci.subpassCount = (uint32_t)sd.size(); ci.pSubpasses = sd.data();
 +        ci.dependencyCount = (uint32_t)dep.size(); ci.pDependencies = dep.empty() ? nullptr : dep.data();
@@ -1152,6 +1229,12 @@ new file mode 100644
 +    }
 +    std::vector<VkDynamicState> dyn(in.u32());
 +    for (auto& d : dyn) d = (VkDynamicState)in.u32();
++    /* a list made assuming depth bounds (the catalogue), on a device
++     * without them: as the backend makes its pipelines there */
++    if (!v.depth_bounds) {
++        dyn.erase(std::remove(dyn.begin(), dyn.end(), VK_DYNAMIC_STATE_DEPTH_BOUNDS), dyn.end());
++        ds.depthBoundsTestEnable = VK_FALSE;
++    }
 +    VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
 +    dy.dynamicStateCount = (uint32_t)dyn.size(); dy.pDynamicStates = dyn.data();
 +    const uint32_t subpass = in.u32();

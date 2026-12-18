@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -135,6 +136,7 @@ struct Technique {
     uint32_t fp_ctrl = 0, tc4 = 0, tc6 = 0;
     std::vector<std::pair<uint32_t, uint32_t>> inputs;   /* (attribute id, slot) */
     std::vector<std::pair<uint16_t, uint16_t>> binds;
+    std::vector<uint32_t> names;   /* each binding's name key (T+0x2C) */
     uint32_t nv = 0;
 };
 
@@ -160,7 +162,12 @@ bool parse_material(const std::vector<uint8_t>& b, std::vector<Technique>* out)
         t.vp_in = be32(&b[V + 4]); t.vp_out = be32(&b[V + 8]); t.vp_1ef8 = be32(&b[V + 0xC]);
         const uint32_t code = V + be16(&b[V + 0x12]);
         if (!t.vp_n || t.vp_n > 512 || !ok(code, 16ull * t.vp_n)) return false;
-        t.vp.assign(b.begin() + code, b.begin() + code + 16 * t.vp_n);
+        /* as the engine's transform program slots hold it: host-order words */
+        t.vp.resize(16 * t.vp_n);
+        for (uint32_t w = 0; w < 4 * t.vp_n; w++) {
+            const uint32_t v = be32(&b[code + 4 * w]);
+            memcpy(&t.vp[4 * w], &v, 4);
+        }
         const uint32_t H = F + be16(&b[F + 0x16]);
         if (!ok(H, 0x14)) return false;
         const uint32_t size = be32(&b[H]), fcode = H + be32(&b[H + 0x10]);
@@ -170,6 +177,9 @@ bool parse_material(const std::vector<uint8_t>& b, std::vector<Technique>* out)
         const uint32_t nb = t.nv + nf;
         if (nb > 256 || !ok(BL, 4ull * nb)) return false;
         for (uint32_t k = 0; k < nb; k++) t.binds.push_back({ be16(&b[BL + 4 * k]), be16(&b[BL + 4 * k + 2]) });
+        const uint32_t NL = be32(&b[T + 0x2C]);
+        if (ok(NL, 4ull * nb))
+            for (uint32_t k = 0; k < nb; k++) t.names.push_back(be32(&b[NL + 4 * k]));
         out->push_back(std::move(t));
     }
     return true;
@@ -258,6 +268,30 @@ std::unordered_map<uint32_t, Kind> pass_kinds()
     return m;
 }
 
+/* The palette's textures by name: a binding the file leaves open (0xFFFF)
+ * is given, when the material is loaded, the instance's parameter of its
+ * name, else the palette entry of its name (docs/RENDERER.md). */
+/* What the game binds there, as races bind them (HDFURY_PASS_TARGETS):
+ * Depth the Z24S8 shadow-map layout; OneChannel a one-channel target, no
+ * gamma; Paraboloid one of the reflection maps (three layouts); Colour an
+ * A8R8G8B8 target, gamma-decoded (also the guess for entries not seen yet). */
+enum class PalKind { Depth, OneChannel, Paraboloid, Colour };
+struct PaletteTex { const char* name; uint32_t index; PalKind kind; };
+const PaletteTex kPaletteTex[] = {
+    { "paraboloidReflectionTex", 0x08, PalKind::Paraboloid }, { "paraboloidIblTex", 0x09, PalKind::Paraboloid },
+    { "directionalLight0ShadowTex", 0x11, PalKind::Depth }, { "directionalLight0LightmapTex", 0x12, PalKind::OneChannel },
+    { "textureSpot0Tex", 0x18, PalKind::Depth }, { "textureSpot0ShadowTex", 0x19, PalKind::OneChannel },
+    { "textureSpot1Tex", 0x1E, PalKind::Depth }, { "textureSpot1ShadowTex", 0x1F, PalKind::OneChannel },
+    { "textureSpot2Tex", 0x24, PalKind::Depth }, { "textureSpot2ShadowTex", 0x25, PalKind::OneChannel },
+    { "shadowMapTex", 0x29, PalKind::Depth },
+    { "screenSpaceRefractionTex", 0x32, PalKind::Colour }, { "screenSpaceReflectionTex", 0x33, PalKind::Colour },
+    { "zoneTexInner", 0x3C, PalKind::Colour }, { "zoneTexOuter", 0x3D, PalKind::Colour },
+    { "zoneTexInnerNearest", 0x3E, PalKind::Colour }, { "zoneTexOuterNearest", 0x3F, PalKind::Colour },
+    { "zoneTexVis", 0x40, PalKind::Colour },
+    { "zoneAnisoPalette", 0x41, PalKind::Colour }, { "zoneAnisoPaletteOuter", 0x42, PalKind::Colour },
+    { "ambientShadowTex", 0x4B, PalKind::Depth },
+};
+
 constexpr uint32_t kTermAttr = 0x868F8229u;   /* the attribute Edge's light term arrives in (HDFURY_EDGE_TERM_LOG) */
 
 /* ---- the state a draw sets ------------------------------------------------ */
@@ -289,9 +323,9 @@ void put_render_state(rsx_dispatch* st, Kind k, const Instance& in)
         put(st, 0x0A74, 1); put(st, 0x0A70, 1); put(st, 0x183C, 1);
         put(st, 0x0324, 0x00010101u); put(st, 0x0370, 0xEEE0u);
         put(st, 0x0328, 1); put(st, 0x0348, 1);
-        put(st, 0x0330, 0x0205u); put(st, 0x0334, 0xFFu); put(st, 0x0338, 0);
+        put(st, 0x0330, 0x0205u); put(st, 0x0334, 0); put(st, 0x0338, 0xFFu);   /* func, ref, compare mask */
         put(st, 0x033C, 0x1E00u); put(st, 0x0340, 0x8508u); put(st, 0x0344, 0x1E00u);
-        put(st, 0x0350, 0x0205u); put(st, 0x035C, 0x1E00u); put(st, 0x0360, 0x8507u); put(st, 0x0364, 0x1E00u);
+        put(st, 0x0350, 0x0205u); put(st, 0x0358, 0xFFu); put(st, 0x035C, 0x1E00u); put(st, 0x0360, 0x8507u); put(st, 0x0364, 0x1E00u);
         return;
     }
     if (k == Kind::SunOcclusion) {
@@ -323,11 +357,25 @@ void put_render_state(rsx_dispatch* st, Kind k, const Instance& in)
     put(st, 0x0370, nib | nib << 4 | nib << 8);
 }
 
-/* A texture unit, as the game's texture object for it (docs/RENDERER.md,
- * "Texture objects"), with the binding's sampler word folded in. */
-void put_texture(rsx_dispatch* st, uint32_t u, const Gtf& g, uint32_t flags, uint32_t s)
+/* A texture unit's 11 words, as the game's texture object for it (docs/
+ * RENDERER.md, "Texture objects"): the unit's block, control3, 0x0B00's. */
+struct TexWords { uint32_t w[8]; uint32_t c3; };
+/* the palette's render targets, by kind (PalKind) */
+const TexWords kPalDepth = { { 0x00100000u, 0x0001B229u, 0x60030303u, 0x80078000u, 0x0000A900u, 0x02022000u, 512u << 16 | 512u, 0 }, 0x00100400u };
+const TexWords kPalOneChannel = { { 0x00100000u, 0x0001A129u, 0x60030303u, 0x80078000u, 0x0000A9FFu, 0x02022000u, 512u << 16 | 512u, 0 }, 0x00100200u };
+const TexWords kPalColour = { { 0x00100000u, 0x00018529u, 0x60730303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
+const TexWords kPalParaboloid[3] = {
+    kPalColour,
+    { { 0x00100000u, 0x000A8629u, 0x60710101u, 0x80078000u, 0x0000AAE4u, 0x02063E80u, 512u << 16 | 256u, 0 }, 0x00100000u },
+    { { 0x00100000u, 0x0001A52Au, 0x60730303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u },
+};
+/* a billboard: the game swaps these at runtime, with texture objects of its
+ * own (as a race binds them) */
+const TexWords kBillboard = { { 0x00100000u, 0x0001A429u, 0x60010101u, 0x80078000u, 0x0000A9E4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
+
+/* a texture loaded from a .gtf, with the binding's sampler word folded in */
+TexWords file_texture(const Gtf& g, uint32_t flags, uint32_t s)
 {
-    const uint32_t base = 0x1A00 + 32 * u;
     uint32_t a = 0x60010101u, c0 = 0x80078000u;
     if (flags & 1u) {
         a = 0x60000000u | ((s & 7u) + 1) | ((s >> 3 & 7u) + 1) << 8 | ((s >> 6 & 7u) + 1) << 16;
@@ -337,15 +385,15 @@ void put_texture(rsx_dispatch* st, uint32_t u, const Gtf& g, uint32_t flags, uin
         const bool plain = (g.remap & 0x1FFFFu) == 0xAAE4u && (g.fmt & 0x1Fu) == 0x1Au;
         a |= plain ? 0u : (s >> 13 & 0xFu) << 20;
     }
-    put(st, base + 0x00, 0x00100000u);
-    put(st, base + 0x04, 1u | g.cube << 2 | 8u | g.dim << 4 | g.fmt << 8 | g.mip << 16);
-    put(st, base + 0x08, a);
-    put(st, base + 0x0C, c0);
-    put(st, base + 0x10, g.remap);
-    put(st, base + 0x14, 0x02063E80u);
-    put(st, base + 0x18, g.w << 16 | g.h);
-    put(st, base + 0x1C, 0);
-    put(st, 0x1840 + 4 * u, (g.d ? g.d : 1u) << 20 | g.pitch);
+    TexWords t = { { 0x00100000u, 1u | g.cube << 2 | 8u | g.dim << 4 | g.fmt << 8 | g.mip << 16, a, c0, g.remap, 0x02063E80u,
+                     g.w << 16 | g.h, 0 }, (g.d ? g.d : 1u) << 20 | g.pitch };
+    return t;
+}
+
+void put_texture(rsx_dispatch* st, uint32_t u, const TexWords& t)
+{
+    for (int k = 0; k < 8; k++) put(st, 0x1A00 + 32 * u + 4 * k, t.w[k]);
+    put(st, 0x1840 + 4 * u, t.c3);
     put(st, 0x0B00 + 4 * u, 0x2DC4u);
     put(st, 0x1D00 + 4 * u, 0);
 }
@@ -376,13 +424,18 @@ bool hdfury_shader_catalogue(const std::string& usrdir, std::vector<uint8_t>* li
     };
 
     const auto kinds = pass_kinds();
+    std::unordered_map<uint32_t, uint32_t> palette;   /* name key -> palette entry */
+    for (const PaletteTex& p : kPaletteTex) palette[crc_key(p.name)] = p.index;
+    auto pal_kind = [](uint32_t idx) { for (const PaletteTex& p : kPaletteTex) if (p.index == idx) return p.kind; return PalKind::Colour; };
     std::unordered_map<std::string, std::vector<Technique>> mats;
     std::unordered_map<std::string, Gtf> gtfs;
     std::unordered_set<uint64_t> done;
     std::unique_ptr<rsx_dispatch> st(new rsx_dispatch);
     static char vs[256 * 1024], ps[256 * 1024];
 
-    if (hdfury_native_catalogue_begin() != 0) return false;
+    FILE* log = nullptr;
+    if (const char* e = std::getenv("HDFURY_CATALOGUE_LOG"); e && *e) log = std::fopen(e, "w");
+    if (hdfury_native_catalogue_begin() != 0) { if (log) std::fclose(log); return false; }
     std::vector<std::string> models;
     for (const auto& [n, at] : files) if (n.size() > 9 && n.compare(n.size() - 9, 9, ".rcsmodel") == 0) models.push_back(n);
     std::sort(models.begin(), models.end());
@@ -402,67 +455,109 @@ bool hdfury_shader_catalogue(const std::string& usrdir, std::vector<uint8_t>* li
                 const auto kit = kinds.find(t.pass);
                 const Kind k = kit == kinds.end() ? Kind::None : kit->second;
                 if (k == Kind::None) { S.skipped++; continue; }
-                /* the registers this draw sets */
-                rsx_dispatch_init(st.get(), nullptr);
-                put_surface(st.get(), k);
-                put_render_state(st.get(), k, in);
-                put(st.get(), 0x1D60, t.fp_ctrl);
-                for (uint32_t i = 0; i < 10; i++) put(st.get(), 0x0B40 + 4 * i, (t.tc6 >> i & 1u) | (t.tc4 >> i & 1u) << 4);
-                put(st.get(), 0x1EA0, t.vp_start); put(st.get(), 0x1FF0, t.vp_in); put(st.get(), 0x1FF4, t.vp_out); put(st.get(), 0x1EF8, t.vp_1ef8);
-                uint64_t texkey = 0;
-                for (size_t i = t.nv; i < t.binds.size(); i++) {
-                    const uint16_t a = t.binds[i].first, b = t.binds[i].second;
-                    if (!(b & 0x8000u) || (b & 0x7FFFu) >= 16) continue;
-                    const uint32_t u = b & 0x7FFFu;
-                    Gtf g;
-                    uint32_t flags = 0, s = 0;
-                    if ((a & 0xC000u) != 0xC000u && (a & 0x3FFFu) < in.params.size()) {
-                        const Param& p = in.params[a & 0x3FFFu];
-                        flags = p.flags; s = p.sampler;
-                        if (!p.tex.empty() && p.tex.find("billboard") == std::string::npos) {
-                            auto git = gtfs.find(p.tex);
-                            if (git == gtfs.end()) git = gtfs.emplace(p.tex, parse_gtf(read(p.tex, 64))).first;
-                            g = git->second;
-                        }
-                    }
-                    if (!g.ok) {   /* a texture the game makes at runtime: A8R8G8B8, linear */
-                        g.fmt = 0xA5; g.mip = 1; g.w = 512; g.h = 256; g.pitch = 2048; g.ok = true;
-                    }
-                    put_texture(st.get(), u, g, flags, s);
-                    const uint32_t kv[6] = { u, g.fmt, g.cube, g.remap, flags & 1u ? (s & 0x1FFFFu) : 0u, g.dim };
-                    texkey = fnv(kv, sizeof kv, texkey);
-                }
                 /* the light term's slot, if the effect has the attribute it arrives in */
                 uint32_t term = 0xFFu;
                 for (const auto& [attr, slot] : t.inputs) if (attr == kTermAttr && slot < 16) term = slot;
-                /* dedupe before translating: the programs' code (the fragment
-                 * program by structure), the registers written, the term */
-                uint64_t key = fnv(t.vp.data(), t.vp.size());
-                key = rsx_fp_structure_key(t.fp.data(), (uint32_t)t.fp.size(), key);
-                const uint32_t rsw[24] = { st->regs[0x0208 >> 2], st->regs[0x0304 >> 2], st->regs[0x0308 >> 2], st->regs[0x030C >> 2],
-                                           st->regs[0x0310 >> 2], st->regs[0x0314 >> 2], st->regs[0x0318 >> 2], st->regs[0x0324 >> 2],
-                                           st->regs[0x0370 >> 2], st->regs[0x0A70 >> 2], st->regs[0x0A74 >> 2], st->regs[0x183C >> 2],
-                                           st->regs[0x0328 >> 2], t.fp_ctrl, t.tc4, t.tc6, t.vp_in, t.vp_out, t.vp_1ef8, t.vp_start, (uint32_t)k, 0, 0, 0 };
-                key = fnv(rsw, sizeof rsw, key ^ texkey);
-                for (int variant = 0; variant < 2; variant++) {
-                    const bool gpu = variant == 1;
-                    if (gpu && term == 0xFFu) continue;
-                    const uint64_t vkey = key * 31u + (gpu ? 2u : 1u);
-                    if (!done.insert(vkey).second) { S.duplicates++; continue; }
-                    rsx_engine_state_translation tr{};
-                    tr.vs_hlsl = vs; tr.vs_size = sizeof vs; tr.ps_hlsl = ps; tr.ps_size = sizeof ps;
-                    if (rsx_engine_translate_state(st.get(), t.vp.data(), t.vp_n, t.fp.data(), (uint32_t)t.fp.size(), 1, 1, &tr) != 0) {
-                        S.untranslated++;
-                        continue;
+                /* the bindings as loaded: open ones by name */
+                std::vector<uint16_t> bound(t.binds.size());
+                bool para = false;   /* a reflection map: one of three layouts */
+                for (size_t i = 0; i < t.binds.size(); i++) {
+                    uint16_t a = t.binds[i].first;
+                    if (a == 0xFFFFu && i < t.names.size()) {
+                        for (size_t k = 0; k < in.params.size() && a == 0xFFFFu; k++)
+                            if (in.params[k].name == t.names[i]) a = (uint16_t)k;
+                        if (a == 0xFFFFu)
+                            if (const auto pit = palette.find(t.names[i]); pit != palette.end()) a = (uint16_t)(0xC000u | pit->second);
                     }
-                    S.translated++;
-                    if (hdfury_native_catalogue_pipeline(&tr, term, gpu ? 1 : 0) != 0) S.failed++;
+                    bound[i] = a;
+                    if (i >= t.nv && (t.binds[i].second & 0x8000u) && (a & 0xC000u) == 0xC000u && pal_kind(a & 0x3FFFu) == PalKind::Paraboloid) para = true;
+                }
+                for (int pv = 0; pv < (para ? 3 : 1); pv++) {
+                    /* the registers this draw sets */
+                    rsx_dispatch_init(st.get(), nullptr);
+                    put_surface(st.get(), k);
+                    put_render_state(st.get(), k, in);
+                    put(st.get(), 0x1FEC, 1);   /* as every world draw has it */
+                    put(st.get(), 0x1D60, t.fp_ctrl);
+                    for (uint32_t i = 0; i < 10; i++) put(st.get(), 0x0B40 + 4 * i, (t.tc6 >> i & 1u) | (t.tc4 >> i & 1u) << 4);
+                    put(st.get(), 0x1EA0, t.vp_start); put(st.get(), 0x1FF0, t.vp_in); put(st.get(), 0x1FF4, t.vp_out); put(st.get(), 0x1EF8, t.vp_1ef8);
+                    uint64_t texkey = 0;
+                    for (size_t i = t.nv; i < t.binds.size(); i++) {
+                        const uint16_t a = bound[i], b = t.binds[i].second;
+                        if (!(b & 0x8000u) || (b & 0x7FFFu) >= 16 || a == 0xFFFFu) continue;   /* open: no texture */
+                        const uint32_t u = b & 0x7FFFu;
+                        TexWords tw;
+                        if ((a & 0xC000u) == 0xC000u) {   /* a palette texture: the game's render targets */
+                            const uint32_t idx = a & 0x3FFFu;
+                            switch (pal_kind(idx)) {
+                            case PalKind::Depth: tw = kPalDepth; break;
+                            case PalKind::OneChannel: tw = kPalOneChannel; break;
+                            case PalKind::Paraboloid: tw = kPalParaboloid[pv]; break;
+                            default: tw = kPalColour; break;
+                            }
+                        } else {
+                            Gtf g;
+                            uint32_t flags = 0, s = 0;
+                            bool billboard = false;
+                            if ((a & 0x3FFFu) < in.params.size()) {
+                                const Param& p = in.params[a & 0x3FFFu];
+                                flags = p.flags; s = p.sampler;
+                                billboard = p.tex.find("billboard") != std::string::npos;
+                                if (!p.tex.empty() && !billboard) {
+                                    auto git = gtfs.find(p.tex);
+                                    if (git == gtfs.end()) git = gtfs.emplace(p.tex, parse_gtf(read(p.tex, 64))).first;
+                                    g = git->second;
+                                }
+                            }
+                            if (!g.ok) {   /* no file: a texture the game makes (A8R8G8B8), sampled as the binding says */
+                                g.fmt = 0x85; g.mip = 1; g.w = 512; g.h = 256; g.pitch = 0; g.ok = true;
+                            }
+                            tw = billboard ? kBillboard : file_texture(g, flags, s);
+                        }
+                        put_texture(st.get(), u, tw);
+                        texkey = fnv(&u, sizeof u, texkey);
+                        texkey = fnv(&tw, sizeof tw, texkey);
+                    }
+                    /* dedupe before translating: the programs' code (the fragment
+                     * program by structure), the registers written, the term */
+                    uint64_t key = fnv(t.vp.data(), t.vp.size());
+                    key = rsx_fp_structure_key(t.fp.data(), (uint32_t)t.fp.size(), key);
+                    const uint32_t rsw[24] = { st->regs[0x0208 >> 2], st->regs[0x0304 >> 2], st->regs[0x0308 >> 2], st->regs[0x030C >> 2],
+                                               st->regs[0x0310 >> 2], st->regs[0x0314 >> 2], st->regs[0x0318 >> 2], st->regs[0x0324 >> 2],
+                                               st->regs[0x0370 >> 2], st->regs[0x0A70 >> 2], st->regs[0x0A74 >> 2], st->regs[0x183C >> 2],
+                                               st->regs[0x0328 >> 2], t.fp_ctrl, t.tc4, t.tc6, t.vp_in, t.vp_out, t.vp_1ef8, t.vp_start, (uint32_t)k, 0, 0, 0 };
+                    key = fnv(rsw, sizeof rsw, key ^ texkey);
+                    for (int variant = 0; variant < 2; variant++) {
+                        const bool gpu = variant == 1;
+                        if (gpu && term == 0xFFu) continue;
+                        const uint64_t vkey = key * 31u + (gpu ? 2u : 1u);
+                        if (!done.insert(vkey).second) { S.duplicates++; continue; }
+                        rsx_engine_state_translation tr{};
+                        tr.vs_hlsl = vs; tr.vs_size = sizeof vs; tr.ps_hlsl = ps; tr.ps_size = sizeof ps;
+                        if (rsx_engine_translate_state(st.get(), t.vp.data(), t.vp_n, t.fp.data(), (uint32_t)t.fp.size(), 1, 1, &tr) != 0) {
+                            S.untranslated++;
+                            continue;
+                        }
+                        S.translated++;
+                        if (log) {   /* diagnostic: what each translation was made from */
+                            auto text_hash = [](const char* s) { uint64_t h = 0xcbf29ce484222325ull; for (; s && *s; s++) { h ^= (uint8_t)*s; h *= 0x100000001b3ull; } return h; };
+                            fprintf(log, "%s\t%08x\t%08x\t%d\tvs %016llx ps %016llx\n", in.material.c_str(), t.family, t.pass, gpu ? 1 : 0,
+                                    (unsigned long long)text_hash(tr.vs_hlsl), (unsigned long long)text_hash(tr.ps_hlsl));
+                            if (const char* dir = std::getenv("HDFURY_PASS_HLSL"); dir && *dir) {
+                                char path[512];
+                                snprintf(path, sizeof path, "%s/c%016llx.hlsl", dir, (unsigned long long)text_hash(tr.ps_hlsl));
+                                if (FILE* h = std::fopen(path, "wb")) { std::fputs(tr.ps_hlsl, h); std::fclose(h); }
+                            }
+                        }
+                        if (hdfury_native_catalogue_pipeline(&tr, term, gpu ? 1 : 0) != 0) S.failed++;
+                    }
                 }
             }
         }
     }
     size_t size = 0;
     unsigned n = 0;
+    if (log) std::fclose(log);
     const void* l = hdfury_native_catalogue_end(&size, &n);
     S.pipelines = n;
     if (list) list->assign((const uint8_t*)l, (const uint8_t*)l + size);

@@ -666,6 +666,15 @@ VkRenderPass scene_pass(VkFormat cf, uint32_t n, VkFormat df)
 
 VkShaderModule module_from(const char* hlsl, int stage)
 {
+    /* HDFURY_NATIVE_SHADERS=<file> (diagnostic): the shaders the native
+     * renderer builds, by a hash of their text (FNV-1a 64) */
+    static FILE* shaders_log = [] { const char* e = getenv("HDFURY_NATIVE_SHADERS"); return e && *e ? fopen(e, "w") : nullptr; }();
+    if (shaders_log) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const char* c = hlsl; *c; c++) { h ^= (uint8_t)*c; h *= 0x100000001b3ull; }
+        fprintf(shaders_log, "%d %016llx\n", stage, (unsigned long long)h);
+        fflush(shaders_log);
+    }
     static std::vector<uint32_t> spv(1u << 18);
     uint32_t n = 0;
     char log[256] = "";
@@ -912,14 +921,40 @@ void pass_targets_dump(const Record& r, const rsx_dsp_surface& sf, const rsx_eng
     if (!f) return;
     const uint32_t T = hdfury_resolve_technique(r.res);
     const uint32_t fam = T ? rd32(T) : 0, pass = T ? rd32(T + 4) : 0;
-    char key[1024];
+    char key[2048];
     int n = snprintf(key, sizeof key, "%08x\t%08x\t%u\t%u\t%u\t%ux%u\t%u\t%u\t%u", fam, pass, sf.color_format, sf.color_target,
                      (unsigned)t.rt_count, sf.aa_sx, sf.aa_sy, sf.depth_format, (unsigned)t.rt_fmt, (unsigned)t.layout.mask);
     /* the material's own render state words, and the decoded render state */
     const uint32_t mat = rd32(r.mat_table + 4 * r.mat_index);
-    n += snprintf(key + n, sizeof key - n, "\tmat %08x %08x %08x %08x\trs", rd32(mat + 0x10), rd32(mat + 0x14), rd32(mat + 0x18), rd32(mat + 0x1C));
+    n += snprintf(key + n, sizeof key - n, "\tmat %08x %08x %08x %08x\t1fec %08x\trs", rd32(mat + 0x10), rd32(mat + 0x14), rd32(mat + 0x18), rd32(mat + 0x1C),
+                  rsx_dsp_reg(st(), 0x1FEC));
     const uint32_t* w = (const uint32_t*)&t.rs;
-    for (size_t i = 0; i < sizeof t.rs / 4 && n < (int)sizeof key - 10; i++) n += snprintf(key + n, sizeof key - n, " %x", w[i]);
+    for (size_t i = 0; i < sizeof t.rs / 4 && n < (int)sizeof key - 40; i++) n += snprintf(key + n, sizeof key - n, " %x", w[i]);
+    /* the pass's own textures: units a binding leaves to the pass (0xFFFF), as they are now */
+    if (T) {
+        const uint32_t list = rd32(T + 0x28), nv = rd32(T + 8), nf = rd32(T + 0xC);
+        n += snprintf(key + n, sizeof key - n, "\tpass");
+        for (uint32_t i = nv; i < nv + nf && i < 64 && n < (int)sizeof key - 80; i++) {
+            const uint32_t a = rd16(list + 4 * i), b = rd16(list + 4 * i + 2);
+            if (!(b & 0x8000u) || (b & 0x7FFFu) >= 16) continue;
+            const uint32_t u = b & 0x7FFFu;
+            n += snprintf(key + n, sizeof key - n, " %04x:%u:%08x:%08x", a, u, rsx_dsp_reg(st(), 0x1A04 + 32 * u),
+                          rsx_dsp_reg(st(), 0x1A08 + 32 * u));
+        }
+    }
+    if (!T) {   /* no technique known (an Edge job's draw): every unit */
+        n += snprintf(key + n, sizeof key - n, "\tunits");
+        for (uint32_t u = 0; u < 8 && n < (int)sizeof key - 80; u++)
+            n += snprintf(key + n, sizeof key - n, " %u:%08x:%08x:%08x:%08x", u, rsx_dsp_reg(st(), 0x1A04 + 32 * u), rsx_dsp_reg(st(), 0x1A08 + 32 * u),
+                          rsx_dsp_reg(st(), 0x1A10 + 32 * u), rsx_dsp_reg(st(), 0x1A14 + 32 * u));
+    }
+    auto text_hash = [](const char* s) { uint64_t h = 0xcbf29ce484222325ull; for (; s && *s; s++) { h ^= (uint8_t)*s; h *= 0x100000001b3ull; } return h; };
+    n += snprintf(key + n, sizeof key - n, "\tvs %016llx ps %016llx", (unsigned long long)text_hash(t.vs_hlsl), (unsigned long long)text_hash(t.ps_hlsl));
+    if (const char* dir = getenv("HDFURY_PASS_HLSL"); dir && *dir) {   /* the fragment program, by its hash */
+        char path[512];
+        snprintf(path, sizeof path, "%s/%016llx.hlsl", dir, (unsigned long long)text_hash(t.ps_hlsl));
+        if (FILE* h = fopen(path, "wb")) { fputs(t.ps_hlsl, h); fclose(h); }
+    }
     static std::map<std::string, uint64_t> seen;
     static uint64_t next = 0;
     seen[key]++;
@@ -2822,9 +2857,13 @@ extern "C" int hdfury_native_records(void)
  * the native renderer back as it was, unstarted. */
 #include "rsx_vk_pipeline_list.h"
 
+extern "C" int rsx_vk_assume_depth_bounds(int on);   /* patch 0061 */
+static int g_cat_depth_bounds;
+
 extern "C" int hdfury_native_catalogue_begin(void)
 {
     const PFN_vkGetInstanceProcAddr gipa = rsx_vkpl_capture_begin();
+    g_cat_depth_bounds = rsx_vk_assume_depth_bounds(1);
     g_vk = Vk{};
     g_nvk = NVk{};
     rsx_vk_native_ctx c{};
@@ -2857,6 +2896,7 @@ extern "C" int hdfury_native_catalogue_pipeline(const rsx_engine_state_translati
 extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipelines)
 {
     const void* list = rsx_vkpl_capture_end(size, pipelines);
+    rsx_vk_assume_depth_bounds(g_cat_depth_bounds);
     g_vk = Vk{};
     g_nvk = NVk{};
     return list;

@@ -622,7 +622,29 @@ memory, with offsets for pointers** (the layout native_resolve.cpp reads at
   whose two words sum as its own do), +8 vertex bindings, +0xC fragment
   bindings, +0x10 the effect E, +0x14 the fragment program F, +0x20 the
   effect id (8 bytes), +0x28 the bindings (two u16 each, as the binder
-  reads them).
+  reads them), +0x2C each binding's name key (u32, vertex ones first; the
+  key as for passes: CRC-32 without the final inversion).
+- **Open bindings.** A binding whose entry is 0xFFFF in the file is filled
+  in when the material is loaded, by its name: the instance's parameter of
+  that name (+0 of each 32-byte parameter), else the palette entry of that
+  name, else it stays open (nothing bound). The palette's names are a
+  string table in the game; entry *i* is the (0x16 + *i*)th name, after
+  the pass name words. The texture ones: paraboloidReflectionTex 0x08,
+  paraboloidIblTex 0x09, directionalLight0ShadowTex 0x11,
+  directionalLight0LightmapTex 0x12, textureSpotNTex / textureSpotNShadowTex
+  0x18/0x19, 0x1E/0x1F, 0x24/0x25 (N = 0, 1, 2), shadowMapTex 0x29,
+  screenSpaceRefractionTex / ReflectionTex 0x32/0x33, zoneTexInner, Outer,
+  InnerNearest, OuterNearest, Vis 0x3C-0x40, zoneAnisoPalette / Outer
+  0x41/0x42, ambientShadowTex 0x4B. Checked against a race (Talon's
+  Junction): every in-memory binding the file has open is what this gives.
+- What those entries hold, as races bind them: shadowMapTex,
+  directionalLight0ShadowTex and textureSpotNTex the Z24S8 layout (format
+  0xB2; sampled with a depth compare); directionalLight0LightmapTex and
+  textureSpotNShadowTex a one-channel target (format 0xA1, remap 0xA9FF, no
+  gamma); the paraboloid maps one of three A8R8G8B8 layouts (0x85 and 0x86
+  on the track, 0xA5 on ships). A pass's SpotN is the number of spot lights
+  (Spot0: none): Spot1 binds textureSpot0Tex/ShadowTex, Spot2 those of
+  spots 0 and 1.
 - The effect E starts `SHO` + a version byte: u16 +0xA its vertex inputs,
   their (attribute, slot) pairs at E + u16(+0x10), the vertex program
   record V at E + u16(+0x16): instruction count and start slot (u16 +0,

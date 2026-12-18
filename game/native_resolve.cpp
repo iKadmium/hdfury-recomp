@@ -110,7 +110,7 @@ void pass_dump(uint32_t Rc, uint32_t mat, uint32_t T, uint32_t tech)
     fflush(f);
 }
 
-void texobj_dump(uint32_t entry, uint32_t obj)
+void texobj_dump(uint32_t entry, uint32_t obj, uint32_t bind, uint32_t unit)
 {
     static FILE* f = [] { const char* e = getenv("HDFURY_TEXOBJ_DUMP"); return e && *e ? fopen(e, "w") : nullptr; }();
     if (!f) return;
@@ -118,13 +118,13 @@ void texobj_dump(uint32_t entry, uint32_t obj)
     static std::set<uint64_t> seen;
     const uint32_t path = rd32(entry + 0x18);
     std::lock_guard<std::mutex> l(m);
-    if (!seen.insert((uint64_t)obj << 32 | rd32(entry + 0xC)).second) return;
+    if (!seen.insert(((uint64_t)obj << 32 | rd32(entry + 0xC)) ^ (uint64_t)bind << 48 ^ (uint64_t)unit << 44).second) return;
     char name[128] = "";
     if (path && ok_ea(path, 1)) {
         for (int i = 0; i < 127 && ok_ea(path + i, 1); i++) { name[i] = (char)vm_base[path + i]; if (!name[i]) break; }
         name[127] = 0;
     }
-    fprintf(f, "%s\t%08x\t%08x\t%08x", name, obj, rd32(entry + 4), rd32(entry + 0xC));
+    fprintf(f, "%s\t%04x\t%u\t%08x\t%08x\t%08x", name, bind, unit, obj, rd32(entry + 4), rd32(entry + 0xC));
     for (int k = 0; k < 11; k++) fprintf(f, "\t%08x", rd32(obj + 4 * k));
     fprintf(f, "\n");
     fflush(f);
@@ -211,7 +211,7 @@ void resolve(Resolved& r, uint32_t Rc)
             const uint32_t obj = rd32(entry + 0x1C), u = b & 0x7FFFu;
             if (i < nv || u >= 16 || !ok_ea(obj, 44)) continue;   /* vertex textures: none seen yet */
             for (int k = 0; k < 11; k++) r.regs.push_back({ k < 8 ? tex_reg[k] + 32 * u : tex_reg[k] + 4 * u, rd32(obj + 4 * k) });
-            texobj_dump(entry, obj);
+            texobj_dump(entry, obj, a, u);
         }
     }
 
