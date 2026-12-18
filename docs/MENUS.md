@@ -270,4 +270,14 @@ folder on the done screen.
 The menu script (`HDFURY_MENUS_SCRIPT`) now runs on the clock (a step every
 half second, `wait=<s>`) and carries on from first run into the launcher.
 
+Known: Settings > Saves > "Save folder" can be focused and confirmed but does
+nothing (it only shows the folder); a player expects a folder picker there.
+Proposed (waiting on a decision): the system folder picker, existing saves
+copied (never moved) to the new folder, applied at the next start,
+$HDFURY_SAVES still winning.
+
+Trying first run: start `hdfury` with no arguments and `HDFURY_DATA` set to
+an empty folder (`tools/run-windows.sh` names the data, so it never shows
+first run); delete the folder to see it again.
+
 Next: About. The renderer has no gradients or images yet.

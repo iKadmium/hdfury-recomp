@@ -1084,7 +1084,11 @@ to **02.51**) into native executables, built on
      <root>/updates and reuses them; the four come down identical to ours,
      on Windows, Linux x64 and the Odin. The HTTP client is behind an
      interface, so a front end can supply its platform's.
-     Left: the Android front end.
+     Done too: the in-game front end, first run (#58; docs/MENUS.md):
+     with no data root the game asks for the disc image, downloads the
+     updates and installs, then plays.
+     Left: the Android front end (first run's screens are shared; it needs
+     the system picker's file descriptor and JNI).
      Later: Redump images (encrypted, with the user's per-disc key: no
      shared keys), and reading the disc straight from the ISO at run time
      instead of extracting it (2.2 GB less on a phone).
@@ -1101,8 +1105,13 @@ to **02.51**) into native executables, built on
      read in at start, each save written out as it is made. No broad
      storage permission. The same folder choice in Settings on every
      platform.
-   - Still to do: the setup tool's Android front end; release defaults and settings; the Windows zip
-     self-contained (the C++ runtime, no D3D12); SDL3; the AppImages.
+   - Still to do: the setup tool's Android front end; release defaults and
+     settings; the Windows zip self-contained (the C++ runtime, no D3D12);
+     choosing the save folder in Settings (the row only shows it today;
+     proposed 2026-12-18: the system folder picker, existing saves copied,
+     never moved, applied at the next start, $HDFURY_SAVES still wins --
+     waiting on the user's go-ahead). SDL3 (#53) and the AppImages (#55)
+     are done.
 
 ## Open questions
 
