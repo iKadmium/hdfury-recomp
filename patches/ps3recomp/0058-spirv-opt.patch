@@ -1,0 +1,60 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -399,6 +399,23 @@
+         set(PS3RECOMP_SPIRV_TRANSLATION ON)
+         message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
+                        "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
++        # SPIRV-Tools' performance passes over the translated SPIR-V (local
++        # patch). On by default for Android: Qualcomm's driver compiler
++        # crashes on some of glslang's unoptimised output (component writes
++        # into local float4 arrays), and smaller SPIR-V compiles faster there.
++        if(ANDROID)
++            set(_ps3_spirv_opt_default ON)
++        else()
++            set(_ps3_spirv_opt_default OFF)
++        endif()
++        option(PS3RECOMP_SPIRV_OPT "Optimise translated SPIR-V with SPIRV-Tools" ${_ps3_spirv_opt_default})
++        if(PS3RECOMP_SPIRV_OPT)
++            find_package(SPIRV-Tools-opt CONFIG REQUIRED)
++            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
++                APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_SPIRV_OPT=1)
++            target_link_libraries(ps3recomp_runtime PRIVATE SPIRV-Tools-opt)
++            message(STATUS "  Vulkan:       translated SPIR-V optimised (SPIRV-Tools)")
++        endif()
+     else()
+         message(STATUS "  Vulkan:       glslang not found; guest programs unavailable")
+     endif()
+diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
+--- a/libs/video/rsx_shader_spirv.cpp
++++ b/libs/video/rsx_shader_spirv.cpp
+@@ -36,6 +36,9 @@
+ #include <glslang/Public/ShaderLang.h>
+ #include <glslang/Public/ResourceLimits.h>
+ #include <glslang/SPIRV/GlslangToSpv.h>
++#if defined(PS3RECOMP_SPIRV_OPT)
++#include <spirv-tools/optimizer.hpp>
++#endif
+ 
+ #include <chrono>
+ #include <mutex>
+@@ -116,6 +119,19 @@
+         put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str());
+         return -1;
+     }
++#if defined(PS3RECOMP_SPIRV_OPT)
++    /* SPIRV-Tools' performance passes (spirv-opt -O; local patch): local
++     * arrays become values, dead code goes. Qualcomm's compiler crashes on
++     * some unoptimised translations (component writes into local float4
++     * arrays) and takes these. Kept unoptimised if the optimiser fails. */
++    {
++        spvtools::Optimizer opt(SPV_ENV_VULKAN_1_0);
++        opt.RegisterPerformancePasses();
++        std::vector<uint32_t> out;
++        if (opt.Run(spirv.data(), spirv.size(), &out) && !out.empty())
++            spirv.assign(out.begin(), out.end());
++    }
++#endif
+     return 0;
+ }
+ 
