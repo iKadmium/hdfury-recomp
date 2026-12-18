@@ -37,6 +37,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <set>
 #include <vector>
 
 #include "ppu_recomp.h"
@@ -75,7 +76,32 @@ constexpr uint32_t kRing = 16384;   /* divides 2^24: markers carry 24 bits of th
 Resolved g_res[kRing];
 std::atomic<uint32_t> g_next{1};
 thread_local uint32_t t_current;   /* the draw being submitted on this thread */
-thread_local bool t_vp_loaded;     /* an opcode 0x1C since the last draw loaded the effect */
+thread_local bool t_vp_loaded;
+
+/* HDFURY_TEXOBJ_DUMP=<file> (diagnostic): each texture object a material
+ * binds, once: its .gtf path (the binding's +0x18 still points at it), the
+ * binding's flags (+4) and sampler word (+0xC), and the object's 11 words
+ * as they are -- for working out how the game builds them from the GTF
+ * header (the shader catalogue, docs/RENDERER.md). */
+void texobj_dump(uint32_t entry, uint32_t obj)
+{
+    static FILE* f = [] { const char* e = getenv("HDFURY_TEXOBJ_DUMP"); return e && *e ? fopen(e, "w") : nullptr; }();
+    if (!f) return;
+    static std::mutex m;
+    static std::set<uint64_t> seen;
+    const uint32_t path = rd32(entry + 0x18);
+    std::lock_guard<std::mutex> l(m);
+    if (!seen.insert((uint64_t)obj << 32 | rd32(entry + 0xC)).second) return;
+    char name[128] = "";
+    if (path && ok_ea(path, 1)) {
+        for (int i = 0; i < 127 && ok_ea(path + i, 1); i++) { name[i] = (char)vm_base[path + i]; if (!name[i]) break; }
+        name[127] = 0;
+    }
+    fprintf(f, "%s\t%08x\t%08x\t%08x", name, obj, rd32(entry + 4), rd32(entry + 0xC));
+    for (int k = 0; k < 11; k++) fprintf(f, "\t%08x", rd32(obj + 4 * k));
+    fprintf(f, "\n");
+    fflush(f);
+}     /* an opcode 0x1C since the last draw loaded the effect */
 thread_local Regs t_rs;            /* what the last render-state write (opcode 0x1D) of this stream set */
 thread_local Regs t_cap;           /* native: what this stream's redirected output set that the resolver does not model */
 int g_mode = -1;
@@ -158,6 +184,7 @@ void resolve(Resolved& r, uint32_t Rc)
             const uint32_t obj = rd32(entry + 0x1C), u = b & 0x7FFFu;
             if (i < nv || u >= 16 || !ok_ea(obj, 44)) continue;   /* vertex textures: none seen yet */
             for (int k = 0; k < 11; k++) r.regs.push_back({ k < 8 ? tex_reg[k] + 32 * u : tex_reg[k] + 4 * u, rd32(obj + 4 * k) });
+            texobj_dump(entry, obj);
         }
     }
 

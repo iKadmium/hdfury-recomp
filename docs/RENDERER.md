@@ -661,3 +661,25 @@ B8; all 2D, 23 cubes.
 materials, and each pass's targets (format, samples, depth): the pass keys
 are set by the render command streams (ops 0x11/0x12) and the game's pass
 code.
+
+**Texture objects** (the 11 words a texture binding puts on its unit; worked
+out with `HDFURY_TEXOBJ_DUMP=<file>`, each object a material binds with its
+`.gtf` path, compared against the GTF headers). For a texture loaded from a
+`.gtf`, every word follows from its header and the binding's sampler word
+(175 of 175 a race binds):
+- format: 1 (location) | cube << 2 | 8 | dimension << 4 | format << 8 |
+  mipmaps << 16;
+- address: 0x60000000 | the sampler fold (native_resolve.cpp's
+  texture_fold: wrap S/T/R, anisotropy, gamma);
+- control0 0x80078000; control1 the header's remap; filter 0x02063E80;
+  image rect width << 16 | height; border colour 0; control3 depth << 20 |
+  pitch; 0x0B00's word 0x2DC4; 0x1D00's 0.
+
+Textures the game makes at runtime instead (formats fixed by its code, to be
+tabled for the catalogue):
+- one material parameter with no file (name hash 0x37B5DB58, in 7,553
+  material instances);
+- the 96 `billboard*.gtf` boards, replaced by a 512x256 linear texture
+  (format 0xA4, pitch 0x400) of the game's;
+- textures bound per draw through the palette (binding top bits 11): the
+  game's render targets (reflection and environment maps and the like).
