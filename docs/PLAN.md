@@ -1101,8 +1101,13 @@ to **02.51**) into native executables, built on
      read in at start, each save written out as it is made. No broad
      storage permission. The same folder choice in Settings on every
      platform.
-   - Still to do: the setup tool's Android front end; release defaults and settings; the Windows zip
-     self-contained (the C++ runtime, no D3D12); SDL3; the AppImages.
+   - Done (2026-12-18): the save folder chosen in Settings on every platform,
+     and on Android mirrored to a folder in shared storage (docs/MENUS.md,
+     "Settings"); first run on Android reads the disc image the system picker
+     gives (a content:// address).
+   - Still to do: on Android, "I have the files" for the updates (a content://
+     folder); release defaults and settings; the Windows zip self-contained
+     (the C++ runtime, no D3D12); SDL3; the AppImages.
 
 ## Open questions
 

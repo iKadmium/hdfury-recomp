@@ -102,10 +102,38 @@ std::string hdfury_install_data_root()
 #pragma comment(lib, "ole32.lib")
 #endif
 
+namespace {
+std::string g_chosen_saves;   /* hdfury_choose_save_dir */
+
+/* Each entry of `from` (a save directory, trophies/) copied into `to`,
+ * recursively, unless `to` has one of that name already: a save is never
+ * replaced, nor mixed with another version of itself. The number copied. */
+unsigned copy_saves(const fs::path& from, const fs::path& to)
+{
+    std::error_code ec;
+    unsigned n = 0;
+    for (const auto& de : fs::directory_iterator(from, ec)) {
+        std::error_code ec2;
+        const fs::path dst = to / de.path().filename();
+        if (fs::exists(dst, ec2)) continue;
+        fs::copy(de.path(), dst, fs::copy_options::recursive | fs::copy_options::skip_existing, ec2);
+        if (!ec2) n++;
+    }
+    return n;
+}
+}  // namespace
+
+void hdfury_choose_save_dir(const std::string& chosen)
+{
+    /* A content:// address is Android's mirror folder, not a place to save in. */
+    g_chosen_saves = chosen.rfind("content://", 0) == 0 ? std::string() : chosen;
+}
+
 std::string hdfury_save_dir()
 {
     fs::path d;
     if (const char* e = getenv("HDFURY_SAVES"); e && *e) d = fs::path(e);
+    else if (!g_chosen_saves.empty()) d = fs::path(g_chosen_saves);
 #ifdef _WIN32
     if (d.empty()) {
         PWSTR p = nullptr;
@@ -124,7 +152,7 @@ std::string hdfury_save_dir()
     return d.generic_string();
 }
 
-void hdfury_use_save_dir(std::string* note)
+void hdfury_use_save_dir(std::string* note, const std::string& previous)
 {
     std::string n;
     const char* set = getenv("PS3_SAVEDATA_DIR");
@@ -158,6 +186,14 @@ void hdfury_use_save_dir(std::string* note)
         if (is_dir(old_trophies))
             fs::copy(old_trophies, dir / "trophies", fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
         if (copied) n += " (" + std::to_string(copied) + " copied from " + fs::absolute(old_saves, ec).generic_string() + ")";
+    }
+    /* the folder the saves were in last time, when another one was chosen since */
+    if (!previous.empty() && previous.rfind("content://", 0) != 0) {
+        const fs::path prev(previous);
+        if (is_dir(prev) && fs::weakly_canonical(prev, ec) != fs::weakly_canonical(dir, ec)) {
+            const unsigned c = copy_saves(prev, dir);
+            n += " (" + std::to_string(c) + " copied from " + prev.generic_string() + ", where they were before; left there too)";
+        }
     }
     if (note) *note = n;
 }

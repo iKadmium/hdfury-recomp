@@ -4,7 +4,9 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <cstdlib>
 
+#include "hdfury/ui/folder_pick.h"
 #include "hdfury/ui/settings.h"
 
 namespace hdfury::ui {
@@ -54,9 +56,19 @@ void SettingsScreen::build()
     tabs_.push_back(audio);
 
     Tab saves{"Saves", {}};
+#ifdef __ANDROID__
     saves.rows.push_back({"savedir", "Save folder",
-                          "Your saves and trophies, apart from the game data, so a sync tool can be pointed at just this folder. HDFURY_SAVES picks another.",
-                          {}, false, false, true, false, nullptr, nullptr});
+                          "A folder in your device's storage that your saves and trophies are copied to as they are made, and read back from when "
+                          "a newer copy turns up there, so a sync tool such as Syncthing can keep them. The game keeps its own copies as well. "
+                          "Nothing is ever deleted, here or there.",
+                          {}, false, true, true, false, nullptr, nullptr});
+#else
+    saves.rows.push_back({"savedir", "Save folder",
+                          "Your saves and trophies, apart from the game data, so a sync tool can be pointed at just this folder. Choose another "
+                          "and the saves are copied there the next time the game starts: nothing is moved or deleted, and a save already in "
+                          "the new folder is kept as it is. HDFURY_SAVES overrides the choice.",
+                          {}, false, true, true, true, nullptr, nullptr});
+#endif
     if (sc_.desktop)
         saves.rows.push_back({"opendir", "Open save folder", "Shows the save folder in your file manager.",
                               {}, false, true, false, false, nullptr, nullptr});
@@ -136,7 +148,7 @@ void SettingsScreen::refresh_row(int i)
         html = "<span class=\"arrow\">&#8249;</span><span class=\"vtext\">" + esc(r.values[r.get()]) +
                "</span><span class=\"arrow\">&#8250;</span>";
     } else if (r.info) {
-        html = "<span class=\"info\">" + esc(sc_.save_dir) + "</span>";
+        html = "<span class=\"info\">" + esc(save_dir_text()) + "</span>";
     } else {
         html = "<span class=\"go\">&#8250;</span>";
     }
@@ -184,9 +196,29 @@ void SettingsScreen::change(int row, int dir, bool wrap)
     if (r.key == "prompts" || r.key == "swap") nav.refresh_hints();
 }
 
+/* The save folder row's value: the folder in use, and what changes it. */
+std::string SettingsScreen::save_dir_text() const
+{
+    const std::string& chosen = Settings::get().save_dir;
+#ifdef __ANDROID__
+    if (chosen.rfind("content://", 0) == 0)
+        return android_tree::usable(chosen) ? android_tree::name(chosen) : "Not reachable: choose it again";
+    return "Not chosen";
+#else
+    if (const char* e = std::getenv("HDFURY_SAVES"); e && *e) return sc_.save_dir + " (HDFURY_SAVES)";
+    if (!chosen.empty() && chosen != sc_.save_dir) return chosen + " (from the next start)";
+    return sc_.save_dir;
+#endif
+}
+
 void SettingsScreen::act(int row)
 {
     const Row& r = tabs_[tab_].rows[row];
+    if (r.key == "savedir" && !picking_) {
+        picking_ = true;
+        pick_folder(nullptr);
+        return;
+    }
     if (r.key == "opendir" && !sc_.save_dir.empty()) {
         std::string url = "file:///" + sc_.save_dir;
         if (sc_.save_dir[0] == '/') url = "file://" + sc_.save_dir;
@@ -243,6 +275,22 @@ void SettingsScreen::tick()
     }
 
     if (nav.focus != last_focus_) { last_focus_ = nav.focus; describe(); }   /* hover moved it */
+    if (picking_) {   /* the folder picker's answer (the save folder) */
+        std::string path, err;
+        if (take_picked_folder(&path, &err)) {
+            picking_ = false;
+            if (path.empty() && !err.empty()) std::fprintf(stderr, "[settings] folder picker: %s\n", err.c_str());
+            if (!path.empty()) {
+                Settings::get().save_dir = path;
+                Settings::get().changed();
+                if (Settings::save_dir_chosen) Settings::save_dir_chosen(path);
+                std::fprintf(stderr, "[settings] save folder chosen: %s\n", path.c_str());
+            }
+            const std::vector<Row>& rows = tabs_[tab_].rows;
+            for (size_t i = 0; i < rows.size(); i++)
+                if (rows[i].key == "savedir") refresh_row((int)i);
+        }
+    }
     if (confirming_) {
         const Uint64 now = SDL_GetTicks();
         if (now >= confirm_until_) { confirm_mode(false); return; }

@@ -247,7 +247,17 @@ confirm and back, volume, the save folder, skip intro, start in. Left for
 later, until something stands behind them: Control style (Original, Modern,
 Custom) and button remapping, the frame-rate choice, separate music and
 effects volumes, the game language (the game asks for it itself), Touch
-controls (Android), changing the save folder from the menu.
+controls (Android).
+
+The save folder (2026-12-18; Settings, Saves): the row opens the system's
+folder picker. On the desktop the choice applies at the next start, which
+copies the saves across from where they were (never moved or deleted; a save
+already in the new folder is kept as it is; `HDFURY_SAVES` still wins). On
+Android, where SDL has no folder picker, the activity asks for a folder in
+shared storage itself and keeps the permission; the game's own copies stay in
+its storage and are mirrored there (`game/android_saves.cpp`): newer ones read
+in at start, changes written out every few seconds and when the app leaves the
+screen, the newer side winning when both changed, nothing deleted.
 
 First run (2026-12-18; `ui/src/first_run.cpp`): the game starts in it when
 no data root is complete (README, "Running"), and installs into

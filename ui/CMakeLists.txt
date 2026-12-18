@@ -34,6 +34,7 @@ add_library(hdfury_ui STATIC
     src/settings.cpp
     src/settings_screen.cpp
     src/first_run.cpp
+    src/folder_pick.cpp
     src/vk.cpp
     src/vk_host.cpp
     src/render_vk.cpp
