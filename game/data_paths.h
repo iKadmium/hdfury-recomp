@@ -2,8 +2,8 @@
 /*
  * data_paths.h -- where the game's files are.
  *
- * A data root holds what the user supplies, prepared (tools/prepare-game.sh,
- * later the setup tool):
+ * A data root holds what the user supplies, prepared by the setup tool
+ * (hdfury-setup install):
  *   <root>/elf/EBOOT.elf           the decrypted 02.51 executable
  *   <root>/extracted/disc/         the disc's contents (PS3_GAME/...)
  *   <root>/hdd0/                   /dev_hdd0: the 02.51 patch (game/BCES00664), saves

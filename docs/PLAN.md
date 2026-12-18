@@ -16,7 +16,7 @@ to **02.51**) into native executables, built on
 | Stack | C++20, CMake + Ninja, SDL3. |
 | Input and audio | New SDL3 backends for ps3recomp's `cellPad` and `cellAudio`, used on every platform. They replace XInput/WASAPI on Windows and SDL2 elsewhere, giving full SDL3 gamepad support (Steam Controller, DualSense gyro, Switch Pro). Not sdl2-compat. Aim to upstream them. |
 | Scope | Enhanced port: resolution, frame rate, widescreen, etc. Nothing beyond the base game until it plays. No online play. |
-| Distribution | Prebuilt executables (decided 2026-11-30); users compile no code. Users still supply their disc and the update chain, so releases need a user-facing version of the decrypt and patch step that `tools/prepare-game.sh` does. The repo itself stays free of derived code: binaries are built and released separately. |
+| Distribution | Prebuilt executables (decided 2026-11-30); users compile no code. Users still supply their disc and the update chain, so releases need a user-facing version of the decrypt and patch step that `tools/prepare-game.sh` did (now `hdfury-setup`). The repo itself stays free of derived code: binaries are built and released separately. |
 | Game data | Never committed. Everything derived from the disc (extracted files, decrypted ELFs, lifted C/C++) stays local under `data/` or `build/`. |
 | Experience over accuracy | Decided 2026-12-02: pure accuracy is an emulator's job; this port aims for the best experience on the target hardware. When accuracy and performance conflict, re-implement the effect natively for modern and mobile GPUs rather than emulate it bit for bit. The faithful path stays as a switchable fallback where that is cheap, but it does not block a better native approach. Candidates: the 32x32 depth target read back every frame (likely a sun/flare visibility test, an occlusion query natively), Edge geometry on the SPUs (vertex/compute shaders), the audio mixer's interpreted DSP plugins (a native mixer). |
 
@@ -25,8 +25,8 @@ to **02.51**) into native executables, built on
 0. **Toolchain** ✅ Dev container, cross-compile toolchain, ps3recomp runtime
    builds for Windows and Linux, Vulkan smoke test passes (Windows on host GPU,
    Linux on lavapipe).
-1. **Game files** ✅ `tools/prepare-game.sh` extracts the disc, installs the patch
-   chain and decrypts the 02.51 EBOOT to `data/elf/EBOOT.elf` (7,309 functions,
+1. **Game files** ✅ (Since replaced by `hdfury-setup`; README.) `tools/prepare-game.sh` extracted the disc, installed the patch
+   chain and decrypted the 02.51 EBOOT to `data/elf/EBOOT.elf` (7,309 functions,
    355 firmware imports, 18 embedded SPU programs). `DFEngine.sprx`
    (DoubleFusion in-game ads) is not used by 02.51.
 2. **Lifting pipeline** ✅ CMake translates `data/elf/EBOOT.elf` at configure

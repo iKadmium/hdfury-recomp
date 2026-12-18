@@ -5,70 +5,90 @@ A static recomp of Wipeout HD / Fury. WIP. Licensed under the GNU GPL v3 (LICENS
 Built on [ps3recomp](https://github.com/sp00nznet/ps3recomp). See [docs/PLAN.md](docs/PLAN.md)
 for decisions and progress.
 
-**No game data is included or ever committed.** You need your own copy of
-WipEout HD Fury (Europe, `BCES00664`) as a decrypted ISO.
+**No game data is included or ever committed.** Building needs only the
+game's 02.51 executable, which the setup tool takes from Sony's official 02.51
+update; no disc needed. Playing needs your own copy of WipEout HD Fury
+(Europe, `BCES00664`) as a decrypted ISO.
 
 ## Requirements
 
-Docker. Everything else runs in the dev container (`.devcontainer/`). Use it
-from VS Code ("Reopen in Container"), or prefix commands with `tools/dev.sh`.
+Docker (Docker Desktop on Windows, run from Git Bash). Everything else runs in
+the dev container (`.devcontainer/`): use it from VS Code ("Reopen in
+Container"), or put `tools/dev.sh` in front of each command, as below. Build
+trees live in the `hdfury-recomp-build` Docker volume, as `build/<preset>`.
 
-## Getting started
+## Getting started (development)
+
+Four steps, all from the repository root. None of them needs the disc.
 
 ```sh
 git clone --recursive <this repo>
+cd hdfury-recomp
 
-# 1. Game files. Put the ISO in data/ and the official 02.10, 02.30, 02.50
-#    and 02.51 update PKGs in data/updates/ (listed at
-#    https://a0.ww.np.dl.playstation.net/tpl/np/BCES00664/BCES00664-ver.xml), then:
-tools/prepare-game.sh            # -> data/elf/EBOOT.elf
-
-# 2. Build (Windows binaries are cross-compiled inside the container)
-tools/dev.sh cmake --preset windows-x64-debug
-tools/dev.sh cmake --build --preset windows-x64-debug
+# 1. Build the setup tool. It needs no game data, so this configure skips
+#    the game itself.
 tools/dev.sh cmake --preset linux-x64-debug
-tools/dev.sh cmake --build --preset linux-x64-debug
+tools/dev.sh cmake --build --preset linux-x64-debug --target hdfury-setup
+
+# 2. (Optional) Download the game's four updates from Sony into data/updates
+#    (~36 MB, each checked against Sony's SHA-1). Step 3 fetches 02.51 by
+#    itself if you skip this; you need all four later to play.
+tools/dev.sh build/linux-x64-debug/setup/hdfury-setup updates --dir data/updates
+
+# 3. Extract the game's executable from the 02.51 update: decrypted and
+#    checked against the one this port is built from.
+tools/dev.sh build/linux-x64-debug/setup/hdfury-setup eboot --dir data/updates --out data/elf/EBOOT.elf
+#    or, from a 02.51 package you already have (no network):
+#    ... eboot --pkg data/updates/EP9000-BCES00664_00-WHDPATCH25100000-A0251-V0100-PE.pkg --out data/elf/EBOOT.elf
+
+# 4. Build the game. Configuring again finds data/elf/EBOOT.elf and lifts it
+#    to C++. The first lift and build take a long time (the release machine,
+#    with 64 GB, takes well under an hour). Later builds reuse the lift.
+tools/dev.sh cmake --preset linux-x64-debug
+tools/dev.sh cmake --build --preset linux-x64-debug         # -> build/linux-x64-debug/game/hdfury
+tools/dev.sh cmake --preset windows-x64-debug               # Windows: cross-compiled in the container
+tools/dev.sh cmake --build --preset windows-x64-debug       # -> build/windows-x64-debug/game/hdfury.exe
 ```
 
-Build trees live in the `hdfury-recomp-build` Docker volume.
+Other presets: `*-release` (optimised, with debug info) and `linux-arm64-*`.
+Each lifted file needs ~2.3 GB of memory to compile, so only a few compile at
+once (`HDFURY_LIFT_JOBS`, default 4). Lower it if the container runs out of
+memory.
 
-## Setting up the game files (no Docker)
+To *run* the build you also need the game's data from your disc. With the
+ISO in `data/`, this makes the repository's `data/` a complete data root
+(what `tools/run-windows.sh` uses), reusing the updates from step 2:
 
-`hdfury-setup` (built with everything else; `setup/`) turns your disc image and
-the game's four official updates (02.10, 02.30, 02.50, 02.51) into a data root
-(see "Running"). It can fetch the updates from Sony's update server itself:
+```sh
+tools/dev.sh build/linux-x64-debug/setup/hdfury-setup install --iso "data/WipEout HD Fury (Europe).iso" --updates data/updates --out data
+```
+
+The scripts in `tools/` are listed in [tools/README.md](tools/README.md).
+
+## Setting up the game files
+
+`hdfury-setup` (`setup/`; no Docker needed to run it) turns your disc image
+and the game's four official updates (02.10, 02.30, 02.50, 02.51) into a data
+root (see "Running"). It can fetch the updates from Sony's update server
+itself, or use packages you already have (e.g. step 2 above):
 
 ```sh
 hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --download
-hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --updates data/updates   # or packages you have
+hdfury-setup install --iso "WipEout HD Fury (Europe).iso" --updates data/updates
 ```
 
 It checks the disc is BCES00664 and that all four updates are there, copies
 the disc (2 GB), installs the updates in order, and decrypts the 02.51
 executable, checked against the one this port was built from. `--out <dir>`
 picks where; the default is the per-user data directory the game looks in.
-`tools/prepare-game.sh` (Docker, RPCS3) does the same for development.
 
-### Building the game without the disc
-
-The build itself needs only the game's 02.51 executable: its code is
-recompiled from it. `hdfury-setup eboot` fetches the 02.51 update from Sony's
-update server, decrypts its EBOOT.BIN and checks it against the one this port
-is built from, writing `data/elf/EBOOT.elf`:
-
-```sh
-hdfury-setup eboot --out data/elf/EBOOT.elf --dir data/updates
-```
-
-That is how releases are built (`tools/release.sh`, docs/RELEASING.md): the
-game for Windows x64, Linux x64 and Linux arm64, on a build machine of our own
-over SSH. Playing still needs your disc image (the game's data) and the four updates, through
-`hdfury-setup install`.
+Releases are built the same way as steps 1-4, without a disc
+(`tools/build-release.sh`, docs/RELEASING.md).
 
 ## Running
 
-The game reads its files from a *data root*: the layout `tools/prepare-game.sh`
-writes, so the repository's `data/` is one.
+The game reads its files from a *data root*: the layout `hdfury-setup install`
+writes (with `--out data`, the repository's `data/` is one).
 
 ```
 <data root>/elf/EBOOT.elf             the decrypted 02.51 executable

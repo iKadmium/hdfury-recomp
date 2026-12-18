@@ -861,7 +861,7 @@ static void usage(const char* argv0, const std::string& searched)
 {
     printf("usage: %s [<data root> | <EBOOT.elf> [disc root] [hdd0 root]]\n"
            "  data root: elf/EBOOT.elf, extracted/disc/PS3_GAME, hdd0/game/BCES00664\n"
-           "             (tools/prepare-game.sh makes one); with none named, one is\n"
+           "             (hdfury-setup install makes one); with none named, one is\n"
            "             looked for in $HDFURY_DATA, data/ next to the executable (or\n"
            "             the AppImage), then the per-user data directory\n"
            "  disc root: directory holding PS3_GAME (/dev_bdvd, /app_home)\n"
