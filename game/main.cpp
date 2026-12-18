@@ -55,9 +55,16 @@ extern "C" void cellAudio_host_mute(int mute);
 extern "C" void cellAudio_host_volume(float volume);
 extern "C" void cellPad_rumble_enable(int on);
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+/* main() below becomes SDL_main, exported from libmain.so: SDL's Java
+ * activity calls it on its own thread once the window exists. */
+#include <SDL3/SDL_main.h>
+void hdfury_android_init();   /* android_host.cpp: folders and the log */
+#endif
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <system_error>
 #include <stdint.h>
@@ -886,6 +893,7 @@ static int boot_game(const std::string& eboot);
  * -----------------------------------------------------------------------*/
 extern "C" void rsx_vulkan_backend_adopt_window(void* sdl_window);
 extern "C" void rsx_vulkan_backend_window_changed(void);
+extern "C" void rsx_vulkan_backend_surface_lost(void);
 extern "C" void rsx_vulkan_backend_window_close(void);
 
 static std::string g_boot_eboot;
@@ -984,6 +992,21 @@ static int run_windowed(std::string eboot)
         cellAudio_host_mute(on ? 1 : 0);
         fprintf(stderr, "[menus] game %s\n", on ? "paused (menu open)" : "resumed");
     };
+    /* Android: the app is leaving the screen, and its window's surface goes
+     * with it. The game waits under the menu over it (no flips, no sound)
+     * until the player is back, and the renderer lets the surface go and
+     * makes a new one for the window it gets then. SDL never queues this
+     * event: it calls its watchers, on this thread (the one pumping events),
+     * just before the app blocks. */
+    static std::function<void()> on_background;
+    on_background = [&] {
+        if (!menu.is_open()) set_paused(true);
+        rsx_vulkan_backend_surface_lost();
+    };
+    SDL_AddEventWatch([](void*, SDL_Event* ev) {
+        if (ev->type == SDL_EVENT_WILL_ENTER_BACKGROUND && on_background) on_background();
+        return true;
+    }, nullptr);
     {
         int n = 0;   /* pads report events to this thread once opened (the launcher may have) */
         if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
@@ -1085,6 +1108,9 @@ static int run_windowed(std::string eboot)
 
 int main(int argc, char** argv)
 {
+#ifdef __ANDROID__
+    hdfury_android_init();
+#endif
     /* The game's files: an EBOOT (and optionally the disc and hdd0 roots) on
      * the command line, a data root on it, or a data root found in the usual
      * places (data_paths.h). Command-line roots win over the environment, and

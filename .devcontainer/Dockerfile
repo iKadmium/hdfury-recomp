@@ -98,6 +98,65 @@ RUN apt-get update && apt-get install -y --no-install-recommends squashfs-tools 
  && echo "${APPIMAGE_RUNTIME_X86_64_SHA256}  /opt/appimage/runtime-x86_64" | sha256sum -c - \
  && echo "${APPIMAGE_RUNTIME_AARCH64_SHA256}  /opt/appimage/runtime-aarch64" | sha256sum -c -
 
+# Android (cmake/toolchains/android-arm64.cmake, the android-arm64 presets):
+# the SDK command-line tools, one platform, build tools (aapt2, d8, zipalign,
+# apksigner) and the NDK, under /opt/android-sdk; a JDK for javac and d8.
+# The APK is put together by CMake (android/CMakeLists.txt), no Gradle.
+# Installing the SDK packages accepts the Android SDK licence
+# (https://developer.android.com/studio/terms) for this container.
+# glslang is cross-built for Android, at the same version as elsewhere.
+ARG ANDROID_CMDLINE_TOOLS=17093898
+ARG ANDROID_CMDLINE_TOOLS_SHA256=c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3
+ARG ANDROID_PLATFORM=android-36
+ARG ANDROID_BUILD_TOOLS=36.1.0
+ARG ANDROID_NDK=29.0.14206865
+ENV ANDROID_HOME=/opt/android-sdk \
+    ANDROID_NDK_HOME=/opt/android-sdk/ndk/${ANDROID_NDK}
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk-headless zip \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL -o /tmp/cmdline-tools.zip \
+        https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS}_latest.zip \
+ && echo "${ANDROID_CMDLINE_TOOLS_SHA256}  /tmp/cmdline-tools.zip" | sha256sum -c - \
+ && mkdir -p ${ANDROID_HOME}/cmdline-tools \
+ && unzip -q /tmp/cmdline-tools.zip -d ${ANDROID_HOME}/cmdline-tools \
+ && mv ${ANDROID_HOME}/cmdline-tools/cmdline-tools ${ANDROID_HOME}/cmdline-tools/latest \
+ && rm /tmp/cmdline-tools.zip \
+ && yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null \
+ && ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install \
+        "platforms;${ANDROID_PLATFORM}" "build-tools;${ANDROID_BUILD_TOOLS}" "ndk;${ANDROID_NDK}" >/dev/null \
+ && chmod -R a+rX ${ANDROID_HOME} \
+ && git clone -q --depth 1 --branch ${GLSLANG_VER} https://github.com/KhronosGroup/glslang.git /tmp/glslang \
+ && cmake -S /tmp/glslang -B /tmp/glslang/build -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake \
+        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=31 \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/android-arm64 \
+        -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DGLSLANG_ENABLE_INSTALL=ON \
+        -DENABLE_GLSLANG_BINARIES=OFF -DBUILD_SHARED_LIBS=OFF \
+ && cmake --build /tmp/glslang/build \
+ && cmake --install /tmp/glslang/build \
+ && rm -rf /tmp/glslang
+
+# SPIRV-Tools for Android (the game's SPIR-V optimiser, PS3RECOMP_SPIRV_OPT):
+# Qualcomm's driver compiler crashes on some of glslang's unoptimised output
+# (component writes into local float4 arrays), and spirv-opt's performance
+# passes make it something the driver takes. The release Debian packages for
+# the host (2025.1), with the SPIRV-Headers it pins.
+ARG SPIRV_TOOLS_VER=v2025.1
+ARG SPIRV_HEADERS_VER=vulkan-sdk-1.4.309.0
+RUN git clone -q --depth 1 --branch ${SPIRV_HEADERS_VER} https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv-headers \
+ && git clone -q --depth 1 --branch ${SPIRV_TOOLS_VER} https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/spirv-tools \
+ && cmake -S /tmp/spirv-headers -B /tmp/spirv-headers/build -G Ninja -DCMAKE_INSTALL_PREFIX=/opt/android-arm64 \
+ && cmake --install /tmp/spirv-headers/build \
+ && cmake -S /tmp/spirv-tools -B /tmp/spirv-tools/build -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake \
+        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=31 -DANDROID_STL=c++_static \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/android-arm64 \
+        -DSPIRV-Headers_SOURCE_DIR=/tmp/spirv-headers \
+        -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_WERROR=OFF -DBUILD_SHARED_LIBS=OFF \
+ && cmake --build /tmp/spirv-tools/build \
+ && cmake --install /tmp/spirv-tools/build \
+ && rm -rf /tmp/spirv-headers /tmp/spirv-tools
+
 # Non-root user matching the usual host UID.
 RUN useradd -m -u 1000 -s /bin/bash dev && echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev \
  && mkdir -p /ccache && chown dev:dev /ccache

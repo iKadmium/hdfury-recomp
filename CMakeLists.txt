@@ -38,3 +38,8 @@ add_subdirectory(setup)
 
 # The game itself; skipped when data/elf/EBOOT.elf is absent (e.g. in CI).
 add_subdirectory(game)
+
+# Android: the game's library packed into an APK.
+if(ANDROID)
+    add_subdirectory(android)
+endif()

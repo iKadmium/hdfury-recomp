@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app's manifest; android/CMakeLists.txt fills in the @VARIABLES@. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="@HDFURY_ANDROID_PACKAGE@"
+    android:versionCode="@HDFURY_ANDROID_VERSION_CODE@"
+    android:versionName="@HDFURY_ANDROID_VERSION_NAME@">
+
+    <!-- Vulkan 1.1 (0x00401000): the only graphics API the port has. -->
+    <uses-feature android:name="android.hardware.vulkan.version"
+        android:version="0x00401000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
+    <!-- First run downloads Sony's updates. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- extractNativeLibs: libmain.so is large and compresses well, so the APK
+         stores it compressed and the installer unpacks it. -->
+    <application
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:isGame="true"
+        android:appCategory="game"
+        android:hardwareAccelerated="true">
+        <activity
+            android:name=".HdfuryActivity"
+            android:exported="true"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="false"
+            android:preferMinimalPostProcessing="true"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -769,6 +769,17 @@ NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool g
         if (fs) g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
         return np;
     }
+    /* HDFURY_PIPELINE_DUMP=<file> (diagnostic): each pipeline's shaders are
+     * written there before the driver builds it, replacing the last; after a
+     * crash in the driver's compiler it holds the one that did it. */
+    static const char* dump = getenv("HDFURY_PIPELINE_DUMP");
+    if (dump && *dump) {
+        if (FILE* f = fopen(dump, "w")) {
+            fprintf(f, "// gpu_term %d, term_attr %u%s// ---- vertex ----%s%s%s// ---- fragment ----%s%s%s",
+                    (int)np.gpu_term, term_attr, "\n", "\n", np.gpu_term ? vsrc.c_str() : t.vs_hlsl, "\n", "\n", t.ps_hlsl, "\n");
+            fclose(f);
+        }
+    }
     np.split = strstr(t.ps_hlsl, "rsx_tex[16]") == nullptr && strstr(t.ps_hlsl, "rsx_tex[") == nullptr;
     np.layout = np.split ? g_nvk.pl_split : g_nvk.pl_array;
     for (uint32_t u = 0; u < 16; u++) {
