@@ -912,9 +912,14 @@ void pass_targets_dump(const Record& r, const rsx_dsp_surface& sf, const rsx_eng
     if (!f) return;
     const uint32_t T = hdfury_resolve_technique(r.res);
     const uint32_t fam = T ? rd32(T) : 0, pass = T ? rd32(T + 4) : 0;
-    char key[160];
-    snprintf(key, sizeof key, "%08x\t%08x\t%u\t%u\t%u\t%ux%u\t%u\t%u\t%u", fam, pass, sf.color_format, sf.color_target,
-             (unsigned)t.rt_count, sf.aa_sx, sf.aa_sy, sf.depth_format, (unsigned)t.rt_fmt, (unsigned)t.layout.mask);
+    char key[1024];
+    int n = snprintf(key, sizeof key, "%08x\t%08x\t%u\t%u\t%u\t%ux%u\t%u\t%u\t%u", fam, pass, sf.color_format, sf.color_target,
+                     (unsigned)t.rt_count, sf.aa_sx, sf.aa_sy, sf.depth_format, (unsigned)t.rt_fmt, (unsigned)t.layout.mask);
+    /* the material's own render state words, and the decoded render state */
+    const uint32_t mat = rd32(r.mat_table + 4 * r.mat_index);
+    n += snprintf(key + n, sizeof key - n, "\tmat %08x %08x %08x %08x\trs", rd32(mat + 0x10), rd32(mat + 0x14), rd32(mat + 0x18), rd32(mat + 0x1C));
+    const uint32_t* w = (const uint32_t*)&t.rs;
+    for (size_t i = 0; i < sizeof t.rs / 4 && n < (int)sizeof key - 10; i++) n += snprintf(key + n, sizeof key - n, " %x", w[i]);
     static std::map<std::string, uint64_t> seen;
     static uint64_t next = 0;
     seen[key]++;
