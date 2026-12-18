@@ -46,7 +46,7 @@
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 #include "data_paths.h"       /* where the game's files are */
 #include "shader_prep.h"
-#include "shader_race.h"      /* preparing the shaders ahead of time */
+#include "shader_job.h"      /* preparing the shaders ahead of time */
 #include "hdfury/ui/shell.h"   /* the window and the menus */
 #include "hdfury/ui/game_menu.h"   /* the menu over the game */
 #include "hdfury/ui/settings.h"    /* the player's settings */
@@ -922,13 +922,14 @@ static void boot_thread(void*)
 #ifdef _WIN32
     SetThreadDescription(GetCurrentThread(), L"ppu boot");
 #endif
-    /* what the game loads: its pipelines are built as it loads them */
+    /* the shaders: built ahead of their first use, never during a race */
     if (const char* root = getenv("PS3_VFS_ROOT"); root && *root)
-        hdfury_race_shaders_start(std::string(root) + "/PS3_GAME/USRDIR", [](unsigned done, unsigned total) {
-            hdfury::ui::GameMenu::get().set_progress(done, total);   /* "Building shaders, x of n" over the game */
+        hdfury_shader_job_start(std::string(root) + "/PS3_GAME/USRDIR", [](unsigned done, unsigned total, bool quiet) {
+            hdfury::ui::GameMenu::get().set_progress(done, total, quiet);   /* "Building shaders, x of n" over the game */
             /* HDFURY_NOTICE_SHOT=<file> (developer aid): one frame with it on, a third of the way */
             static std::atomic<bool> shot{false};
-            if (const char* e = getenv("HDFURY_NOTICE_SHOT"); e && *e && total > 300 && done * 3 > total && !shot.exchange(true))
+            if (const char* e = getenv("HDFURY_NOTICE_SHOT"); e && *e && (quiet ? total > 10 : total > 300) && done * 3 > total &&
+                                                                 !shot.exchange(true))
                 hdfury::ui::GameMenu::get().save_next_frame(e);
         });
     const int rc = boot_game(g_boot_eboot);

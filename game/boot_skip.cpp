@@ -28,6 +28,7 @@
  *
  * HDFURY_SCREEN_LOG=1 logs every switch's arguments.
  */
+#include "game_screen.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -70,6 +71,7 @@ void (func_000932D8)(ppu_context* ctx)
         fprintf(stderr, "[screen] switch fe=0x%08X target=0x%08X '%s' flag=0x%X\n", (uint32_t)ctx->gpr[3], target, b,
                 (uint32_t)ctx->gpr[5]);
     }
+    if (target && target < 0x40000000u) hdfury_screen_switch((const char*)vm_base + target);   /* which screen is up (game_screen.cpp) */
     if (skip && (guest_str_is(target, "Studio Logo") || guest_str_is(target, "PreFMVConnect")) &&
         guest_str_is(kEpilepsyWarning, "EpilepsyWarning"))
         ctx->gpr[4] = kEpilepsyWarning;

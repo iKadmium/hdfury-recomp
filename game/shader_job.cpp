@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * shader_job.cpp -- the game's shaders, built ahead of their first use
+ * (shader_job.h).
+ *
+ * One worker, two kinds of work, never during a race:
+ *  - A model a race is loading. Every model a race uses is read before its
+ *    first frame (hdfury_catalogue_watch); the read waits until the model's
+ *    pipelines are built, so the loading screen is held a little longer
+ *    instead of the race compiling them as it goes. First, always.
+ *  - In the menus, the rest, a model at a time: what every race shares,
+ *    and with Settings' "Everything", then the ships, the tracks and the
+ *    Zone arenas. A race starting stops it mid-model; it carries on, from
+ *    where it was, the next time the menus are up.
+ * A model's pipelines are described by the shader catalogue (live) and
+ * built on the game's own device into its pipeline cache. Which models are
+ * done is kept beside the cache (shaders-done.txt), for the GPU, driver and
+ * catalogue they were built with; a model goes in once a save of the cache
+ * that holds its pipelines has finished (the game saves it every few seconds).
+ */
+#include "shader_job.h"
+#include "shader_catalogue.h"
+#include "game_screen.h"
+
+#include "hdfury/ui/settings.h"
+#include "rsx_vk_pipeline_list.h"
+#include "rsx_vulkan_backend.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern "C" int rsx_vk_build_device(rsx_vkpl_device* d);   /* patch 0061 */
+
+namespace {
+using Clock = std::chrono::steady_clock;
+
+std::string g_usrdir;
+std::function<void(unsigned, unsigned, bool)> g_progress;
+
+std::mutex g_mu;
+std::condition_variable g_cv;                 /* the worker: work; readers: a model done */
+std::deque<std::string> g_hold;               /* models a loading race waits on */
+std::set<std::string> g_done;                 /* built, and on disk */
+struct Unsaved { std::string model; unsigned saves; };
+std::vector<Unsaved> g_unsaved;               /* built; the cache's saves then */
+bool g_record_loaded = false;
+std::string g_record_path, g_record_key;
+
+constexpr auto kHoldAtMost = std::chrono::seconds(120);   /* never hold the game longer */
+
+void report(unsigned done, unsigned total, bool quiet)
+{
+    if (g_progress) g_progress(done, total, quiet);
+}
+
+bool is_done_locked(const std::string& m)
+{
+    if (g_done.count(m)) return true;
+    for (const Unsaved& u : g_unsaved) if (u.model == m) return true;
+    return false;
+}
+
+/* ---- the record of what is done ----------------------------------------- */
+std::string device_key(const rsx_vkpl_device& d)
+{
+    auto props = (PFN_vkGetPhysicalDeviceProperties)d.get_instance_proc(d.instance, "vkGetPhysicalDeviceProperties");
+    if (!props) return {};
+    VkPhysicalDeviceProperties p{};
+    props(d.physical_device, &p);
+    char uuid[2 * VK_UUID_SIZE + 1];
+    for (int i = 0; i < VK_UUID_SIZE; i++) snprintf(uuid + 2 * i, 3, "%02x", p.pipelineCacheUUID[i]);
+    char key[256];
+    snprintf(key, sizeof key, "hdfury-shaders %u %04x:%04x %08x %s", kCatalogueVersion, p.vendorID, p.deviceID, p.driverVersion, uuid);
+    return key;
+}
+
+/* Once there is a device: what was done with this one, as it is now. */
+void load_record_locked(const rsx_vkpl_device& d)
+{
+    if (g_record_loaded) return;
+    g_record_loaded = true;
+    const char* cache = std::getenv("PS3RECOMP_PIPELINE_CACHE");
+    if (!cache || !*cache) return;   /* no cache kept: nothing is done for long */
+    g_record_path = (std::filesystem::path(cache).parent_path() / "shaders-done.txt").string();
+    g_record_key = device_key(d);
+    std::ifstream in(g_record_path);
+    std::string line;
+    if (!std::getline(in, line) || line != g_record_key) return;   /* another GPU, driver or catalogue: from the start */
+    while (std::getline(in, line))
+        if (!line.empty()) g_done.insert(line);
+    std::printf("[shaders] %zu models built already (%s)\n", g_done.size(), g_record_path.c_str());
+}
+
+/* Built models whose pipelines a save of the cache has written since (the
+ * game saves it every few seconds while it has new ones): into the record. */
+void note_saved()
+{
+    const unsigned saves = rsx_vulkan_backend_pipeline_cache_saves();
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::vector<std::string> models;
+    for (auto it = g_unsaved.begin(); it != g_unsaved.end();)
+        if (saves > it->saves) { models.push_back(it->model); it = g_unsaved.erase(it); }
+        else ++it;
+    if (models.empty()) return;
+    if (!g_record_path.empty()) {
+        std::ifstream in(g_record_path);
+        std::string first;
+        const bool ours = std::getline(in, first) && first == g_record_key;
+        in.close();
+        std::ofstream out(g_record_path, ours ? std::ios::app : std::ios::trunc);
+        if (!ours) {   /* none yet, or another device's: from the start */
+            out << g_record_key << '\n';
+            for (const std::string& m : g_done) out << m << '\n';
+        }
+        for (const std::string& m : models) out << m << '\n';
+    }
+    for (const std::string& m : models) g_done.insert(m);
+}
+
+/* Models just built: the next save of the cache holds them. */
+void built(const std::set<std::string>& models)
+{
+    rsx_vulkan_backend_pipeline_cache_built();   /* the game's next save writes the cache */
+    const unsigned saves = rsx_vulkan_backend_pipeline_cache_saves();
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (const std::string& m : models) g_unsaved.push_back({ m, saves });
+}
+
+/* ---- building ------------------------------------------------------------ */
+struct Build {
+    unsigned described = 0, built = 0;
+    bool cancelled = false;
+    double describe_s = 0, build_s = 0;
+};
+
+/* The models' pipelines, onto the game's device. cancel: polled. */
+Build build(const std::set<std::string>& models, unsigned threads, unsigned base, unsigned* total, bool quiet,
+            const std::function<bool()>& cancel)
+{
+    Build b;
+    rsx_vkpl_device dev{};
+    if (rsx_vk_build_device(&dev) != 0) { b.cancelled = true; return b; }
+    const auto t0 = Clock::now();
+    std::vector<uint8_t> list;
+    ShaderCatalogueStats s;
+    const bool ok = hdfury_shader_catalogue(g_usrdir, [&](const std::string& n) { return models.count(n) != 0; }, &list, &s, true);
+    const auto t1 = Clock::now();
+    b.described = s.pipelines;
+    b.describe_s = std::chrono::duration<double>(t1 - t0).count();
+    if (!ok || list.empty()) return b;
+    if (!quiet && total) { *total += s.pipelines; report(base, *total, false); }
+    struct P { unsigned base, total; bool quiet; const std::function<bool()>* cancel; volatile int stop; } pr{ base, total ? *total : 0, quiet, &cancel, 0 };
+    rsx_vkpl_progress prog{};
+    prog.user = &pr;
+    prog.cancel = &pr.stop;
+    prog.report = [](void* u, unsigned done, unsigned) {
+        P* p = static_cast<P*>(u);
+        if (done % 16 == 0) {
+            if ((*p->cancel)()) p->stop = 1;
+            if (!p->quiet) report(p->base + done, p->total, false);
+        }
+    };
+    dev.threads = threads;
+    const void* lists[1] = { list.data() };
+    const size_t sizes[1] = { list.size() };
+    rsx_vkpl_build_on(&dev, lists, sizes, 1, &prog, &b.built);
+    b.cancelled = pr.stop != 0;
+    b.build_s = std::chrono::duration<double>(Clock::now() - t1).count();
+    return b;
+}
+
+/* ---- the plan for the menus ---------------------------------------------- */
+std::vector<std::string> plan(const std::vector<std::string>& all, bool everything)
+{
+    std::vector<std::string> shared, ships, tracks, zones;
+    for (const std::string& m : all)
+        switch (hdfury_catalogue_group(m)) {
+        case CatalogueGroup::Shared: shared.push_back(m); break;
+        case CatalogueGroup::Ship: ships.push_back(m); break;
+        case CatalogueGroup::Track: (m.find("/zone_") != std::string::npos ? zones : tracks).push_back(m); break;
+        }
+    std::vector<std::string> out = shared;
+    if (everything) {
+        out.insert(out.end(), ships.begin(), ships.end());
+        out.insert(out.end(), tracks.begin(), tracks.end());
+        out.insert(out.end(), zones.begin(), zones.end());
+    }
+    return out;
+}
+
+/* ---- the worker ------------------------------------------------------------ */
+void run()
+{
+    const std::vector<std::string> all = hdfury_catalogue_models(g_usrdir);
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    unsigned hold_total = 0, hold_done = 0;
+    bool shown = false;
+    for (;;) {
+        /* 1. a loading race's models */
+        std::vector<std::string> hold;
+        {
+            std::unique_lock<std::mutex> lk(g_mu);
+            while (!g_hold.empty()) {
+                if (!is_done_locked(g_hold.front())) hold.push_back(g_hold.front());
+                g_hold.pop_front();
+            }
+            if (hold.empty() && hold_total) { hold_total = hold_done = 0; }
+        }
+        if (!hold.empty()) {
+            const std::set<std::string> want(hold.begin(), hold.end());
+            const Build b = build(want, hw > 2 ? hw - 1 : 1, hold_done, &hold_total, false, [] { return false; });
+            hold_done += b.described;
+            report(hold_done, hold_total, false);
+            shown = true;
+            built(want);
+            g_cv.notify_all();
+            std::printf("[shaders] loading: %zu models, %u pipelines described in %.1f s, %u built in %.1f s\n",
+                        want.size(), b.described, b.describe_s, b.built, b.build_s);
+            std::fflush(stdout);
+            continue;
+        }
+
+        /* 2. in the menus, the plan */
+        std::string next;
+        unsigned planned = 0, planned_done = 0;
+        if (!hdfury_racing()) {
+            rsx_vkpl_device dev{};
+            if (rsx_vk_build_device(&dev) == 0) {
+                const std::vector<std::string> p = plan(all, hdfury::ui::Settings::get().shaders == 1);
+                std::lock_guard<std::mutex> lk(g_mu);
+                load_record_locked(dev);
+                planned = (unsigned)p.size();
+                for (const std::string& m : p) {
+                    if (is_done_locked(m)) planned_done++;
+                    else if (next.empty()) next = m;
+                }
+            }
+        }
+        if (!next.empty()) {
+            report(planned_done, planned, true);
+            shown = true;
+            const Build b = build({ next }, hw > 3 ? hw - 2 : 1, 0, nullptr, true, [] {
+                if (hdfury_racing()) return true;
+                std::lock_guard<std::mutex> lk(g_mu);
+                return !g_hold.empty();
+            });
+            std::printf("[shaders] menus: %s, %u pipelines in %.1f s%s (%u of %u models)\n", next.c_str(), b.described,
+                        b.describe_s + b.build_s, b.cancelled ? ", stopped: a race" : "", planned_done + (b.cancelled ? 0 : 1), planned);
+            std::fflush(stdout);
+            if (!b.cancelled) built({ next });
+            note_saved();
+            continue;
+        }
+
+        /* 3. nothing to do */
+        if (shown) { report(0, 0, true); shown = false; }
+        note_saved();
+        std::unique_lock<std::mutex> lk(g_mu);
+        g_cv.wait_for(lk, std::chrono::milliseconds(500), [] { return !g_hold.empty(); });
+    }
+}
+
+/* On the game's reading thread: a model is being loaded. Held only for a
+ * race (the menus' loads are the plan's: nobody waits for them there). */
+void on_model(const std::string& m)
+{
+    if (!hdfury_racing()) return;
+    rsx_vkpl_device dev{};
+    if (rsx_vk_build_device(&dev) != 0) return;   /* no device yet (booting): nothing to build on */
+    std::unique_lock<std::mutex> lk(g_mu);
+    load_record_locked(dev);
+    if (is_done_locked(m)) return;
+    g_hold.push_back(m);
+    g_cv.notify_all();
+    g_cv.wait_for(lk, kHoldAtMost, [&] { return is_done_locked(m); });
+}
+}  // namespace
+
+void hdfury_shader_job_start(const std::string& usrdir, std::function<void(unsigned, unsigned, bool)> progress)
+{
+    if (const char* e = std::getenv("HDFURY_SHADER_JOB"); e && *e == '0') return;
+    g_usrdir = usrdir;
+    g_progress = std::move(progress);
+    if (!hdfury_catalogue_watch(usrdir, on_model)) return;
+    std::thread(run).detach();
+}

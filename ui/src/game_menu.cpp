@@ -48,6 +48,8 @@ struct State {
     Rml::ElementDocument* doc = nullptr;
     Rml::ElementDocument* notice = nullptr;   /* building shaders */
     std::atomic<unsigned> prog_done{0}, prog_total{0};
+    std::atomic<bool> prog_quiet{false};
+    int notice_quiet = -1;
     bool notice_shown = false;
     unsigned notice_drawn = ~0u;
     FocusList nav;
@@ -355,6 +357,11 @@ int draw(const rsx_vk_overlay_frame* fp)
     }
     if (building && s.notice) {
         if (!s.notice_shown) { s.notice->Show(); s.notice_shown = true; s.notice_drawn = ~0u; }
+        if ((int)s.prog_quiet.load() != s.notice_quiet) {
+            s.notice_quiet = (int)s.prog_quiet.load();
+            s.notice->SetClass("quiet", s.notice_quiet == 1);
+            s.notice_drawn = ~0u;
+        }
         if (done != s.notice_drawn) {
             s.notice_drawn = done;
             if (Rml::Element* c = s.notice->GetElementById("count"))
@@ -400,9 +407,10 @@ void GameMenu::open()
 
 void GameMenu::close() { S().open = false; }
 
-void GameMenu::set_progress(unsigned done, unsigned total)
+void GameMenu::set_progress(unsigned done, unsigned total, bool quiet)
 {
     State& s = S();
+    s.prog_quiet = quiet;
     s.prog_done = done;
     s.prog_total = total;
 }

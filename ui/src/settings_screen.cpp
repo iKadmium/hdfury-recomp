@@ -33,6 +33,12 @@ void SettingsScreen::build()
     display.rows.push_back({"aa", "Edge smoothing", "Smooths jagged edges on the track and ships. Costs a little GPU time.",
                             {"Off", "On"}, false, false, false, true,
                             [&s] { return s.edge_smoothing ? 1 : 0; }, [&s](int v) { s.edge_smoothing = v == 1; }});
+    display.rows.push_back({"shaders", "Prepare shaders",
+                            "Shaders are built ahead of time so races don't stutter, never while you race. As needed: in the menus, what every "
+                            "race uses; a race's track and ships while it loads. Everything: the rest too, a little at a time in the menus, so "
+                            "every race after loads quickly. Takes more storage and, on a handheld, battery.",
+                            {"As needed", "Everything"}, false, false, false, false,
+                            [&s] { return s.shaders; }, [&s](int v) { s.shaders = v; }});
     tabs_.push_back(display);
 
     Tab controls{"Controls", {}};

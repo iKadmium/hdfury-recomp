@@ -157,6 +157,26 @@ in-game: options that need a restart are shown but say so), **Quit to
 launcher**, **Quit**. Back resumes. The game's own pause menu is untouched;
 ours sits outside it.
 
+### 5. Building shaders
+
+A card over the game while shaders are built ahead of their first use
+(`game/shader_job.cpp`, `screens/shaders.rml`): **Building shaders**, *x of
+n*, a progress bar. Nothing is built during a race. Two sizes:
+
+- **Full**, in the corner of a race's loading screen, which waits for the
+  race's own models (its track, the ships on its grid, what every race
+  shares) to be built: x of n pipelines.
+- **Quiet**, smaller, in the menus, where the rest is built a model at a
+  time while the player does other things: x of n models. A race starting
+  stops it; it carries on from there the next time the menus are up.
+
+Settings, Display, **Prepare shaders**: *As needed* (the menus build what
+every race shares; a race's track and ships wait for its loading) or
+*Everything* (the menus go on to every ship, track and Zone arena). Default:
+as needed on Android, everything elsewhere. What is done is kept beside the
+pipeline cache (`shaders-done.txt`), for the GPU, driver and catalogue it was
+built with.
+
 ## Saves
 
 The save folder is a setting on every platform (default: Windows

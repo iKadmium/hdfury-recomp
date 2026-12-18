@@ -319,7 +319,8 @@ set(HDFURY_SOURCES
     data_paths.cpp
     shader_prep.cpp
     shader_catalogue.cpp
-    shader_race.cpp
+    shader_job.cpp
+    game_screen.cpp
     light_probes.cpp
     live_rcs.cpp
     autosave_probe.cpp

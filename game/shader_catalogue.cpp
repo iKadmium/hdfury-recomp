@@ -649,7 +649,7 @@ void on_read(const char* path, uint64_t offset, uint64_t bytes)
     static const bool log = [] { const char* e = std::getenv("HDFURY_MODEL_LOG"); return e && *e == '1'; }();
     lk.unlock();
     if (log) fprintf(stderr, "[shaders] the game loads %s (world draws so far %llu)\n", model.c_str(), hdfury_native_world_draws());
-    if (hook) hook(model);   /* on the reading thread: it may hold the read (shader_race.cpp) */
+    if (hook) hook(model);   /* on the reading thread: it may hold the read (shader_job.cpp) */
 }
 }  // namespace
 
@@ -672,5 +672,16 @@ std::vector<std::string> hdfury_catalogue_loaded_models()
     std::lock_guard<std::mutex> lk(g_watch_mu);
     std::vector<std::string> out;
     out.swap(g_watch_models);
+    return out;
+}
+
+std::vector<std::string> hdfury_catalogue_models(const std::string& usrdir)
+{
+    Archives ar;
+    std::vector<std::string> out;
+    if (!ar.open(usrdir)) return out;
+    for (const auto& [n, at] : ar.files)
+        if (n.size() > 9 && n.compare(n.size() - 9, 9, ".rcsmodel") == 0) out.push_back(n);
+    std::sort(out.begin(), out.end());
     return out;
 }

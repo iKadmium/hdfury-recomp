@@ -52,7 +52,44 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  static int vk_pick_device(void)
  {
      u32 n = 0;
-@@ -1101,7 +1126,9 @@
+@@ -806,8 +831,36 @@
+  * the cache answered adds nothing; the data only grows), beside the file and
+  * then moved over it. Reading a cache's data while other threads build
+  * pipelines with it is allowed. */
++static void vk_pipeline_cache_save_locked(void);
++static unsigned s_vk_pipe_cache_saves;
+ void rsx_vulkan_backend_pipeline_cache_save(void)
+ {
++    /* local patch: any thread, one at a time (the main loop's timer, and a
++     * port's shader job, which must know its pipelines are on disk when
++     * this returns) */
++    static int busy;
++    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) {
++#ifdef _WIN32
++        Sleep(1);
++#else
++        struct timespec ts = { 0, 1000000 };
++        nanosleep(&ts, NULL);
++#endif
++    }
++    vk_pipeline_cache_save_locked();
++    __atomic_add_fetch(&s_vk_pipe_cache_saves, 1u, __ATOMIC_RELEASE);
++    __atomic_clear(&busy, __ATOMIC_RELEASE);
++}
++
++/* local patch: saves made so far (each one holds every pipeline built
++ * through the cache before it started). */
++unsigned rsx_vulkan_backend_pipeline_cache_saves(void)
++{
++    return __atomic_load_n(&s_vk_pipe_cache_saves, __ATOMIC_ACQUIRE);
++}
++
++static void vk_pipeline_cache_save_locked(void)
++{
+     if (!s_vk.pipe_cache || !s_vk.pipe_cache_path[0]) return;
+     const unsigned pending = __atomic_exchange_n(&s_vk.pipe_cache_new, 0u, __ATOMIC_RELAXED);
+     if (!pending) return;
+@@ -1101,7 +1154,9 @@
  /* ---------------------------------------------------------------------------
   * Render pass, framebuffer, pipelines
   * -------------------------------------------------------------------------*/
@@ -63,7 +100,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  {
      /* With stencil first -- titles use it for shadows, reflections and UI
       * masks -- and D32 first within each group: a D32 depth aspect copies out
-@@ -1114,23 +1141,26 @@
+@@ -1114,23 +1169,26 @@
                                        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
      for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
          VkFormatProperties fp;
@@ -101,7 +138,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      s_vk.depth_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
      if (s_vk.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
          s_vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
-@@ -4675,6 +4705,30 @@
+@@ -4675,6 +4733,30 @@
      o->ndyn = s_vk.depth_bounds_ok ? 6u : 5u;
  }
  
@@ -132,7 +169,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
  /* For a port's native pipeline: the state an engine pipeline would have. */
  int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
                                   rsx_vk_native_pstate* out)
-@@ -6020,7 +6074,7 @@
+@@ -6020,7 +6102,7 @@
      vk_cmd_after_everything(s_vk.cmd);
      memset(c, 0, sizeof *c);
      c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
@@ -141,7 +178,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      c->pipeline_cache = s_vk.pipe_cache;
      c->cmd = s_vk.cmd;
      c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
-@@ -6053,7 +6107,7 @@
+@@ -6053,7 +6135,7 @@
      vk_cmd_after_everything(s_vk.cmd);
      memset(c, 0, sizeof *c);
      c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
@@ -150,7 +187,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      c->pipeline_cache = s_vk.pipe_cache;
      c->cmd = s_vk.cmd;
      c->n_color = 1; c->color_view[0] = o->im.view; c->color_image[0] = o->im.img;
-@@ -6430,24 +6484,10 @@
+@@ -6430,24 +6512,10 @@
      VkPhysicalDeviceFeatures have, want;
      memset(&want, 0, sizeof want);
      pvkGetPhysicalDeviceFeatures(s_vk.phys, &have);
@@ -176,7 +213,7 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      s_zp_precise = have.occlusionQueryPrecise ? 1 : 0;
      s_vk.indep_blend_ok = have.independentBlend ? 1 : 0;
      VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-@@ -6458,6 +6498,15 @@
+@@ -6458,6 +6526,15 @@
      VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
      if (vk_load_device_functions()) return -1;
      vk_pipe_cache_open();
@@ -192,6 +229,17 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      if (s_vk.host_import_ok) {
          pvkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
              pvkGetDeviceProcAddr(s_vk.device, "vkGetMemoryHostPointerPropertiesEXT");
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -90,6 +90,7 @@
+ unsigned rsx_vulkan_backend_pipeline_cache_pending(void);
+ void rsx_vulkan_backend_pipeline_cache_built(void);   /* one built through it elsewhere */
+ void rsx_vulkan_backend_pipeline_cache_save(void);
++unsigned rsx_vulkan_backend_pipeline_cache_saves(void);   /* saves made so far (local patch) */
+ void rsx_vulkan_backend_window_close(void);
+ 
+ /* Read the frame back to host memory (and to PS3RECOMP_VK_DUMP if set), and
 diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
 --- a/libs/video/rsx_shader_spirv.cpp
 +++ b/libs/video/rsx_shader_spirv.cpp

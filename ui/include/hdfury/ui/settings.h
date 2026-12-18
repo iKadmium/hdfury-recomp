@@ -27,6 +27,14 @@ struct Settings {
     int volume = 100;          /* 0-100 */
     bool skip_intro = true;    /* next start */
     int start_in = 0;          /* 0 launcher, 1 game (next start) */
+    /* Preparing shaders (game/shader_job.h): 0 as needed (what every race
+     * uses, in the menus; a race's track and ships as it loads), 1
+     * everything (then the rest too, in the menus). Never during a race. */
+#ifdef __ANDROID__
+    int shaders = 0;
+#else
+    int shaders = 1;
+#endif
     /* The save folder chosen in Settings (empty: the default; next start).
      * On Android a content:// folder the saves are mirrored to. */
     std::string save_dir;

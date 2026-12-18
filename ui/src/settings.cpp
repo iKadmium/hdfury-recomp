@@ -97,6 +97,7 @@ void Settings::load(std::string* note)
         else if (k == "volume") ok = parse_int(v, 0, 100, &s.volume);
         else if (k == "skip_intro") ok = parse_bool(v, &s.skip_intro);
         else if (k == "start_in") ok = parse_int(v, 0, 1, &s.start_in);
+        else if (k == "shaders") ok = parse_int(v, 0, 1, &s.shaders);
         else if (k == "save_dir") s.save_dir = v;
         else if (k == "save_dir_used") s.save_dir_used = v;
         /* an unknown key (a newer build's) is left alone */
@@ -130,6 +131,7 @@ void Settings::save() const
       << "volume=" << volume << "\n"
       << "skip_intro=" << (skip_intro ? 1 : 0) << "\n"
       << "start_in=" << start_in << "\n"
+      << "shaders=" << shaders << "\n"
       << "save_dir=" << save_dir << "\n"
       << "save_dir_used=" << save_dir_used << "\n";
     /* Written beside, then moved over: a crash mid-write leaves the old file. */

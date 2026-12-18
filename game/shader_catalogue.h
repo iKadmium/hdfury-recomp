@@ -21,6 +21,10 @@ struct ShaderCatalogueStats {
 /* Which models go with what: a track's (data/environments/<track>/), a
  * ship's (data/ships/<ship>/, its liveries included), or shared by every
  * race (the front end, HUD, weapons, effects, ship damage...). */
+/* Changes whenever the pipelines the catalogue describes would: what was
+ * built with an older one is built again (shader_job.cpp). */
+constexpr unsigned kCatalogueVersion = 1;
+
 enum class CatalogueGroup { Shared, Track, Ship };
 CatalogueGroup hdfury_catalogue_group(const std::string& model);
 
@@ -38,3 +42,6 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
  * those read since the last call. */
 bool hdfury_catalogue_watch(const std::string& usrdir, std::function<void(const std::string&)> hook = {});
 std::vector<std::string> hdfury_catalogue_loaded_models();
+
+/* Every model in the archives (sorted). */
+std::vector<std::string> hdfury_catalogue_models(const std::string& usrdir);
