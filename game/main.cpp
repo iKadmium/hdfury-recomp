@@ -55,6 +55,12 @@ extern "C" void cellAudio_host_mute(int mute);
 extern "C" void cellAudio_host_volume(float volume);
 extern "C" void cellPad_rumble_enable(int on);
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+/* main() below becomes SDL_main, exported from libmain.so: SDL's Java
+ * activity calls it on its own thread once the window exists. */
+#include <SDL3/SDL_main.h>
+void hdfury_android_init();   /* android_host.cpp: folders and the log */
+#endif
 
 #include <atomic>
 #include <filesystem>
@@ -1085,6 +1091,9 @@ static int run_windowed(std::string eboot)
 
 int main(int argc, char** argv)
 {
+#ifdef __ANDROID__
+    hdfury_android_init();
+#endif
     /* The game's files: an EBOOT (and optionally the disc and hdd0 roots) on
      * the command line, a data root on it, or a data root found in the usual
      * places (data_paths.h). Command-line roots win over the environment, and

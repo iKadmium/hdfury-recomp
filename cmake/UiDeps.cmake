@@ -28,6 +28,11 @@ set(SDL_GPU OFF CACHE BOOL "" FORCE)
 set(SDL_RENDER_GPU OFF CACHE BOOL "" FORCE)
 set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
 set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)   # synthetic input: unused
+if(ANDROID)
+    # SDL's Java half (SDLActivity and friends) as a jar, for the APK
+    # (android/CMakeLists.txt).
+    set(SDL_ANDROID_JAR ON CACHE BOOL "" FORCE)
+endif()
 add_subdirectory("${_ext}/SDL" SDL3 EXCLUDE_FROM_ALL SYSTEM)
 
 # FreeType: no optional codecs (the menus ship plain .ttf/.otf fonts)

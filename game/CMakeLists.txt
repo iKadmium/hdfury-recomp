@@ -295,7 +295,9 @@ set(PS3RECOMP_SCAFFOLD
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp"
     "${PS3RECOMP_DIR}/runtime/ppu/ppu_sysprx.cpp")
 
-add_executable(hdfury
+# Android: a shared library, libmain.so, that SDL's Java activity loads and
+# calls (SDL_main); everywhere else an executable.
+set(HDFURY_SOURCES
     main.cpp
     stubs.cpp
     spurs_lfqueue.cpp
@@ -325,6 +327,16 @@ add_executable(hdfury
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${SPU_SOURCES})
+if(ANDROID)
+    add_library(hdfury SHARED ${HDFURY_SOURCES} android_host.cpp)
+    set_target_properties(hdfury PROPERTIES OUTPUT_NAME main)
+    # SDL is linked in statically: keep its JNI entry point (it registers the
+    # Java activity's native methods) and SDL_main exported from the library.
+    target_link_options(hdfury PRIVATE -Wl,--undefined=JNI_OnLoad)
+    target_link_libraries(hdfury PRIVATE android log)
+else()
+    add_executable(hdfury ${HDFURY_SOURCES})
+endif()
 set_source_files_properties(ms_dsp_overlays.cpp PROPERTIES
     COMPILE_DEFINITIONS "HDFURY_MS_DSP_IDS=\"${HDFURY_MS_DSP_IDS}\"")
 
