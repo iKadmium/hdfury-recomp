@@ -38,17 +38,26 @@ std::string hdfury_install_data_root();
 bool hdfury_game_data_at(const std::string& root, GameData* out, std::string* missing);
 
 /* The player's save folder, apart from the game data so it can be synced on
- * its own: $HDFURY_SAVES, else the platform's place -- Windows: the "Saved
+ * its own: $HDFURY_SAVES, else the folder chosen in Settings
+ * (hdfury_choose_save_dir), else the platform's place -- Windows: the "Saved
  * Games" folder\hdfury-recomp; elsewhere $XDG_DATA_HOME/hdfury-recomp/saves
  * (~/.local/share/hdfury-recomp/saves). Each save is a directory straight in
- * it (BCES00664-AUTO-, ...), trophies in trophies/. Android will offer a
- * folder of the player's choosing (docs/PLAN.md). */
+ * it (BCES00664-AUTO-, ...), trophies in trophies/. On Android the game's
+ * saves stay in its own storage and a chosen folder (a content:// address)
+ * is a mirror of them (android_saves.cpp), not the save folder itself. */
 std::string hdfury_save_dir();
+
+/* The folder chosen in Settings (Settings::save_dir; empty: none), before
+ * hdfury_use_save_dir. */
+void hdfury_choose_save_dir(const std::string& chosen);
 
 /* At boot, before anything touches saves: the runtime's saves
  * ($PS3_SAVEDATA_DIR) and trophies ($PS3_GAMEDATA_ROOT) pointed at the save
- * folder, unless the environment already sets them. If the folder has no
- * saves yet, the saves and trophies a build before this one wrote under
- * ./gamedata (the working directory) are copied in -- copied, not moved.
+ * folder, unless the environment already sets them. When the saves were
+ * somewhere else last time (`previous`: another folder chosen since, the
+ * default before a choice), what is there is copied in: copied, not moved,
+ * and nothing already in the save folder is overwritten. Before any of that,
+ * the saves and trophies a build before this one wrote under ./gamedata (the
+ * working directory) are copied in the same way if the folder has none.
  * *note says what was done. */
-void hdfury_use_save_dir(std::string* note);
+void hdfury_use_save_dir(std::string* note, const std::string& previous = "");

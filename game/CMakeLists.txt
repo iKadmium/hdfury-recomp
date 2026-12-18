@@ -328,7 +328,7 @@ set(HDFURY_SOURCES
     ${HLE_NID_TABLE}
     ${SPU_SOURCES})
 if(ANDROID)
-    add_library(hdfury SHARED ${HDFURY_SOURCES} android_host.cpp)
+    add_library(hdfury SHARED ${HDFURY_SOURCES} android_host.cpp android_saves.cpp)
     set_target_properties(hdfury PROPERTIES OUTPUT_NAME main)
     # SDL is linked in statically: keep its JNI entry point (it registers the
     # Java activity's native methods) and SDL_main exported from the library.

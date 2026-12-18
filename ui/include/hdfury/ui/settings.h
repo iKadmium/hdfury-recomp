@@ -27,6 +27,15 @@ struct Settings {
     int volume = 100;          /* 0-100 */
     bool skip_intro = true;    /* next start */
     int start_in = 0;          /* 0 launcher, 1 game (next start) */
+    /* The save folder chosen in Settings (empty: the default; next start).
+     * On Android a content:// folder the saves are mirrored to. */
+    std::string save_dir;
+    /* The folder the saves were in last time: when it is not the one in use
+     * at a start, its saves are copied across (game/data_paths.h). */
+    std::string save_dir_used;
+    /* Told when the player chooses a save folder (Settings, Saves), on the
+     * menus' thread: the Android save mirror switches to it at once. */
+    static inline void (*save_dir_chosen)(const std::string& dir) = nullptr;
 
     static Settings& get();
     static std::string path();

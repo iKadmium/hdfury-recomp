@@ -54,6 +54,7 @@ private:
     void change(int row, int dir, bool wrap);
     void act(int row);
     void confirm_mode(bool keep);
+    std::string save_dir_text() const;
 
     Rml::Context* ctx_ = nullptr;
     Rml::ElementDocument* doc_ = nullptr;
@@ -61,6 +62,7 @@ private:
     std::vector<Tab> tabs_;
     int tab_ = 0;
     bool confirming_ = false;   /* the "Keep this display mode?" modal */
+    bool picking_ = false;      /* the folder picker is open (the save folder) */
     bool prev_fullscreen_ = false;
     uint64_t confirm_until_ = 0;
     int confirm_left_ = -1;

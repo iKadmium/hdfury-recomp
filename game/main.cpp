@@ -60,6 +60,11 @@ extern "C" void cellPad_rumble_enable(int on);
  * activity calls it on its own thread once the window exists. */
 #include <SDL3/SDL_main.h>
 void hdfury_android_init();   /* android_host.cpp: folders and the log */
+/* android_saves.cpp: the save mirror */
+#include <string>
+void hdfury_android_saves_start(const std::string& local_dir, const std::string& chosen);
+void hdfury_android_saves_folder(const std::string& chosen);
+void hdfury_android_saves_flush();
 #endif
 
 #include <atomic>
@@ -1002,6 +1007,9 @@ static int run_windowed(std::string eboot)
     on_background = [&] {
         if (!menu.is_open()) set_paused(true);
         rsx_vulkan_backend_surface_lost();
+#ifdef __ANDROID__
+        hdfury_android_saves_flush();   /* the saves out to the chosen folder, now */
+#endif
     };
     SDL_AddEventWatch([](void*, SDL_Event* ev) {
         if (ev->type == SDL_EVENT_WILL_ENTER_BACKGROUND && on_background) on_background();
@@ -1144,13 +1152,6 @@ int main(int argc, char** argv)
             }
         }
     }
-    /* The player's saves and trophies: their own folder (data_paths.h), not
-     * the working directory -- read before anything touches a save. */
-    {
-        std::string note;
-        hdfury_use_save_dir(&note);
-        printf("[boot] %s\n", note.c_str());
-    }
     /* The player's settings (settings.h): those read at start go into the
      * environment unless it already says (developer runs win); the live ones
      * are set now and again whenever they change (run_windowed). */
@@ -1162,6 +1163,31 @@ int main(int argc, char** argv)
         s.apply_at_start();
         cellAudio_host_volume(s.volume / 100.0f);
         cellPad_rumble_enable(s.vibration ? 1 : 0);
+    }
+    /* The player's saves and trophies: their own folder (data_paths.h), not
+     * the working directory -- read before anything touches a save. A folder
+     * chosen in Settings since the last start gets the saves copied across. */
+    {
+        hdfury::ui::Settings& s = hdfury::ui::Settings::get();
+        /* where they were: recorded, or (a settings file from before the
+         * choice existed) the default, which is what this gives until a
+         * choice is registered */
+        const std::string before = s.save_dir_used.empty() ? hdfury_save_dir() : s.save_dir_used;
+        hdfury_choose_save_dir(s.save_dir);
+        std::string note;
+        hdfury_use_save_dir(&note, before);
+        printf("[boot] %s\n", note.c_str());
+        if (!getenv("HDFURY_SAVES") && s.save_dir_used != hdfury_save_dir()) {
+            s.save_dir_used = hdfury_save_dir();
+            s.save();
+        }
+#ifdef __ANDROID__
+        /* The chosen folder in shared storage (a content:// folder): newer
+         * saves read in from it now, before the game reads any, and the
+         * saves mirrored to it from then on. */
+        hdfury_android_saves_start(hdfury_save_dir(), s.save_dir);
+        hdfury::ui::Settings::save_dir_chosen = hdfury_android_saves_folder;
+#endif
     }
     if (display_1080()) cellVideoOut_set_resolution(1);   /* CELL_VIDEO_OUT_RESOLUTION_1080 */
     /* The audio mixer SPU task relocates DSP plugins into local store at run
