@@ -8,12 +8,16 @@
  * runtime, and the main thread goes on pumping the window's events.
  */
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 
 struct SDL_Window;
 
 namespace hdfury::ui {
+
+struct FocusList;      /* rml_host.h */
+enum class Action;     /* rml_host.h */
 
 struct LauncherInfo {
     std::string game_line;   /* e.g. "Europe · 02.51" */
@@ -22,6 +26,13 @@ struct LauncherInfo {
 };
 
 enum class LauncherChoice { Play, Quit };
+
+struct FirstRunInfo {
+    std::string data_root;   /* where to install the game data */
+    std::string save_dir;    /* shown when it is done */
+};
+
+enum class FirstRunChoice { Play, Launcher, Quit };
 
 class Shell {
 public:
@@ -36,11 +47,22 @@ public:
     /* Shows the launcher until the player chooses. */
     LauncherChoice run_launcher(const LauncherInfo& info);
 
+    /* First run (docs/MENUS.md): no game data yet. The player's disc image
+     * and the game's updates are installed into info.data_root. Play or
+     * Launcher once it is there; Quit if the player leaves first, or (with
+     * *error) when the menus cannot start. */
+    FirstRunChoice run_first_run(const FirstRunInfo& info, std::string* error);
+
     /* The menus let go of the GPU, so the runtime can use the window. */
     void release_gpu();
 
 private:
     struct Menus;
+    bool ensure_menus();   /* the menus' GPU, renderer and RmlUi; false if they cannot start */
+    /* The menus' loop: window events to nav_of()'s list and apply(), then
+     * frame() (true: done), then a frame drawn. false when the window closes. */
+    bool loop(const std::function<FocusList&()>& nav_of, const std::function<void(Action)>& apply,
+              const std::function<bool()>& frame);
     SDL_Window* window_ = nullptr;
     std::unique_ptr<Menus> menus_;
 };

@@ -29,6 +29,11 @@ struct GameData {
  * of every place looked at and what each lacked in *report. */
 bool hdfury_find_game_data(GameData* out, std::string* report);
 
+/* Where first run installs the game data (hdfury-setup's default too):
+ * $HDFURY_DATA when set, else the per-user data directory above. Empty if
+ * neither can be found. */
+std::string hdfury_install_data_root();
+
 /* The same check for one directory the user named. */
 bool hdfury_game_data_at(const std::string& root, GameData* out, std::string* missing);
 

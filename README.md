@@ -105,7 +105,12 @@ writes (with `--out data`, the repository's `data/` is one).
    `$XDG_DATA_HOME/hdfury-recomp` (default `~/.local/share/hdfury-recomp`)
    elsewhere.
 
-If none is complete it says where it looked and what each lacked. The older
+If none is complete, the game opens on **first run**: choose your disc image,
+let it download the updates (or point it at a folder of them), and it
+installs everything into `$HDFURY_DATA`, or the per-user data directory
+when that is not set, then starts. Headless (`PS3RECOMP_VK_WINDOW=0`) it
+says where it looked and what each lacked instead. The menus alone run it
+with `hdfury-menus --first-run <dir>`. The older
 form, `hdfury <EBOOT.elf> [disc root] [hdd0 root]`, still works
 (`tools/run-windows.sh` and the ARM64 driver use it).
 

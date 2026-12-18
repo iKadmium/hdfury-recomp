@@ -33,8 +33,36 @@ struct InstallReport {
     bool eboot_written = false;
 };
 
-/* Throws Error with a message meant for the user. */
+/* Throws Error with a message meant for the user. The executable is written
+ * last, and whole or not at all, so an install that stops early never
+ * leaves a data root the game takes for complete. */
 InstallReport install(const InstallOptions& opt, Progress& progress);
+
+/* A quick look at a disc image before anything is copied (first run: the
+ * image is checked as soon as it is chosen). Never throws. */
+enum class DiscProblem { None, Unreadable, NotPs3Disc, WrongGame, Encrypted };
+struct DiscCheck {
+    DiscProblem problem = DiscProblem::Unreadable;
+    std::string title_id, title, version;   /* what the disc says it is, when it says */
+    uint64_t bytes = 0;                      /* what install() copies from it */
+    std::string detail;                      /* the underlying error, for the log */
+};
+DiscCheck check_disc(const std::filesystem::path& iso);
+
+/* This game's update packages in dir (other files and other games' packages
+ * are left out), one per version, and the versions of the chain still
+ * missing. Never throws: a folder that cannot be read has none. */
+struct UpdateScan {
+    std::vector<std::filesystem::path> packages;
+    std::vector<std::string> missing;
+};
+UpdateScan scan_updates(const std::filesystem::path& dir);
+
+/* Removes what install() writes under data_root (the disc copy, the
+ * installed updates, the executable), so a stopped install leaves nothing
+ * behind. Downloaded packages, saves and the game's own HDD install
+ * (hdd0/game/BCES00664DATA) are kept. Never throws. */
+void remove_install(const std::filesystem::path& data_root);
 
 /* The game's executable alone, as the build needs it: USRDIR/EBOOT.BIN out
  * of the 02.51 update package, decrypted and checked against kEbootSha256,

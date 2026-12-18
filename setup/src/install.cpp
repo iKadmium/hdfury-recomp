@@ -2,6 +2,7 @@
 #include "hdfury/setup/install.h"
 
 #include <algorithm>
+#include <cctype>
 #include <memory>
 
 #include "hdfury/setup/iso9660.h"
@@ -104,9 +105,100 @@ InstallReport install(const InstallOptions& opt, Progress& progress)
     const std::vector<uint8_t> elf = decrypt_self(self);
     if (sha256_hex(elf) != kEbootSha256)
         throw Error("the decrypted executable is not the one this port was built from (a different version of the game?)");
-    write_file(opt.data_root / "elf" / "EBOOT.elf", elf.data(), elf.size());
+    if (progress.cancelled()) throw Error("cancelled");
+    /* whole or not at all: the game takes a data root with this file for complete */
+    const std::filesystem::path out = opt.data_root / "elf" / "EBOOT.elf", part = out.string() + ".part";
+    write_file(part, elf.data(), elf.size());
+    std::error_code ec;
+    std::filesystem::rename(part, out, ec);
+    if (ec) throw Error("cannot write " + out.string() + ": " + ec.message());
     rep.eboot_written = true;
     return rep;
+}
+
+DiscCheck check_disc(const std::filesystem::path& path)
+{
+    DiscCheck c;
+    try {
+        const auto src = open_file(path);
+        std::unique_ptr<Iso9660> iso;
+        try {
+            iso = std::make_unique<Iso9660>(*src);
+        } catch (const Error& e) {
+            c.problem = DiscProblem::NotPs3Disc;
+            c.detail = e.what();
+            return c;
+        }
+        const IsoEntry* sfo_e = iso->find("PS3_GAME/PARAM.SFO");
+        if (!sfo_e) {
+            c.problem = DiscProblem::NotPs3Disc;
+            c.detail = "no PS3_GAME/PARAM.SFO";
+            return c;
+        }
+        /* An encrypted dump keeps its file tree readable (the disc's first,
+         * plain region) but not the files themselves: PARAM.SFO is noise. */
+        std::unique_ptr<Sfo> sfo;
+        try {
+            sfo = std::make_unique<Sfo>(iso->read_all(*sfo_e));
+        } catch (const Error& e) {
+            c.problem = DiscProblem::Encrypted;
+            c.detail = e.what();
+            return c;
+        }
+        c.title_id = sfo->str("TITLE_ID").value_or("");
+        c.title = sfo->str("TITLE").value_or("");
+        c.version = sfo->str("APP_VER").value_or(sfo->str("VERSION").value_or(""));
+        if (c.title_id != kTitleId) {
+            c.problem = DiscProblem::WrongGame;
+            return c;
+        }
+        for (const IsoEntry& e : iso->entries())
+            if (!e.dir && (e.path == "PS3_DISC.SFB" || e.path.rfind("PS3_GAME/", 0) == 0)) c.bytes += e.size;
+        c.problem = DiscProblem::None;
+    } catch (const std::exception& e) {
+        c.problem = DiscProblem::Unreadable;
+        c.detail = e.what();
+    }
+    return c;
+}
+
+UpdateScan scan_updates(const std::filesystem::path& dir)
+{
+    UpdateScan s;
+    std::vector<std::pair<std::string, std::filesystem::path>> found;   /* version, path */
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::filesystem::path& p = it->path();
+        std::string ext = p.extension().string();
+        for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+        if (ext != ".pkg" || !it->is_regular_file(ec)) continue;
+        try {
+            const auto src = open_file(p);
+            const Pkg pkg(*src);
+            if (pkg.title_id() != kTitleId) continue;
+            const PkgItem* sfo_i = pkg.find("PARAM.SFO");
+            if (!sfo_i) continue;
+            const std::string v = Sfo(pkg.read_all(*sfo_i)).str("APP_VER").value_or("");
+            if (std::none_of(found.begin(), found.end(), [&](const auto& f) { return f.first == v; })) found.push_back({ v, p });
+        } catch (const std::exception&) {
+            /* not a package we can read: not one of ours */
+        }
+    }
+    for (const char* v : kUpdateChain) {
+        const auto f = std::find_if(found.begin(), found.end(), [&](const auto& x) { return x.first == v; });
+        if (f == found.end()) s.missing.push_back(v);
+        else s.packages.push_back(f->second);
+    }
+    return s;
+}
+
+void remove_install(const std::filesystem::path& data_root)
+{
+    std::error_code ec;
+    std::filesystem::remove(data_root / "elf" / "EBOOT.elf", ec);
+    std::filesystem::remove(data_root / "elf" / "EBOOT.elf.part", ec);
+    std::filesystem::remove_all(data_root / "extracted" / "disc", ec);
+    std::filesystem::remove_all(data_root / "hdd0" / "game" / kTitleId, ec);
 }
 
 void extract_eboot(const std::filesystem::path& pkg_0251, const std::filesystem::path& out_elf)

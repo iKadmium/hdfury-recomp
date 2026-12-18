@@ -249,4 +249,25 @@ Custom) and button remapping, the frame-rate choice, separate music and
 effects volumes, the game language (the game asks for it itself), Touch
 controls (Android), changing the save folder from the menu.
 
-Next: About, first run. The renderer has no gradients or images yet.
+First run (2026-12-18; `ui/src/first_run.cpp`): the game starts in it when
+no data root is complete (README, "Running"), and installs into
+`$HDFURY_DATA` or the per-user data directory. Welcome, the disc check (wrong
+game, encrypted, not a PS3 disc and unreadable each say so), the updates
+(downloaded from Sony, with each package, the speed and the time left; or a
+folder of them, which must hold all four), the install (one bar, each step
+named; Stop asks first and keeps nothing half-finished), done (where the data
+went, its size, the save folder), then Play or the launcher. The setup
+library does the work on a worker thread (`setup::check_disc`,
+`scan_updates`, `remove_install` are new for it). Beside the system's file
+picker, the welcome screen offers disc images of this game found in
+Downloads, Documents, the desktop, the home folder and next to the game:
+handhelds in a game mode may have no picker at all. Tested on Windows end to
+end (`hdfury-menus --first-run <dir>`, scripted): the result matches
+`hdfury-setup install` byte for byte. Not yet: a cancel caught mid-transfer
+or mid-install (both finish in a second or two here), the Android save
+folder on the done screen.
+
+The menu script (`HDFURY_MENUS_SCRIPT`) now runs on the clock (a step every
+half second, `wait=<s>`) and carries on from first run into the launcher.
+
+Next: About. The renderer has no gradients or images yet.

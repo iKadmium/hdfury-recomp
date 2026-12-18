@@ -889,6 +889,17 @@ extern "C" void rsx_vulkan_backend_window_changed(void);
 extern "C" void rsx_vulkan_backend_window_close(void);
 
 static std::string g_boot_eboot;
+static bool g_first_run = false;   /* no game data found: first run installs it (run_windowed) */
+
+/* A data root's paths into the environment the runtime reads (unless the
+ * environment already says). */
+static void use_game_data(const GameData& gd)
+{
+    const char* v = getenv("PS3_VFS_ROOT");
+    if (!(v && *v)) set_env("PS3_VFS_ROOT", gd.disc.c_str());
+    const char* h = getenv("PS3_HDD0_ROOT");
+    if (!(h && *h)) set_env("PS3_HDD0_ROOT", gd.hdd0.c_str());
+}
 static void boot_thread(void*)
 {
 #ifdef _WIN32
@@ -899,18 +910,45 @@ static void boot_thread(void*)
     std::exit(rc);
 }
 
-static int run_windowed(const std::string& eboot)
+static int run_windowed(std::string eboot)
 {
     hdfury::ui::Shell shell;
     std::string err;
     const char* title = getenv("PS3_TITLE");
     if (!shell.open(title && *title ? title : "WipEout HD Fury (recomp)", &err)) {
         fprintf(stderr, "[menus] no window (%s): running headless\n", err.c_str());
+        if (g_first_run) {
+            std::string report;
+            hdfury_find_game_data(nullptr, &report);
+            fprintf(stderr, "No game data found, and no window for first run. Looked in:\n%s", report.c_str());
+            return 2;
+        }
         set_env("PS3RECOMP_VK_WINDOW", "0");
         return boot_game(eboot);
     }
+    bool show_launcher = true;
+    if (g_first_run) {
+        /* First run (docs/MENUS.md): the player's disc and the updates into
+         * the data root, then on as if it had been there all along. */
+        const std::string root = hdfury_install_data_root();
+        const auto r = shell.run_first_run({root, hdfury_save_dir()}, &err);
+        if (r == hdfury::ui::FirstRunChoice::Quit) {
+            if (!err.empty()) fprintf(stderr, "[first-run] %s\n", err.c_str());
+            return err.empty() ? 0 : 1;
+        }
+        GameData gd;
+        std::string report;
+        if (!hdfury_game_data_at(root, &gd, &report)) {
+            fprintf(stderr, "[first-run] the install in %s is not complete (%s)\n", root.c_str(), report.c_str());
+            return 1;
+        }
+        printf("[boot] game data: %s (just installed)\n", gd.root.c_str());
+        eboot = gd.elf;
+        use_game_data(gd);
+        show_launcher = r == hdfury::ui::FirstRunChoice::Launcher;
+    }
     const char* l = getenv("HDFURY_LAUNCHER");
-    if (!(l && *l == '0')) {
+    if (show_launcher && !(l && *l == '0')) {
         const auto choice = shell.run_launcher({"Europe \xC2\xB7 02.51", "hdfury-recomp (development build)", hdfury_save_dir()});
         if (choice == hdfury::ui::LauncherChoice::Quit) return 0;
     }
@@ -1064,16 +1102,20 @@ int main(int argc, char** argv)
             GameData gd;
             std::string report;
             const bool ok = named_root ? hdfury_game_data_at(argv[1], &gd, &report) : hdfury_find_game_data(&gd, &report);
-            if (!ok) {
+            const char* win = getenv("PS3RECOMP_VK_WINDOW");
+            const bool windowed = !(win && *win == '0');
+            if (!ok && !named_root && windowed && !hdfury_install_data_root().empty()) {
+                /* None anywhere: first run sets it up (run_windowed). */
+                printf("[boot] no game data yet: first run\n%s", report.c_str());
+                g_first_run = true;
+            } else if (!ok) {
                 usage(argv[0], named_root ? std::string("  ") + argv[1] + ": " + report + "\n" : report);
                 return 2;
+            } else {
+                if (!named_root) printf("[boot] game data: %s\n", report.c_str());
+                eboot = gd.elf;
+                use_game_data(gd);
             }
-            if (!named_root) printf("[boot] game data: %s\n", report.c_str());
-            eboot = gd.elf;
-            const char* v = getenv("PS3_VFS_ROOT");
-            if (!(v && *v)) set_env("PS3_VFS_ROOT", gd.disc.c_str());
-            const char* h = getenv("PS3_HDD0_ROOT");
-            if (!(h && *h)) set_env("PS3_HDD0_ROOT", gd.hdd0.c_str());
         }
     }
     /* The player's saves and trophies: their own folder (data_paths.h), not
@@ -1212,7 +1254,7 @@ int main(int argc, char** argv)
 
     {
         const char* w = getenv("PS3RECOMP_VK_WINDOW");
-        if (w && *w && *w != '0') return run_windowed(eboot);
+        if (g_first_run || (w && *w && *w != '0')) return run_windowed(eboot);
     }
     return boot_game(eboot);
 }
