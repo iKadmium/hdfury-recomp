@@ -84,6 +84,24 @@ void hdfury_android_init()
         if (pthread_create(&t, nullptr, log_pump, nullptr) == 0) pthread_detach(t);
     }
 
+    /* env.txt in the external files folder: KEY=VALUE lines (# comments),
+     * the developer switches a desktop run takes from its environment. */
+    if (ext) {
+        const std::string envf = std::string(ext) + "/env.txt";
+        if (FILE* f = fopen(envf.c_str(), "r")) {
+            char line[1024];
+            while (fgets(line, sizeof line, f)) {
+                size_t n = strcspn(line, "\r\n");
+                line[n] = 0;
+                char* eq = strchr(line, '=');
+                if (line[0] == '#' || !eq || eq == line) continue;
+                *eq = 0;
+                setenv(line, eq + 1, 1);
+                printf("[android] env.txt: %s=%s\n", line, eq + 1);
+            }
+            fclose(f);
+        }
+    }
     set_default("XDG_DATA_HOME", ext);
     set_default("XDG_CONFIG_HOME", internal);
     set_default("XDG_CACHE_HOME", cache);
