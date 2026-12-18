@@ -35,6 +35,9 @@ bool VkHost::init(SDL_Window* window, std::string* error)
     if (!vk.load_instance(instance_)) return fail("Vulkan instance functions missing");
     if (!SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_))
         return fail(std::string("no window surface: ") + SDL_GetError());
+#ifdef __ANDROID__
+    native_ = SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+#endif
 
     /* A device that draws and presents to this surface; a discrete GPU first. */
     uint32_t n_dev = 0;
@@ -139,6 +142,32 @@ bool VkHost::init(SDL_Window* window, std::string* error)
  * Android also says it for every frame whose transform is not the display's
  * (a landscape game on a portrait panel), where a new swapchain would be the
  * same again: the compositor rotates the image instead. */
+/* Android takes the app's native window away whenever the app goes to the
+ * background and gives it a new one when it comes back; the surface made for
+ * the old one is dead. So the surface follows the window's native window:
+ * released when it changes, made again once there is one. False while there
+ * is nothing to draw on. Elsewhere the surface lasts as long as the window. */
+bool VkHost::follow_surface()
+{
+#ifdef __ANDROID__
+    void* now = SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+    if (now != native_ && surface_) {
+        destroy_swapchain();
+        vk.vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+        native_ = nullptr;
+    }
+    if (!now) return false;
+    if (!surface_) {
+        if (!SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) return false;
+        native_ = now;
+        swapchain_dirty_ = true;
+        std::fprintf(stderr, "[menus] new surface for the window\n");
+    }
+#endif
+    return surface_ != VK_NULL_HANDLE;
+}
+
 bool VkHost::suboptimal_needs_new()
 {
     VkSurfaceCapabilitiesKHR caps;
@@ -238,6 +267,7 @@ void VkHost::destroy_swapchain()
 VkCommandBuffer VkHost::begin_frame(const float clear[4], VkExtent2D* extent, uint32_t* slot)
 {
     if (!device) return VK_NULL_HANDLE;
+    if (!follow_surface()) return VK_NULL_HANDLE;
     if (swapchain_dirty_ || !swapchain_) {
         if (!create_swapchain() || !swapchain_) return VK_NULL_HANDLE;
     }

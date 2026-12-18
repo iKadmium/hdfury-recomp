@@ -42,6 +42,7 @@ private:
     bool create_swapchain();
     bool suboptimal_needs_new();   /* VK_SUBOPTIMAL_KHR for a real change, not a rotation */
     void destroy_swapchain();
+    bool follow_surface();   /* Android: a surface for the window's current native window */
 
     SDL_Window* window_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -59,6 +60,7 @@ private:
     VkFence done_[kFrames]{};
     uint32_t frame_ = 0, image_ = 0;
     bool swapchain_dirty_ = false;
+    void* native_ = nullptr;   /* Android: the native window surface_ was made for */
     std::string capture_path_;
 };
 

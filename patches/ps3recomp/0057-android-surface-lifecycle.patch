@@ -1,0 +1,108 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -1951,9 +1951,14 @@
+            SDL_GetCurrentVideoDriver(), n, s_vk_adopted ? ", the port's window" : "");
+ }
+ 
++static void* s_vk_native;   /* the native window the surface was made for (Android; local patch) */
+ static int vk_create_window_surface(void)
+ {
+-    return SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, NULL, &s_vk.surface) ? 0 : -1;
++    if (!SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, NULL, &s_vk.surface)) return -1;
++#ifdef __ANDROID__
++    s_vk_native = SDL_GetPointerProperty(SDL_GetWindowProperties(s_vk.window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
++#endif
++    return 0;
+ }
+ 
+ static void vk_window_drawable_size(int* w, int* h)
+@@ -1970,6 +1975,20 @@
+ 
+ void rsx_vulkan_backend_adopt_window(void* sdl_window) { s_vk_adopted = (SDL_Window*)sdl_window; }
+ void rsx_vulkan_backend_window_changed(void) { s_vk_resized = 1; }
++
++/* The window's surface can go away and come back (local patch). On Android
++ * the app's window loses its native window whenever the app goes to the
++ * background, and gets a new one when it returns; the Vulkan surface made for
++ * the old one is dead. rsx_vulkan_backend_surface_lost() (any thread) says
++ * so; the presenting thread then releases the swapchain and the surface and
++ * shows nothing until the window has a native window again, makes a surface
++ * for that one and a swapchain on it (vk_window_hidden). */
++static volatile int s_vk_surface_lost_req;
++void rsx_vulkan_backend_surface_lost(void)
++{
++    __atomic_store_n(&s_vk_surface_lost_req, 1, __ATOMIC_RELEASE);
++    s_vk_resized = 1;   /* so the present paths look (vk_window_hidden) */
++}
+ void rsx_vulkan_backend_window_close(void) { s_vk.window_closed = 1; }
+ 
+ /* 0 on success, 1 when the window has no drawable area right now (the old swapchain is kept), -1 on failure. */
+@@ -2087,10 +2106,43 @@
+ /* The window changed size (or fullscreen state) since the swapchain was made: it is recreated before the next acquire.
+  * Also set while the window is minimized, when there is no drawable area to make one for. (Defined with the window code above.) */
+ 
++static void vk_surface_release(void)
++{
++    vk_device_idle();
++    if (s_vk.swapchain) pvkDestroySwapchainKHR(s_vk.device, s_vk.swapchain, NULL);
++    if (s_vk.surface) pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
++    s_vk.swapchain = VK_NULL_HANDLE;
++    s_vk.surface = VK_NULL_HANDLE;
++    s_vk.sc_count = 0;
++    s_vk_resized = 1;   /* the present paths keep looking for a new one */
++}
++
++/* The surface follows the window's native window (see rsx_vulkan_backend_surface_lost).
++ * 1 while there is none to draw on. */
++static int vk_surface_follow(void)
++{
++    if (__atomic_exchange_n(&s_vk_surface_lost_req, 0, __ATOMIC_ACQ_REL) && s_vk.surface) {
++        VK_LOG("window: surface lost, presenting stops until the window is back\n");
++        vk_surface_release();
++        s_vk_native = NULL;
++    }
++#ifdef __ANDROID__
++    void* now = SDL_GetPointerProperty(SDL_GetWindowProperties(s_vk.window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
++    if (now != s_vk_native && s_vk.surface) { vk_surface_release(); s_vk_native = NULL; }
++    if (!now) return 1;
++    if (!s_vk.surface) {
++        if (vk_create_window_surface() != 0) return 1;   /* tried again next frame */
++        VK_LOG("window: new surface for the window\n");
++    }
++#endif
++    return !s_vk.surface;
++}
++
+ /* Minimized, or no drawable area: nothing can be presented, and a swapchain cannot be created for it. */
+ static int vk_window_hidden(void)
+ {
+     int w = 0, h = 0;
++    if (vk_surface_follow()) return 1;
+     if (vk_window_minimized()) return 1;
+     vk_window_drawable_size(&w, &h);
+     return w <= 0 || h <= 0;
+@@ -2113,6 +2165,10 @@
+     vk_device_idle();
+     const int r = vk_create_swapchain();
+     s_vk_resized = r > 0;     /* the surface is 0x0 before SDL reports the window minimized */
++#ifdef __ANDROID__
++    /* The native window went before the app heard: wait for the next one. */
++    if (r < 0) { vk_surface_release(); s_vk_native = NULL; s_vk_resized = 1; return; }
++#endif
+     if (r < 0) vk_window_drop("the swapchain could not be recreated");
+ }
+ 
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -81,6 +81,9 @@
+  * (rsx_vulkan_backend_window_close). */
+ void rsx_vulkan_backend_adopt_window(void* sdl_window);
+ void rsx_vulkan_backend_window_changed(void);
++/* The window's surface is gone (Android: the app went to the background);
++ * presenting stops until the window has a native window again (local patch). */
++void rsx_vulkan_backend_surface_lost(void);
+ void rsx_vulkan_backend_window_close(void);
+ 
+ /* Read the frame back to host memory (and to PS3RECOMP_VK_DUMP if set), and
