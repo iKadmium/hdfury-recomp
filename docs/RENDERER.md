@@ -603,3 +603,61 @@ walker rebuilds for the same draw, before any draw relies on it.
   with the light-probe switches (`HDFURY_PROBES_GPU=0`,
   `HDFURY_LIGHT_PROBES=0`). The start straight the drive scripts reach does
   not show it; it needs the reported track.
+
+## The game's files: materials, models, textures (2026-12-18)
+
+Worked out for the shader catalogue (docs/PLAN.md): every shader the game
+can use, found in its files rather than recorded by playing. Readers in
+`tools/gamefiles/`. All big-endian; "offset" is from the file's start.
+
+**Archives.** USRDIR/data00..06.psarc (PSARC as PSDevWiki describes it):
+~11.7k files. 1,632 `.rcsmaterial`, 643 `.rcsmodel`, 742 `.vex`, 7,333
+`.gtf`; no separate shader files.
+
+**`.rcsmaterial`: a material's technique list, as the game uses it in
+memory, with offsets for pointers** (the layout native_resolve.cpp reads at
+`material+0xC`). Checked on all 1,590 the disc holds; none fails.
+- +0 technique count, +4 the techniques (64 bytes each).
+- A technique T: +0/+4 the pass key words (the pass selects the technique
+  whose two words sum as its own do), +8 vertex bindings, +0xC fragment
+  bindings, +0x10 the effect E, +0x14 the fragment program F, +0x20 the
+  effect id (8 bytes), +0x28 the bindings (two u16 each, as the binder
+  reads them).
+- The effect E starts `SHO` + a version byte: u16 +0xA its vertex inputs,
+  their (attribute, slot) pairs at E + u16(+0x10), the vertex program
+  record V at E + u16(+0x16): instruction count and start slot (u16 +0,
+  +2), input and output masks (+4, +8), the code at V + u16(+0x12).
+- F: its header H = F + u16(+0x16): size (+0), the texture-coordinate masks
+  (u16 +4, +6), the shader control word (+8), the code at H + u32(+0x10).
+- The whole disc: 74,876 techniques, 3,570 distinct vertex programs and
+  7,854 distinct fragment programs (byte for byte: the game patches each
+  material's constants into its fragment programs, so structurally far
+  fewer), 17,942 pairs, 418 pass keys. The common pass keys are in nearly
+  every material: one technique per pass a material can be drawn in.
+
+**`.rcsmodel`: a model, its material instances the runtime material
+objects** (what render_state() and the binder read). Checked on all 623.
+- A relocation table (its offset at +4): the offsets the loader turns into
+  pointers.
+- +0x2C the material instance count, +0x30 their list.
+- A material instance M: +4 the path of its `.rcsmaterial` (the loader puts
+  that file's technique list at M+0xC), +0x10 the flag word (blend, alpha
+  test, depth test and write, colour writes), +0x14/+0x16 the blend factors,
+  +0x18 the alpha function, +0x1C its reference (a float), +0x30/+0x34 its
+  parameters: 32 bytes each, a name hash (+0) matching one in the
+  material's file, +4 flags (bit 0: the sampler word applies), +0xC the
+  sampler word, +0x18 a texture's `.gtf` path or the constants, +0x1C their
+  count (or, loaded, the texture object).
+- The whole disc: 15,682 instances, using 1,565 of the materials and 4,632
+  textures; only 54 distinct render states.
+
+**`.gtf`: textures.** The documented GTF header: version, size, texture
+count, then per texture its attributes and the GPU's texture descriptor
+(format, mipmaps, dimension, cube, remap, width, height, depth, pitch).
+7,149 on the disc: DXT1/3/5 nearly all, a few A8R8G8B8 (some linear) and
+B8; all 2D, 23 cubes.
+
+**Still to map for the catalogue:** which passes draw each model's
+materials, and each pass's targets (format, samples, depth): the pass keys
+are set by the render command streams (ops 0x11/0x12) and the game's pass
+code.

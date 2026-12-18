@@ -86,6 +86,7 @@ git fetch -q --tags origin
 git checkout -q --detach "$sha"
 git submodule sync -q --recursive
 git submodule update -q --init --recursive --force   # clean submodules: configure re-applies our patches
+git submodule foreach -q --recursive 'git clean -fdq'   # and no files an earlier release's patches added
 # A submodule checked out with CRLF before (an earlier release here): again, with LF.
 git submodule foreach -q --recursive '
     git config core.autocrlf false

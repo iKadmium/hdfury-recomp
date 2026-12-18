@@ -45,6 +45,7 @@
 #include "ps3emu/guest_host_thread.h"
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 #include "data_paths.h"       /* where the game's files are */
+#include "shader_prep.h"      /* preparing the shaders ahead of time */
 #include "hdfury/ui/shell.h"   /* the window and the menus */
 #include "hdfury/ui/game_menu.h"   /* the menu over the game */
 #include "hdfury/ui/settings.h"    /* the player's settings */
@@ -1237,6 +1238,29 @@ int main(int argc, char** argv)
             const std::filesystem::path f = std::filesystem::path(d).parent_path() / "pipeline-cache.bin";
             set_env("PS3RECOMP_PIPELINE_CACHE", f.string().c_str());
         }
+    }
+    /* The player's pipeline list (shader_prep.h): every pipeline built,
+     * recorded beside the cache, so preparing the shaders can build them
+     * again ahead of time (after a driver update, say).
+     * PS3RECOMP_PIPELINE_LIST overrides it, and an empty value turns it off. */
+    if (!getenv("PS3RECOMP_PIPELINE_LIST")) {
+        if (const char* c = getenv("PS3RECOMP_PIPELINE_CACHE"); c && *c) {
+            const std::filesystem::path f = std::filesystem::path(c).parent_path() / "pipelines.hdpl";
+            set_env("PS3RECOMP_PIPELINE_LIST", f.string().c_str());
+        }
+    }
+    /* HDFURY_PREPARE_SHADERS=1: prepare the shaders, report, and stop
+     * (the launcher and first run do it with a screen). */
+    if (const char* e = getenv("HDFURY_PREPARE_SHADERS"); e && *e == '1') {
+        ShaderPrepProgress p;
+        unsigned built = 0;
+        printf("[shaders] preparing %u pipelines\n", hdfury_shader_prep_count());
+        const Uint64 t0 = SDL_GetTicks();
+        const bool ok = hdfury_shader_prep_run(&p, &built);
+        printf("[shaders] %s: %u of %u pipelines built in %.1f s\n", ok ? "done" : "no Vulkan device",
+               built, p.total.load(), (SDL_GetTicks() - t0) / 1000.0);
+        fflush(stdout);
+        return ok ? 0 : 1;
     }
     /* Open a window. The Vulkan backend renders offscreen and only blits to a
      * swapchain when this is set (PS3RECOMP_VK_WINDOW=0 for headless runs). */

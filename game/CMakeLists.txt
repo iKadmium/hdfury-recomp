@@ -317,6 +317,7 @@ set(HDFURY_SOURCES
     jm_native.cpp
     edge_submit.cpp
     data_paths.cpp
+    shader_prep.cpp
     light_probes.cpp
     live_rcs.cpp
     autosave_probe.cpp
