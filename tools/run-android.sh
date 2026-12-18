@@ -76,7 +76,13 @@ if [ "${1:-}" = "--data" ]; then
     adb push "$DATA/elf/EBOOT.elf" "$DST/elf/EBOOT.elf"
     adb push "$DATA/extracted/disc" "$DST/extracted/"
     adb push "$DATA/hdd0/game/BCES00664" "$DST/hdd0/game/"
+    # adb's files belong to its own user, which the app is not: open them up.
+    adb shell chmod -R a+rwX "$DST"
 fi
+# A sleeping or locked device gives the game no window: wake it (a swipe-only
+# lock screen is dismissed; a PIN still needs you).
+adb shell input keyevent KEYCODE_WAKEUP
+adb shell wm dismiss-keyguard
 
 adb shell am force-stop "$PKG"
 adb logcat -c
