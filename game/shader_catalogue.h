@@ -33,6 +33,8 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                              std::vector<uint8_t>* list, ShaderCatalogueStats* stats, bool live);
 
 /* What the game loads: from now on, every model it reads out of the
- * archives (each once). _loaded_models: those read since the last call. */
-bool hdfury_catalogue_watch(const std::string& usrdir);
+ * archives (each once). hook: called with each, on the thread reading it,
+ * before the read returns (it may hold the game there). _loaded_models:
+ * those read since the last call. */
+bool hdfury_catalogue_watch(const std::string& usrdir, std::function<void(const std::string&)> hook = {});
 std::vector<std::string> hdfury_catalogue_loaded_models();

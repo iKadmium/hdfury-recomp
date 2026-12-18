@@ -2935,3 +2935,7 @@ extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipel
     t_nvk = &g_nvk_live;
     return list;
 }
+
+/* World draws the native renderer has made so far (shader_race.cpp: has a
+ * race started drawing). */
+extern "C" unsigned long long hdfury_native_world_draws(void) { return g_world_draws; }

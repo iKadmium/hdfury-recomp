@@ -242,3 +242,18 @@ body.touch .btn.on { background-color: #223042; color: #e9eef5; }
 .fact .k { width: 150dp; color: #a3b0c2; }
 .fact .v { flex: 1 1 auto; }
 body.modal .scrim { display: flex; align-items: center; justify-content: center; }
+
+/* Building shaders (shaders.rml): a card in the corner over the game, which
+ * stays visible around it. */
+body.notice { background-color: transparent; justify-content: flex-end; align-items: flex-end; }
+.notice-card {
+    width: 380dp;
+    margin: 0 44dp 44dp 0;
+    padding: 18dp 22dp 22dp 22dp;
+    border-radius: 12dp;
+    border-width: 1dp;
+    border-color: #223042;
+    background-color: #131b26ee;
+}
+.notice-title { font-family: "Chakra Petch"; font-weight: 600; font-size: 26dp; line-height: 1.1; }
+.notice-count { color: #a3b0c2; font-size: 20dp; margin: 6dp 0 12dp 0; }

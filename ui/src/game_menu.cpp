@@ -4,7 +4,9 @@
 #include <RmlUi/Core.h>
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <atomic>
+#include <string>
 #include <cstdio>
 #include <deque>
 #include <mutex>
@@ -44,6 +46,10 @@ struct State {
 
     Rml::Context* ctx = nullptr;
     Rml::ElementDocument* doc = nullptr;
+    Rml::ElementDocument* notice = nullptr;   /* building shaders */
+    std::atomic<unsigned> prog_done{0}, prog_total{0};
+    bool notice_shown = false;
+    unsigned notice_drawn = ~0u;
     FocusList nav;
     InputMapper mapper;
     SettingsScreen settings;
@@ -126,6 +132,8 @@ bool start_gpu(State& s, const rsx_vk_overlay_frame& f)
         std::fprintf(stderr, "[menus] in-game menu: the pause document did not load\n");
         return false;
     }
+    s.notice = s.ctx->LoadDocument("screens/shaders.rml");
+    if (!s.notice) std::fprintf(stderr, "[menus] in-game menu: the shaders notice did not load\n");
     return true;
 }
 
@@ -318,11 +326,15 @@ int draw(const rsx_vk_overlay_frame* fp)
     std::lock_guard<std::mutex> lock(s.mu);
     s.frame++;
     if (s.shot_buf && s.frame - s.shot_frame >= kSlots) shot_write(s);
-    if (!s.open.load()) {
+    const bool menu = s.open.load();
+    const unsigned total = s.prog_total.load(), done = s.prog_done.load();
+    const bool building = total != 0;
+    if (!menu) {
         if (s.settings.is_open()) s.settings.close();
         if (s.shown) { s.nav.detach(); s.doc->Hide(); s.shown = false; }
-        return 0;
     }
+    if (!building && s.notice_shown) { s.notice->Hide(); s.notice_shown = false; }
+    if (!menu && !building) return 0;
     if (s.failed) return 0;
     if (!s.up) {
         if (!start_gpu(s, f)) { s.failed = true; return 0; }
@@ -336,12 +348,22 @@ int draw(const rsx_vk_overlay_frame* fp)
 
     s.ctx->SetDimensions({(int)f.extent.width, (int)f.extent.height});
     s.ctx->SetDensityIndependentPixelRatio((float)f.extent.height / 720.0f);
-    if (!s.shown) {
+    if (menu && !s.shown) {
         s.doc->Show();
         s.nav.attach(s.doc);
         s.shown = true;
     }
-    apply_input(s);
+    if (building && s.notice) {
+        if (!s.notice_shown) { s.notice->Show(); s.notice_shown = true; s.notice_drawn = ~0u; }
+        if (done != s.notice_drawn) {
+            s.notice_drawn = done;
+            if (Rml::Element* c = s.notice->GetElementById("count"))
+                c->SetInnerRML(std::to_string(std::min(done, total)) + " of " + std::to_string(total));
+            if (Rml::Element* fill = s.notice->GetElementById("fill"))
+                fill->SetProperty("width", std::to_string(total ? 100.0 * std::min(done, total) / total : 0.0) + "%");
+        }
+    }
+    if (menu) apply_input(s);
     s.ctx->Update();
 
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -377,6 +399,13 @@ void GameMenu::open()
 }
 
 void GameMenu::close() { S().open = false; }
+
+void GameMenu::set_progress(unsigned done, unsigned total)
+{
+    State& s = S();
+    s.prog_done = done;
+    s.prog_total = total;
+}
 bool GameMenu::is_open() const { return S().open.load(); }
 
 void GameMenu::input(const SDL_Event& e)

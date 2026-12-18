@@ -924,7 +924,13 @@ static void boot_thread(void*)
 #endif
     /* what the game loads: its pipelines are built as it loads them */
     if (const char* root = getenv("PS3_VFS_ROOT"); root && *root)
-        hdfury_race_shaders_start(std::string(root) + "/PS3_GAME/USRDIR");
+        hdfury_race_shaders_start(std::string(root) + "/PS3_GAME/USRDIR", [](unsigned done, unsigned total) {
+            hdfury::ui::GameMenu::get().set_progress(done, total);   /* "Building shaders, x of n" over the game */
+            /* HDFURY_NOTICE_SHOT=<file> (developer aid): one frame with it on, a third of the way */
+            static std::atomic<bool> shot{false};
+            if (const char* e = getenv("HDFURY_NOTICE_SHOT"); e && *e && total > 300 && done * 3 > total && !shot.exchange(true))
+                hdfury::ui::GameMenu::get().save_next_frame(e);
+        });
     const int rc = boot_game(g_boot_eboot);
     fflush(stdout);
     std::exit(rc);

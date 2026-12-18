@@ -621,11 +621,13 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
 /* ---- what the game loads ---------------------------------------------------
  * The game reads its files out of the archives itself; the file layer tells
  * us each read (patch 0064), and a read's offset says which file it is in. */
+extern "C" unsigned long long hdfury_native_world_draws(void);
 extern "C" void ppu_fs_set_read_observer(void (*fn)(const char* path, uint64_t offset, uint64_t bytes));
 namespace {
 std::mutex g_watch_mu;
 Archives* g_watch_ar;
 std::vector<std::string> g_watch_models;
+std::function<void(const std::string&)> g_watch_hook;
 std::unordered_set<std::string> g_watch_seen;
 void on_read(const char* path, uint64_t offset, uint64_t bytes)
 {
@@ -636,18 +638,22 @@ void on_read(const char* path, uint64_t offset, uint64_t bytes)
     const char* d = path + n - 12;   /* "dataNN.psarc" */
     if (strncmp(d, "data", 4) != 0 || !isdigit((unsigned char)d[4]) || !isdigit((unsigned char)d[5])) return;
     (void)p;
-    std::lock_guard<std::mutex> lk(g_watch_mu);
+    std::unique_lock<std::mutex> lk(g_watch_mu);
     if (!g_watch_ar) return;
     const std::string* f = g_watch_ar->file_at((d[4] - '0') * 10 + (d[5] - '0'), offset);
     if (!f || f->size() < 9 || f->compare(f->size() - 9, 9, ".rcsmodel") != 0) return;
     if (!g_watch_seen.insert(*f).second) return;
     g_watch_models.push_back(*f);
+    const std::string model = *f;
+    auto hook = g_watch_hook;
     static const bool log = [] { const char* e = std::getenv("HDFURY_MODEL_LOG"); return e && *e == '1'; }();
-    if (log) fprintf(stderr, "[shaders] the game loads %s\n", f->c_str());
+    lk.unlock();
+    if (log) fprintf(stderr, "[shaders] the game loads %s (world draws so far %llu)\n", model.c_str(), hdfury_native_world_draws());
+    if (hook) hook(model);   /* on the reading thread: it may hold the read (shader_race.cpp) */
 }
 }  // namespace
 
-bool hdfury_catalogue_watch(const std::string& usrdir)
+bool hdfury_catalogue_watch(const std::string& usrdir, std::function<void(const std::string&)> hook)
 {
     auto ar = std::make_unique<Archives>();
     if (!ar->open(usrdir)) return false;
@@ -655,6 +661,7 @@ bool hdfury_catalogue_watch(const std::string& usrdir)
         std::lock_guard<std::mutex> lk(g_watch_mu);
         delete g_watch_ar;
         g_watch_ar = ar.release();
+        g_watch_hook = std::move(hook);
     }
     ppu_fs_set_read_observer(on_read);
     return true;
