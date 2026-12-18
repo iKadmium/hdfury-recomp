@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -77,12 +78,38 @@ Resolved g_res[kRing];
 std::atomic<uint32_t> g_next{1};
 thread_local uint32_t t_current;   /* the draw being submitted on this thread */
 thread_local bool t_vp_loaded;
+uint64_t clk_ms_pd() { return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 /* HDFURY_TEXOBJ_DUMP=<file> (diagnostic): each texture object a material
  * binds, once: its .gtf path (the binding's +0x18 still points at it), the
  * binding's flags (+4) and sampler word (+0xC), and the object's 11 words
  * as they are -- for working out how the game builds them from the GTF
  * header (the shader catalogue, docs/RENDERER.md). */
+/* HDFURY_PASS_DUMP=<file> (diagnostic): each distinct (pass key words
+ * Rc+0xD0/+0xD4, render context flags Rc+4 less its dirty bits, the selected
+ * technique's key words, the technique's index of how many), with a count,
+ * written every 5 s -- for the shader catalogue's pass table. */
+void pass_dump(uint32_t Rc, uint32_t mat, uint32_t T, uint32_t tech)
+{
+    static FILE* f = [] { const char* e = getenv("HDFURY_PASS_DUMP"); return e && *e ? fopen(e, "w") : nullptr; }();
+    if (!f) return;
+    struct K { uint32_t d0, d4, c, t0, t4, n; bool operator<(const K& o) const {
+        return std::tie(d0, d4, c, t0, t4, n) < std::tie(o.d0, o.d4, o.c, o.t0, o.t4, o.n); } };
+    static std::mutex m;
+    static std::map<K, uint64_t> seen;
+    static uint64_t next = 0;
+    const K k{ rd32(Rc + 0xD0), rd32(Rc + 0xD4), rd32(Rc + 4) & ~0x1F0000u, rd32(T), rd32(T + 4), rd32(rd32(mat + 0xC)) };
+    std::lock_guard<std::mutex> l(m);
+    seen[k]++;
+    const uint64_t now = clk_ms_pd();
+    if (now < next) return;
+    next = now + 5000;
+    std::rewind(f);
+    for (const auto& [x, n] : seen)
+        fprintf(f, "%08x\t%08x\t%08x\t%08x\t%08x\t%u\t%llu\n", x.d0, x.d4, x.c, x.t0, x.t4, x.n, (unsigned long long)n);
+    fflush(f);
+}
+
 void texobj_dump(uint32_t entry, uint32_t obj)
 {
     static FILE* f = [] { const char* e = getenv("HDFURY_TEXOBJ_DUMP"); return e && *e ? fopen(e, "w") : nullptr; }();
@@ -727,6 +754,8 @@ extern "C" uint32_t hdfury_resolve_stream_mark(int end)
 /* ---- native_render.cpp (the walker's thread) ----------------------------------- */
 /* The draw being recorded on this thread: its record keeps it. */
 extern "C" uint32_t hdfury_resolve_current(void) { return t_current; }
+/* The technique a resolved draw selected (its guest address), or 0. */
+extern "C" uint32_t hdfury_resolve_technique(uint32_t id) { return id ? g_res[id % kRing].technique : 0; }
 /* At a draw: id is what its record kept (0: no record). */
 extern "C" void hdfury_resolve_check(uint32_t id)
 {
@@ -876,6 +905,7 @@ bool material_call(uint32_t Rc, uint32_t toc, Dry* dry)
     const uint32_t F = rd32(T + 0x14), E = rd32(T + 0x10);
     if (!ok_ea(E, 0x18) || !ok_ea(F, 0x18)) return false;
     const uint32_t H = F + rd16(F + 0x16);
+    pass_dump(Rc, mat, T, tech);
     if (!ok_ea(toc - 0x38EC, 4) || !ok_ea(rd32(toc - 0x38EC), 4)) return false;
     const uint32_t local = rd32(rd32(toc - 0x38EC));   /* the local memory base the program offset is from */
     const uint32_t list = rd32(T + 0x28), nv = rd32(T + 8), nf = rd32(T + 0xC);

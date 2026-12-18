@@ -901,6 +901,31 @@ std::map<uint64_t, int> g_mat_engine_keys;
 
 /* The draw's material variant (its native pipeline, built on first use), or
  * nullptr. In materials mode, also the texture and mesh coverage counts. */
+/* HDFURY_PASS_TARGETS=<file> (diagnostic): for each new world variant, the
+ * technique's family and pass words and the pass's targets (colour format,
+ * targets, antialiasing grid, depth format), counted -- the shader
+ * catalogue's pass table (docs/RENDERER.md). Written every 5 s. */
+extern "C" uint32_t hdfury_resolve_technique(uint32_t id);
+void pass_targets_dump(const Record& r, const rsx_dsp_surface& sf, const rsx_engine_translation& t)
+{
+    static FILE* f = [] { const char* e = getenv("HDFURY_PASS_TARGETS"); return e && *e ? fopen(e, "w") : nullptr; }();
+    if (!f) return;
+    const uint32_t T = hdfury_resolve_technique(r.res);
+    const uint32_t fam = T ? rd32(T) : 0, pass = T ? rd32(T + 4) : 0;
+    char key[160];
+    snprintf(key, sizeof key, "%08x\t%08x\t%u\t%u\t%u\t%ux%u\t%u\t%u\t%u", fam, pass, sf.color_format, sf.color_target,
+             (unsigned)t.rt_count, sf.aa_sx, sf.aa_sy, sf.depth_format, (unsigned)t.rt_fmt, (unsigned)t.layout.mask);
+    static std::map<std::string, uint64_t> seen;
+    static uint64_t next = 0;
+    seen[key]++;
+    const uint64_t now = clk_ns() / 1000000;
+    if (now < next) return;
+    next = now + 5000;
+    std::rewind(f);
+    for (const auto& [k, n] : seen) fprintf(f, "%s\t%llu\n", k.c_str(), (unsigned long long)n);
+    fflush(f);
+}
+
 const Variant* material(const rsx_engine_native_draw* d, const Record& r)
 {
     const rsx_dsp_surface& sf = *d->sf;
@@ -934,6 +959,7 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
       g_c_tr.add(clk_ns() - t0);
       if (tr != 0) { g_mat_fail_tr++; return nullptr; } }
     g_mat_engine_keys[t.key]++;
+    pass_targets_dump(r, sf, t);
     Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey };
     if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;

@@ -683,3 +683,23 @@ tabled for the catalogue):
   (format 0xA4, pitch 0x400) of the game's;
 - textures bound per draw through the palette (binding top bits 11): the
   game's render targets (reflection and environment maps and the like).
+
+**Pass keys** (the technique key words; `tools/gamefiles/passnames.py`).
+Each word is CRC-32 of a name, without the final inversion. The game keeps
+the parts in one table (around 0x617438). The first word is the family,
+the kind of geometry: `Static`, `StaticUncompressed`, `StaticQuake`,
+`RigidBody` (the ships); the render context's Rc+0xD4. The second is the
+pass, Rc+0xD0: the standalone `ZAlphaOnly`, `AmbientShadow`,
+`SunOcclusionLightmap`, `SunOcclusionVertex`, or a lighting configuration
+`[ShadowToAlpha|HalfBright][ZoneMode|ZoneTrans][Ambient|IBL|IleLightmap|
+IleVertex][Sun][ShadowMap][Spot0-3][SVC0|SVC1]`. All 143 pass words on the
+disc are named.
+
+The passes' targets (`HDFURY_PASS_TARGETS=<file>`, a race at 1080p, joined
+with the names): the lit (`HalfBright...`) and `ShadowToAlpha...` passes
+draw into one A8R8G8B8 target (colour format 8) with a Z24S8 depth (format
+2), no antialiasing grid; the `SunOcclusion...` passes into one 8-bit target
+(format 9) with the same depth. Render context flags (Rc+4, less its dirty
+bits): 0x3870 for the sun occlusion passes, 0x38F8 for the rest
+(`HDFURY_PASS_DUMP=<file>`). `ZAlphaOnly` and `AmbientShadow` were not drawn
+natively in that race.
