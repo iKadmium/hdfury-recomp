@@ -31,6 +31,14 @@ std::unique_ptr<Source> open_file(const std::filesystem::path& path);
 #ifndef _WIN32
 /* A descriptor the caller owns (Android's file picker); not closed here. */
 std::unique_ptr<Source> open_fd(int fd);
+
+/* What open_file cannot open by path: on Android, the content:// address the
+ * system's file picker returns, which only Android's content resolver opens.
+ * The front end, which can reach it (through SDL), registers this; it returns
+ * a descriptor for the library to own, or -1. Without one, such a path fails
+ * like any file that cannot be opened. */
+using UriOpener = int (*)(const std::string& uri);
+void set_uri_opener(UriOpener opener);
 #endif
 
 /* What a long operation reports, and how it is stopped. A front end

@@ -52,12 +52,16 @@ private:
 #ifndef _WIN32
 class FdSource final : public Source {
 public:
-    explicit FdSource(int fd) : fd_(fd)
+    FdSource(int fd, bool owned) : fd_(fd), owned_(owned)
     {
         struct stat st {};
-        if (fstat(fd, &st) != 0) throw Error("cannot size the file");
+        if (fstat(fd, &st) != 0) {
+            if (owned_) close(fd_);
+            throw Error("cannot size the file");
+        }
         size_ = (uint64_t)st.st_size;
     }
+    ~FdSource() override { if (owned_) close(fd_); }
     uint64_t size() const override { return size_; }
     void read(uint64_t off, void* dst, size_t n) const override
     {
@@ -72,15 +76,30 @@ public:
 
 private:
     int fd_;
+    bool owned_;
     uint64_t size_ = 0;
 };
+
+UriOpener g_uri_opener = nullptr;
 #endif
 
 }  // namespace
 
-std::unique_ptr<Source> open_file(const std::filesystem::path& path) { return std::make_unique<FileSource>(path); }
+std::unique_ptr<Source> open_file(const std::filesystem::path& path)
+{
 #ifndef _WIN32
-std::unique_ptr<Source> open_fd(int fd) { return std::make_unique<FdSource>(fd); }
+    const std::string s = path.string();
+    if (g_uri_opener && s.rfind("content://", 0) == 0) {
+        const int fd = g_uri_opener(s);
+        if (fd < 0) throw Error("cannot open " + s);
+        return std::make_unique<FdSource>(fd, true);
+    }
+#endif
+    return std::make_unique<FileSource>(path);
+}
+#ifndef _WIN32
+std::unique_ptr<Source> open_fd(int fd) { return std::make_unique<FdSource>(fd, false); }
+void set_uri_opener(UriOpener opener) { g_uri_opener = opener; }
 #endif
 
 Progress& quiet()
