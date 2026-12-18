@@ -1,0 +1,196 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -103,6 +103,7 @@
+     X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkResetDescriptorPool) \
+     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
++    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) \
+     X(vkCreateSampler) X(vkDestroySampler) \
+     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) \
+@@ -170,6 +171,10 @@
+     VkInstance       instance;
+     VkPhysicalDevice phys;
+     VkDevice         device;
++    VkPipelineCache  pipe_cache;      /* every pipeline built (local patch) */
++    unsigned         pipe_cache_new;  /* pipelines built since it was saved */
++    size_t           pipe_cache_size; /* its size in the file (or as read) */
++    char             pipe_cache_path[1024];
+     VkQueue          queue;
+     u32              queue_family;
+     VkPhysicalDeviceMemoryProperties memprops;
+@@ -728,12 +733,115 @@
+     return 0;
+ }
+ 
++/* The pipeline cache (local patch): every pipeline is built through it, and
++ * it is kept on disk ($PS3RECOMP_PIPELINE_CACHE, a file; unset or empty: in
++ * memory only), so a pipeline the driver has built before costs it next to
++ * nothing the next time -- on drivers that keep no cache of their own
++ * (Qualcomm's on Android) the difference between a stutter on every first
++ * use, every run, and none after the first. A file this device and driver
++ * did not write (its header says) is not handed to the driver. */
++typedef struct {
++    uint32_t size, version, vendor, device;
++    uint8_t  uuid[VK_UUID_SIZE];
++} vk_pipe_cache_header;
++
++static void vk_pipe_cache_open(void)
++{
++    const char* path = getenv("PS3RECOMP_PIPELINE_CACHE");
++    s_vk.pipe_cache_path[0] = 0;
++    if (path && *path) snprintf(s_vk.pipe_cache_path, sizeof s_vk.pipe_cache_path, "%s", path);
++    void* data = NULL;
++    size_t n = 0;
++    if (s_vk.pipe_cache_path[0]) {
++        FILE* f = fopen(s_vk.pipe_cache_path, "rb");
++        if (f) {
++            fseek(f, 0, SEEK_END);
++            const long len = ftell(f);
++            fseek(f, 0, SEEK_SET);
++            if (len > (long)sizeof(vk_pipe_cache_header) && (data = malloc((size_t)len)) != NULL)
++                n = fread(data, 1, (size_t)len, f) == (size_t)len ? (size_t)len : 0;
++            fclose(f);
++        }
++        if (n) {
++            VkPhysicalDeviceProperties p;
++            pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
++            vk_pipe_cache_header h;
++            memcpy(&h, data, sizeof h);
++            if (h.size < sizeof h || h.version != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || h.vendor != p.vendorID ||
++                h.device != p.deviceID || memcmp(h.uuid, p.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
++                VK_LOG("pipeline cache: %s is another device's or driver's: starting afresh\n", s_vk.pipe_cache_path);
++                n = 0;
++            }
++        }
++    }
++    const VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++                                           .initialDataSize = n, .pInitialData = n ? data : NULL };
++    if (pvkCreatePipelineCache(s_vk.device, &ci, NULL, &s_vk.pipe_cache) != VK_SUCCESS) {
++        const VkPipelineCacheCreateInfo empty = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++        if (pvkCreatePipelineCache(s_vk.device, &empty, NULL, &s_vk.pipe_cache) != VK_SUCCESS) s_vk.pipe_cache = VK_NULL_HANDLE;
++        n = 0;
++    }
++    free(data);
++    s_vk.pipe_cache_new = 0;
++    s_vk.pipe_cache_size = n;
++    if (s_vk.pipe_cache_path[0])
++        VK_LOG("pipeline cache: %s (%zu bytes read)\n", s_vk.pipe_cache_path, n);
++}
++
++/* Any thread: a pipeline built through the cache outside this file (a
++ * port's native renderer), so the next save writes it. */
++void rsx_vulkan_backend_pipeline_cache_built(void)
++{
++    __atomic_add_fetch(&s_vk.pipe_cache_new, 1u, __ATOMIC_RELAXED);
++}
++
++/* Any thread: the pipelines built since the last save. */
++unsigned rsx_vulkan_backend_pipeline_cache_pending(void)
++{
++    return __atomic_load_n(&s_vk.pipe_cache_new, __ATOMIC_RELAXED);
++}
++
++/* Any thread but one at a time: write the cache to its file when pipelines
++ * were built since the last write and the driver kept something new (a build
++ * the cache answered adds nothing; the data only grows), beside the file and
++ * then moved over it. Reading a cache's data while other threads build
++ * pipelines with it is allowed. */
++void rsx_vulkan_backend_pipeline_cache_save(void)
++{
++    if (!s_vk.pipe_cache || !s_vk.pipe_cache_path[0]) return;
++    const unsigned pending = __atomic_exchange_n(&s_vk.pipe_cache_new, 0u, __ATOMIC_RELAXED);
++    if (!pending) return;
++    size_t n = 0;
++    if (pvkGetPipelineCacheData(s_vk.device, s_vk.pipe_cache, &n, NULL) != VK_SUCCESS || !n) return;
++    if (n == s_vk.pipe_cache_size) return;   /* nothing new kept */
++    void* data = malloc(n);
++    if (!data) return;
++    if (pvkGetPipelineCacheData(s_vk.device, s_vk.pipe_cache, &n, data) == VK_SUCCESS) {
++        char tmp[1100];
++        snprintf(tmp, sizeof tmp, "%s.tmp", s_vk.pipe_cache_path);
++        FILE* f = fopen(tmp, "wb");
++        int ok = f && fwrite(data, 1, n, f) == n;
++        if (f) ok = (fclose(f) == 0) && ok;
++#ifdef _WIN32
++        if (ok) remove(s_vk.pipe_cache_path);   /* rename does not replace on Windows */
++#endif
++        if (ok && rename(tmp, s_vk.pipe_cache_path) == 0) {
++            VK_LOG("pipeline cache: %u pipeline(s) built since, %zu bytes written\n", pending, n);
++            s_vk.pipe_cache_size = n;
++        }
++        else
++            remove(tmp);
++    }
++    free(data);
++}
++
+ /* Pipeline builds are timed for RSX_SYNC_STATS (rsx_draw_engine.h). */
+ static VkResult vk_create_pipeline_timed(const VkGraphicsPipelineCreateInfo* gci, VkPipeline* out)
+ {
+     struct timespec a, b;
+     timespec_get(&a, TIME_UTC);
+-    const VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, gci, NULL, out);
++    const VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_vk.pipe_cache, 1, gci, NULL, out);
++    __atomic_add_fetch(&s_vk.pipe_cache_new, 1u, __ATOMIC_RELAXED);
+     timespec_get(&b, TIME_UTC);
+     rsx_draw_engine_stall_note("pipeline built by the driver",
+         (unsigned long long)((b.tv_sec - a.tv_sec) * 1000000ll + (b.tv_nsec - a.tv_nsec) / 1000));
+@@ -5913,6 +6021,7 @@
+     memset(c, 0, sizeof *c);
+     c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
+     c->get_instance_proc = pvkGetInstanceProcAddr;
++    c->pipeline_cache = s_vk.pipe_cache;
+     c->cmd = s_vk.cmd;
+     c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
+     c->depth_w = zo->w; c->depth_h = zo->h;
+@@ -5945,6 +6054,7 @@
+     memset(c, 0, sizeof *c);
+     c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
+     c->get_instance_proc = pvkGetInstanceProcAddr;
++    c->pipeline_cache = s_vk.pipe_cache;
+     c->cmd = s_vk.cmd;
+     c->n_color = 1; c->color_view[0] = o->im.view; c->color_image[0] = o->im.img;
+     c->color_format = o->fmt; c->w = o->w; c->h = o->h;
+@@ -6347,6 +6457,7 @@
+                                .pEnabledFeatures = &want };
+     VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+     if (vk_load_device_functions()) return -1;
++    vk_pipe_cache_open();
+     if (s_vk.host_import_ok) {
+         pvkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+             pvkGetDeviceProcAddr(s_vk.device, "vkGetMemoryHostPointerPropertiesEXT");
+@@ -6526,6 +6637,8 @@
+         }
+         if (s_vk.window_fence)  pvkDestroyFence(s_vk.device, s_vk.window_fence, NULL);
+         if (s_vk.present_pool)  pvkDestroyCommandPool(s_vk.device, s_vk.present_pool, NULL);
++        rsx_vulkan_backend_pipeline_cache_save();
++        if (s_vk.pipe_cache) pvkDestroyPipelineCache(s_vk.device, s_vk.pipe_cache, NULL);
+         pvkDestroyDevice(s_vk.device, NULL);
+     }
+     if (s_vk.instance && pvkDestroyInstance) pvkDestroyInstance(s_vk.instance, NULL);
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -84,6 +84,12 @@
+ /* The window's surface is gone (Android: the app went to the background);
+  * presenting stops until the window has a native window again (local patch). */
+ void rsx_vulkan_backend_surface_lost(void);
++/* The pipeline cache, kept in $PS3RECOMP_PIPELINE_CACHE (local patch): the
++ * pipelines built since it was last written, and writing it (when there are
++ * any). Any thread; the save one at a time. */
++unsigned rsx_vulkan_backend_pipeline_cache_pending(void);
++void rsx_vulkan_backend_pipeline_cache_built(void);   /* one built through it elsewhere */
++void rsx_vulkan_backend_pipeline_cache_save(void);
+ void rsx_vulkan_backend_window_close(void);
+ 
+ /* Read the frame back to host memory (and to PS3RECOMP_VK_DUMP if set), and
+@@ -147,6 +153,7 @@
+     VkPhysicalDevice phys;
+     VkDevice device;
+     PFN_vkGetInstanceProcAddr get_instance_proc;
++    VkPipelineCache pipeline_cache;   /* build pipelines through it (local patch) */
+     VkCommandBuffer cmd;         /* recording, outside a render pass */
+     VkImage depth_image;
+     VkImageView depth_view;

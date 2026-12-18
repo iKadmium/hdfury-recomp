@@ -899,6 +899,8 @@ static int boot_game(const std::string& eboot);
 extern "C" void rsx_vulkan_backend_adopt_window(void* sdl_window);
 extern "C" void rsx_vulkan_backend_window_changed(void);
 extern "C" void rsx_vulkan_backend_surface_lost(void);
+extern "C" unsigned rsx_vulkan_backend_pipeline_cache_pending(void);
+extern "C" void rsx_vulkan_backend_pipeline_cache_save(void);
 extern "C" void rsx_vulkan_backend_window_close(void);
 
 static std::string g_boot_eboot;
@@ -979,6 +981,7 @@ static int run_windowed(std::string eboot)
      * has not exited 2 s later, this thread ends the process. */
     Uint64 quit_by = 0;
     auto request_quit = [&] {
+        rsx_vulkan_backend_pipeline_cache_save();   /* the pipelines built this run, kept */
         rsx_vulkan_backend_window_close();
         if (!quit_by) quit_by = SDL_GetTicks() + 2000;
     };
@@ -1009,6 +1012,7 @@ static int run_windowed(std::string eboot)
         rsx_vulkan_backend_surface_lost();
 #ifdef __ANDROID__
         hdfury_android_saves_flush();   /* the saves out to the chosen folder, now */
+        rsx_vulkan_backend_pipeline_cache_save();   /* Android may end the app from here */
 #endif
     };
     SDL_AddEventWatch([](void*, SDL_Event* ev) {
@@ -1035,8 +1039,15 @@ static int run_windowed(std::string eboot)
     size_t script_at = 0;
     Uint64 script_next = SDL_GetTicks() + 1000;
 
+    Uint64 cache_save_at = 0;
     for (;;) {
         SDL_Event e;
+        /* The pipeline cache to disk (rsx_vulkan_backend.h) when pipelines were
+         * built since, at most every 10 s; on this thread, not the renderer's. */
+        if (SDL_GetTicks() >= cache_save_at) {
+            cache_save_at = SDL_GetTicks() + 10000;
+            if (rsx_vulkan_backend_pipeline_cache_pending()) rsx_vulkan_backend_pipeline_cache_save();
+        }
         if (quit_by && SDL_GetTicks() >= quit_by) {
             fprintf(stderr, "[boot] the game did not quit within 2 s of the close request: ending it\n");
             fflush(stdout);
@@ -1216,6 +1227,15 @@ int main(int argc, char** argv)
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);   /* false, no error, if it exists */
             if (!ec) set_env("PS3RECOMP_SPIRV_CACHE", dir.c_str());
+        }
+    }
+    /* Keep the driver's builds of the pipelines between runs (the pipeline
+     * cache, rsx_vulkan_backend.h): beside the SPIR-V cache;
+     * PS3RECOMP_PIPELINE_CACHE overrides it, and an empty value turns it off. */
+    if (!getenv("PS3RECOMP_PIPELINE_CACHE")) {
+        if (const char* d = getenv("PS3RECOMP_SPIRV_CACHE"); d && *d) {
+            const std::filesystem::path f = std::filesystem::path(d).parent_path() / "pipeline-cache.bin";
+            set_env("PS3RECOMP_PIPELINE_CACHE", f.string().c_str());
         }
     }
     /* Open a window. The Vulkan backend renders offscreen and only blits to a
