@@ -1,0 +1,138 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -25,20 +25,26 @@
+ # ucontext routines everywhere else. Apple arm64 has a third, opt-in option: a
+ # hand-written register switch that skips swapcontext's signal-mask work, and
+ # unlike ucontext it exists in every Apple process. It is Apple arm64 only
+-# because host_fiber_aarch64.S implements exactly that ABI.
++# because host_fiber_aarch64.S implements exactly that ABI. Android arm64 has
++# the same register rules and no ucontext routines at all, so there the switch
++# is the default.
+ set(_ps3_fiber_arm64 OFF)
++set(_ps3_fiber_default "ucontext")
+ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
+    (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")))
+     set(_ps3_fiber_arm64 ON)
++elseif(ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
++    set(_ps3_fiber_arm64 ON)
++    set(_ps3_fiber_default "aarch64")
+ endif()
+-set(PS3RECOMP_FIBER_BACKEND "ucontext" CACHE STRING
+-    "cellFiber host context switch: ucontext (default) or aarch64 (Apple arm64)")
++set(PS3RECOMP_FIBER_BACKEND "${_ps3_fiber_default}" CACHE STRING
++    "cellFiber host context switch: ucontext or aarch64 (Apple and Android arm64)")
+ set_property(CACHE PS3RECOMP_FIBER_BACKEND PROPERTY STRINGS ucontext aarch64)
+ if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
+     if(NOT _ps3_fiber_arm64)
+         message(FATAL_ERROR
+-            "PS3RECOMP_FIBER_BACKEND=aarch64 requires a single-arch Apple arm64 build "
+-            "(-DCMAKE_OSX_ARCHITECTURES=arm64): host_fiber_aarch64.S is that ABI only, "
++            "PS3RECOMP_FIBER_BACKEND=aarch64 requires Android arm64 or a single-arch Apple "
++            "arm64 build (-DCMAKE_OSX_ARCHITECTURES=arm64): host_fiber_aarch64.S is those ABIs only, "
+             "and a universal binary would need a second one.")
+     endif()
+     enable_language(ASM)
+diff --git a/runtime/platform/host_fiber.h b/runtime/platform/host_fiber.h
+--- a/runtime/platform/host_fiber.h
++++ b/runtime/platform/host_fiber.h
+@@ -1,11 +1,11 @@
+ /*
+- * ps3recomp - host fiber contexts for the Apple AArch64 switch
++ * ps3recomp - host fiber contexts for the AArch64 switch
+  *
+  * cellFiber's guest fibers run host code on host stacks it switches itself.
+  * These are the record pair the hand-written switch saves and restores and the
+  * create/resume/yield/exit/destroy operations built on them: guarded stack
+- * mappings, thread pinning and named fail-closed checks. Apple arm64 only;
+- * builds that do not select it keep Win32 fibers or ucontext.
++ * mappings, thread pinning and named fail-closed checks. Apple and Android
++ * arm64; builds that do not select it keep Win32 fibers or ucontext.
+  */
+ #ifndef PS3_HOST_FIBER_H
+ #define PS3_HOST_FIBER_H
+diff --git a/runtime/platform/host_fiber_aarch64.S b/runtime/platform/host_fiber_aarch64.S
+--- a/runtime/platform/host_fiber_aarch64.S
++++ b/runtime/platform/host_fiber_aarch64.S
+@@ -1,19 +1,32 @@
+-// Apple AArch64, AAPCS64 2026Q3 6.1: x19-x29, SP, low v8-v15.
+-// Opt-in: macOS still defaults to ucontext, which has no raw register record.
+-// x18 is reserved. FPCR is global, FPSR caller-saved. Only the context record
+-// is written, preserving both red zones. SME/MTE stacks are not qualified.
++// AArch64, AAPCS64 2026Q3 6.1: x19-x29, SP, low v8-v15.
++// Opt-in on Apple: macOS still defaults to ucontext, which has no raw register
++// record. Android's C library has no ucontext routines, so it is the switch
++// there. The register rules are the same on both; only the object format's
++// symbol spelling differs (Mach-O's leading underscore and .private_extern,
++// ELF's .hidden and .type).
++// x18 is reserved (Apple's platform register, Android's shadow call stack).
++// FPCR is global, FPSR caller-saved. Only the context record is written,
++// preserving both red zones. SME/MTE stacks are not qualified.
+ #include "host_fiber_ctx.h"
+-#if !defined(__APPLE__) || !defined(__aarch64__)
+-#error "host_fiber_aarch64.S implements the Apple AArch64 ABI only"
++#if !defined(__aarch64__) || !(defined(__APPLE__) || defined(__ANDROID__))
++#error "host_fiber_aarch64.S implements the Apple and Android AArch64 ABIs only"
++#endif
++#if defined(__APPLE__)
++#  define SYM(name) _##name
++#  define FUNC(name) .globl SYM(name); .private_extern SYM(name)
++#  define END(name)
++#else
++#  define SYM(name) name
++#  define FUNC(name) .globl SYM(name); .hidden SYM(name); .type SYM(name), %function
++#  define END(name) .size SYM(name), . - SYM(name)
+ #endif
+ #if defined(__arm64e__)
+ #error "arm64e pointer-authenticated returns are not qualified"
+ #endif
+ .text
+ .p2align 4
+-.globl _ps3_host_ctx_switch
+-.private_extern _ps3_host_ctx_switch
+-_ps3_host_ctx_switch:
++FUNC(ps3_host_ctx_switch)
++SYM(ps3_host_ctx_switch):
+ .cfi_startproc
+     stp x19, x20, [x0, #HOST_CTX_X19]
+     stp x21, x22, [x0, #HOST_CTX_X21]
+@@ -41,15 +54,19 @@
+     mov sp, x9
+     ret
+ .cfi_endproc
++END(ps3_host_ctx_switch)
+ 
+ // New contexts have x19=f and x29 pointing at a zero frame record.
+ .p2align 2
+-.globl _ps3_host_fiber_trampoline
+-.private_extern _ps3_host_fiber_trampoline
+-_ps3_host_fiber_trampoline:
++FUNC(ps3_host_fiber_trampoline)
++SYM(ps3_host_fiber_trampoline):
+ .cfi_startproc
+ .cfi_undefined x30
+     mov x0, x19
+-    bl _ps3_host_fiber_start
++    bl SYM(ps3_host_fiber_start)
+     brk #0xf1be
+ .cfi_endproc
++END(ps3_host_fiber_trampoline)
++#if !defined(__APPLE__)
++.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/runtime/platform/win32_compat.c b/runtime/platform/win32_compat.c
+--- a/runtime/platform/win32_compat.c
++++ b/runtime/platform/win32_compat.c
+@@ -459,7 +459,12 @@
+     cpu_set_t set; CPU_ZERO(&set);
+     for (unsigned i = 0; i < 8 * sizeof mask && i < CPU_SETSIZE; i++)
+         if (mask & ((DWORD_PTR)1 << i)) CPU_SET(i, &set);
++#if defined(__ANDROID__)
++    /* Bionic has no pthread_setaffinity_np: the kernel call on the thread's id. */
++    sched_setaffinity(pthread_gettid_np(pt), sizeof set, &set);
++#else
+     pthread_setaffinity_np(pt, sizeof set, &set);
++#endif
+ #else
+     /* Apple Silicon has no thread affinity; QoS (above) is the lever there. */
+     (void)pt; (void)mask;
