@@ -27,7 +27,21 @@ docker run --rm --user root -v hdfury-recomp-build:/b -v hdfury-recomp-ccache:/c
     chown dev:dev /b /c
 
 tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-it)
-exec docker run --rm "${tty[@]}" \
+
+# Android release signing (android/CMakeLists.txt): HDFURY_ANDROID_KEYSTORE,
+# a keystore on this machine, is mounted read-only into the container; its
+# password and key alias go in by name from this environment, never on a
+# command line.
+sign=()
+if [ -n "${HDFURY_ANDROID_KEYSTORE:-}" ]; then
+    [ -f "$HDFURY_ANDROID_KEYSTORE" ] || { echo "tools/dev.sh: no keystore at $HDFURY_ANDROID_KEYSTORE" >&2; exit 1; }
+    ks_dir="$(cd "$(dirname "$HDFURY_ANDROID_KEYSTORE")" && (pwd -W 2>/dev/null || pwd))"
+    sign=(-v "$ks_dir/$(basename "$HDFURY_ANDROID_KEYSTORE"):/keys/android-release.jks:ro"
+          -e HDFURY_ANDROID_KEYSTORE=/keys/android-release.jks
+          -e HDFURY_ANDROID_KEYSTORE_PASS -e HDFURY_ANDROID_KEY_ALIAS)
+fi
+
+exec docker run --rm "${tty[@]}" "${sign[@]}" \
     -v "$HOST_ROOT:/workspace" \
     -v hdfury-recomp-build:/workspace/build \
     -v hdfury-recomp-ccache:/ccache \
