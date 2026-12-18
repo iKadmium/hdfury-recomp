@@ -136,26 +136,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk-
  && cmake --install /tmp/glslang/build \
  && rm -rf /tmp/glslang
 
-# SPIRV-Tools for Android (the game's SPIR-V optimiser, PS3RECOMP_SPIRV_OPT):
-# Qualcomm's driver compiler crashes on some of glslang's unoptimised output
-# (component writes into local float4 arrays), and spirv-opt's performance
-# passes make it something the driver takes. The release Debian packages for
-# the host (2025.1), with the SPIRV-Headers it pins.
+# SPIRV-Tools (the game's SPIR-V optimiser, PS3RECOMP_SPIRV_OPT) for each
+# cross target; Linux x64 uses Debian's (spirv-tools, the same release).
+# glslang's unoptimised HLSL output keeps every register file as a local
+# array written a component at a time: spirv-opt's performance passes make
+# that plain values -- smaller SPIR-V, shorter driver compiles, and on
+# Qualcomm's driver the difference between a shader and a crash in its
+# compiler. 2025.1 (Debian's release), with the SPIRV-Headers it pins.
 ARG SPIRV_TOOLS_VER=v2025.1
 ARG SPIRV_HEADERS_VER=vulkan-sdk-1.4.309.0
-RUN git clone -q --depth 1 --branch ${SPIRV_HEADERS_VER} https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv-headers \
- && git clone -q --depth 1 --branch ${SPIRV_TOOLS_VER} https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/spirv-tools \
- && cmake -S /tmp/spirv-headers -B /tmp/spirv-headers/build -G Ninja -DCMAKE_INSTALL_PREFIX=/opt/android-arm64 \
- && cmake --install /tmp/spirv-headers/build \
- && cmake -S /tmp/spirv-tools -B /tmp/spirv-tools/build -G Ninja \
-        -DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake \
-        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=31 -DANDROID_STL=c++_static \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/android-arm64 \
-        -DSPIRV-Headers_SOURCE_DIR=/tmp/spirv-headers \
-        -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_WERROR=OFF -DBUILD_SHARED_LIBS=OFF \
- && cmake --build /tmp/spirv-tools/build \
- && cmake --install /tmp/spirv-tools/build \
- && rm -rf /tmp/spirv-headers /tmp/spirv-tools
+RUN git clone -q --depth 1 --branch ${SPIRV_HEADERS_VER} https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv-headers  && git clone -q --depth 1 --branch ${SPIRV_TOOLS_VER} https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/spirv-tools  && build_spirv_tools() {         prefix=$1; shift;         cmake -S /tmp/spirv-headers -B /tmp/spirv-headers/build-$$ -G Ninja -DCMAKE_INSTALL_PREFIX=$prefix      && cmake --install /tmp/spirv-headers/build-$$ && rm -rf /tmp/spirv-headers/build-$$      && cmake -S /tmp/spirv-tools -B /tmp/spirv-tools/build -G Ninja "$@"             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$prefix             -DSPIRV-Headers_SOURCE_DIR=/tmp/spirv-headers             -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_WERROR=OFF -DBUILD_SHARED_LIBS=OFF      && cmake --build /tmp/spirv-tools/build && cmake --install /tmp/spirv-tools/build      && rm -rf /tmp/spirv-tools/build; }  && build_spirv_tools /opt/android-arm64         -DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=31 -DANDROID_STL=c++_static  && build_spirv_tools /opt/win64         -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/windows-x64-clang-cl.cmake -DXWIN_DIR=/opt/xwin         -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL  && build_spirv_tools /opt/arm64         -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/linux-arm64-clang.cmake  && rm -rf /tmp/spirv-headers /tmp/spirv-tools
 
 # Non-root user matching the usual host UID.
 RUN useradd -m -u 1000 -s /bin/bash dev && echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev \

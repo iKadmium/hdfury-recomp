@@ -1,0 +1,24 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -400,15 +400,11 @@
+         message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
+                        "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
+         # SPIRV-Tools' performance passes over the translated SPIR-V (local
+-        # patch). On by default for Android: Qualcomm's driver compiler
+-        # crashes on some of glslang's unoptimised output (component writes
+-        # into local float4 arrays), and smaller SPIR-V compiles faster there.
+-        if(ANDROID)
+-            set(_ps3_spirv_opt_default ON)
+-        else()
+-            set(_ps3_spirv_opt_default OFF)
+-        endif()
+-        option(PS3RECOMP_SPIRV_OPT "Optimise translated SPIR-V with SPIRV-Tools" ${_ps3_spirv_opt_default})
++        # patch), on every platform: smaller SPIR-V and shorter driver
++        # compiles, and Qualcomm's driver compiler crashes on some of
++        # glslang's unoptimised output (component writes into local float4
++        # arrays). OFF keeps glslang's output as it is.
++        option(PS3RECOMP_SPIRV_OPT "Optimise translated SPIR-V with SPIRV-Tools" ON)
+         if(PS3RECOMP_SPIRV_OPT)
+             find_package(SPIRV-Tools-opt CONFIG REQUIRED)
+             set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
