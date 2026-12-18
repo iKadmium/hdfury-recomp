@@ -19,6 +19,10 @@
 
 #include "hdfury/setup/http.h"
 
+#ifdef __ANDROID__
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace hdfury::ui {
@@ -76,6 +80,46 @@ std::string to_utf8(const fs::path& p)
 }
 
 std::string esc(const std::string& s) { return Rml::StringUtilities::EncodeRml(s); }
+
+/* The name to show for the picked file. Android's picker gives a content://
+ * address, e.g. content://com.android.externalstorage.documents/document/
+ * primary%3ADownload%2FWipEout.iso: its last part, decoded, after the last
+ * '/' or ':'. */
+std::string shown_name(const fs::path& p)
+{
+    const std::string s = to_utf8(p);
+    if (s.rfind("content://", 0) != 0) return to_utf8(p.filename());
+    std::string d;
+    const std::string last = s.substr(s.find_last_of('/') + 1);
+    for (size_t i = 0; i < last.size(); i++) {
+        if (last[i] == '%' && i + 2 < last.size() && std::isxdigit((unsigned char)last[i + 1]) && std::isxdigit((unsigned char)last[i + 2])) {
+            d += (char)std::strtol(last.substr(i + 1, 2).c_str(), nullptr, 16);
+            i += 2;
+        } else {
+            d += last[i];
+        }
+    }
+    const size_t cut = d.find_last_of("/:");
+    return cut == std::string::npos ? d : d.substr(cut + 1);
+}
+
+#ifdef __ANDROID__
+/* The setup library's way to a content:// address (setup::set_uri_opener):
+ * SDL asks Android's content resolver for a descriptor; the library gets its
+ * own copy of it. */
+int open_content_uri(const std::string& uri)
+{
+    SDL_IOStream* io = SDL_IOFromFile(uri.c_str(), "rb");
+    if (!io) {
+        std::fprintf(stderr, "[first-run] cannot open %s: %s\n", uri.c_str(), SDL_GetError());
+        return -1;
+    }
+    const int fd = (int)SDL_GetNumberProperty(SDL_GetIOProperties(io), SDL_PROP_IOSTREAM_FILE_DESCRIPTOR_NUMBER, -1);
+    const int mine = fd >= 0 ? dup(fd) : -1;
+    SDL_CloseIO(io);
+    return mine;
+}
+#endif
 
 std::string size_text(uint64_t b)
 {
@@ -157,6 +201,9 @@ bool FirstRunScreen::open(Rml::Context* ctx, SDL_Window* window, const FirstRunC
     ctx_ = ctx;
     window_ = window;
     fc_ = fc;
+#ifdef __ANDROID__
+    setup::set_uri_opener(open_content_uri);   /* the picker's content:// addresses */
+#endif
     root_ = fs::path(fc.data_root).make_preferred();   /* shown: the platform's own separators */
     doc_ = ctx->LoadDocument("screens/first_run.rml");
     if (!doc_) return false;
@@ -228,7 +275,7 @@ void FirstRunScreen::show(Step s)
     case Step::Checking:
         main = eyebrow(1) + "<div class=\"title\">Checking the disc image</div><div class=\"prog\"><div class=\"pbar\">"
                "<div class=\"pfill\" style=\"width: 35%;\"/></div><div class=\"figs\"><span class=\"l\">" +
-               esc(to_utf8(iso_.filename())) + "</span><span>Reading the title</span></div></div>";
+               esc(shown_name(iso_)) + "</span><span>Reading the title</span></div></div>";
         bar = hints("", "", "");
         break;
     case Step::DiscBad: {
