@@ -5,8 +5,11 @@
 #   cmake --build --preset android-arm64-release --target hdfury-apk
 #   -> build/android-arm64-release/android/hdfury.apk
 #
-# Debug-signed for now, with one key kept in build/ so an install over an
-# earlier one is accepted. Release signing comes with the release script.
+# Signed when it is built (android/sign-apk.cmake): with the release key when
+# the build's environment names one (HDFURY_ANDROID_KEYSTORE, its password in
+# HDFURY_ANDROID_KEYSTORE_PASS, its alias in HDFURY_ANDROID_KEY_ALIAS; see
+# tools/dev.sh and tools/build-release.sh), otherwise with a debug key kept in
+# build/, so an install over an earlier build is accepted.
 
 if(NOT TARGET hdfury)
     message(STATUS "Android:         no game target (no EBOOT), so no APK")
@@ -25,12 +28,19 @@ include(SdlAndroidFunctions)
 set(HDFURY_ANDROID_PACKAGE "io.github.ikadmium.hdfury")
 set(HDFURY_ANDROID_VERSION_CODE 1 CACHE STRING "The APK's versionCode (increases with each release)")
 set(HDFURY_ANDROID_VERSION_NAME "0.0-dev" CACHE STRING "The APK's versionName")
+# Debuggable: run-as reaches the app's private files (tools/android). Releases
+# turn it off (tools/build-release.sh).
+option(HDFURY_ANDROID_DEBUGGABLE "Mark the APK debuggable" ON)
+set(_no_debug NO_DEBUG)
+if(HDFURY_ANDROID_DEBUGGABLE)
+    set(_no_debug "")
+endif()
 
 set(_manifest "${CMAKE_CURRENT_BINARY_DIR}/AndroidManifest.xml")
 configure_file(AndroidManifest.xml.in "${_manifest}" @ONLY)
 
 sdl_android_compile_resources(hdfury-res RESFOLDER res)
-sdl_android_link_resources(hdfury-apk-linked
+sdl_android_link_resources(hdfury-apk-linked ${_no_debug}
     MANIFEST "${_manifest}"
     PACKAGE ${HDFURY_ANDROID_PACKAGE}
     RES_TARGETS hdfury-res
@@ -100,6 +110,14 @@ add_dependencies(hdfury-apk-unaligned hdfury-dex hdfury-apk-linked)
 set_property(TARGET hdfury-apk-unaligned PROPERTY OUTPUT "${_unaligned}")
 sdl_apk_align(hdfury-apk-aligned hdfury-apk-unaligned
     OUTDIR "${CMAKE_CURRENT_BINARY_DIR}/intermediates")
-sdl_apk_sign(hdfury-apk hdfury-apk-aligned
-    OUTPUT hdfury.apk
-    KEYSTORE hdfury-debug-keystore)
+# Signed on every build, with the key the environment gives now: a release
+# key and the debug key never leave one behind for the other.
+add_custom_target(hdfury-apk
+    COMMAND "${CMAKE_COMMAND}"
+        "-DAPKSIGNER=$<TARGET_FILE:SdlAndroid::apksigner>"
+        "-DIN=$<TARGET_PROPERTY:hdfury-apk-aligned,OUTPUT>"
+        "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/hdfury.apk"
+        "-DDEBUG_KEYSTORE=${_keystore}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/sign-apk.cmake"
+    VERBATIM)
+add_dependencies(hdfury-apk hdfury-apk-aligned hdfury-debug-keystore)

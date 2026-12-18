@@ -30,6 +30,13 @@ are the host's, which on a handheld is what its drivers want. Run one to
 play; `<AppImage> setup ...` runs hdfury-setup. The game looks for its data
 next to the AppImage file, then in `~/.local/share/hdfury-recomp`.
 
+When the build machine has the Android release key (below), the release also
+has `hdfury-recomp-<tag>-android-arm64.apk`: signed with that key, not
+debuggable, version name `<tag>`, version code the commit count (it only
+grows on `main`, and Android installs an update only over a lower one).
+Without the key the release has no APK and says so; asking for
+`android-arm64-release` without it is an error.
+
 The game's code is recompiled from its 02.51 executable, which no repository
 or package holds: the build fetches the 02.51 update from Sony's update
 server and decrypts the executable out of it (`hdfury-setup eboot`, checked
@@ -59,13 +66,27 @@ Once:
    to Automatic. Any login shell will do (cmd, PowerShell, Nushell, bash):
    `tools/release.sh` finds Git Bash itself and skips WSL's `bash` (on Windows
    a plain `bash` is often WSL's, whose paths Docker Desktop cannot use).
-   `HDFURY_RELEASE_BASH` names the command outright if it guesses wrong.
+   `HDFURY_RELEASE_BASH` names the command outright if it guesses wrong. It is
+   pasted into the command ssh runs there, so quote it for that login shell:
+   `HDFURY_RELEASE_BASH='"C:/Program Files/Git/bin/bash.exe"'` (cmd), or
+   `HDFURY_RELEASE_BASH="& 'C:/Program Files/Git/bin/bash.exe'"` (PowerShell).
 4. **The releasing machine's SSH key** in `authorized_keys`: for an
    administrator account Windows reads
    `C:\ProgramData\ssh\administrators_authorized_keys` instead of
    `~\.ssh\authorized_keys` (and that file must be readable only by
    Administrators and SYSTEM).
 5. Check from the releasing machine: `ssh <user>@<rig> 'docker version && git --version'`.
+6. **The Android release key**, for the APK: in Git Bash on the build machine,
+   `tools/android/make-release-key.sh` (from any clone). It writes
+   `~/.hdfury/android-release.jks` (the keystore) and `.env` (its alias and
+   random password), where `tools/build-release.sh` looks
+   (`HDFURY_ANDROID_SIGNING=<prefix>` for another place). **Back both files up**:
+   every APK the project releases must be signed with this one key. Android
+   updates an installed app only from an APK signed with the key it was
+   installed with, so with the key lost, players have to uninstall (losing
+   what the app keeps) to update. The keystore is mounted read-only into the
+   container for the signing step; the password reaches apksigner through
+   the environment, never a command line.
 
 Docker Desktop has to be running for the build: sign in on the rig (or let it
 start with Windows) before `tools/release.sh`.
