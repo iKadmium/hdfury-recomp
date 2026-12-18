@@ -89,6 +89,12 @@ bool hdfury_find_game_data(GameData* out, std::string* report)
     return false;
 }
 
+std::string hdfury_install_data_root()
+{
+    if (const char* e = getenv("HDFURY_DATA"); e && *e) return fs::path(e).generic_string();
+    return user_data_dir().generic_string();
+}
+
 #ifdef _WIN32
 #include <knownfolders.h>
 #include <shlobj.h>

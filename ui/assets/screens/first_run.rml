@@ -1,0 +1,12 @@
+<rml>
+<head>
+    <title>First run</title>
+    <link type="text/rcss" href="menus.rcss"/>
+</head>
+<body class="first-run">
+    <!-- first_run.cpp fills #main and #hints for each step (docs/MENUS.md, "First run") -->
+    <div class="content" id="main"></div>
+    <div class="hints" id="hints"></div>
+    <div class="scrim" id="modal"></div>
+</body>
+</rml>

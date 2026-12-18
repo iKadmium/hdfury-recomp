@@ -194,3 +194,51 @@ body.confirming .scrim { display: flex; align-items: center; justify-content: ce
  * keep a maximum width and centre (docs/MENUS.md, "Layout units"). */
 body.settings .content { box-sizing: border-box; width: 100%; max-width: 1352dp; margin: 0 auto; }
 body.settings .hints { box-sizing: border-box; width: 100%; max-width: 1352dp; margin: 0 auto; }
+
+/* First run (docs/MENUS.md): words, a row of buttons, progress. Colours as
+ * above, plus good #7fd6a4 and bad #ff8a7a. */
+body.first-run .content, body.first-run .hints { box-sizing: border-box; width: 100%; max-width: 1152dp; margin: 0 auto; }
+/* paragraphs in a block of their own: RmlUi sized wrapped text in the flex
+ * column too short (the lines below overlapped) */
+.words { display: block; flex: 0 0 auto; }
+.lede { max-width: 820dp; margin-bottom: 14dp; }
+.note { max-width: 820dp; color: #a3b0c2; font-size: 20dp; margin-bottom: 12dp; }
+.btnrow.main { margin-top: 18dp; }
+.btnrow.main .btn { height: 64dp; padding: 0 30dp; transition: background-color color 0.14s cubic-out; }
+.btnrow.wrap { flex-wrap: wrap; }
+.btnrow.wrap .btn { margin-bottom: 12dp; }
+.btn .small { margin-left: 14dp; font-weight: normal; font-size: 20dp; color: #a3b0c2; }
+.btn.on .small { color: #1b1302; }
+body.touch .btn.on { background-color: #223042; color: #e9eef5; }
+
+.prog { max-width: 820dp; margin-top: 8dp; }
+.pbar { height: 16dp; border-radius: 8dp; background-color: #223042; }
+.pfill { height: 16dp; border-radius: 8dp; background-color: #f4b740; width: 0%; }
+.figs { display: flex; flex-direction: row; margin-top: 12dp; color: #a3b0c2; font-size: 20dp; }
+.figs .l { flex: 1 1 auto; }
+.steps { margin-top: 14dp; }
+.step { display: flex; flex-direction: row; align-items: center; height: 38dp; color: #a3b0c2; }
+.step .mark { display: block; width: 28dp; height: 38dp; margin-right: 14dp; }
+.step .sz { margin-left: auto; }
+.step.now { color: #e9eef5; }
+.dot { display: block; width: 8dp; height: 8dp; margin: 15dp 10dp; border-radius: 4dp; background-color: #3a4a60; }
+.step.now .dot { width: 12dp; height: 12dp; margin: 13dp 8dp; border-radius: 6dp; background-color: #f4b740; }
+/* a tick: two borders of a box, turned */
+.tick { display: block; width: 9dp; height: 17dp; margin: 6dp 9dp; border-right: 4dp #7fd6a4; border-bottom: 4dp #7fd6a4; transform: rotate(45deg); }
+
+.msg-icon {
+    display: block;
+    width: 56dp; height: 56dp; line-height: 56dp;
+    margin-bottom: 10dp;
+    border-radius: 28dp;
+    text-align: center;
+    font-weight: bold; font-size: 30dp;
+    background-color: #ff8a7a26; color: #ff8a7a;
+}
+.msg-icon.ok { background-color: #7fd6a426; }
+.msg-icon.ok .tick { width: 12dp; height: 24dp; margin: 10dp 21dp; }
+.facts { margin: 6dp 0 8dp 0; font-size: 22dp; }
+.fact { display: flex; flex-direction: row; margin-bottom: 8dp; }
+.fact .k { width: 150dp; color: #a3b0c2; }
+.fact .v { flex: 1 1 auto; }
+body.modal .scrim { display: flex; align-items: center; justify-content: center; }

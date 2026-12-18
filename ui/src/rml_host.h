@@ -46,7 +46,7 @@ struct FocusList final : public Rml::EventListener {
 };
 
 /* What a window event means to a menu. */
-enum class Action { None, Up, Down, Left, Right, Confirm, Back, TabPrev, TabNext, Pause };
+enum class Action : int { None, Up, Down, Left, Right, Confirm, Back, TabPrev, TabNext, Pause };
 
 /* Window events to menu actions, the same for every screen: D-pad, left
  * stick (with repeat), face buttons (confirm and back swapped when the

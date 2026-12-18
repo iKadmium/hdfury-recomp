@@ -4,11 +4,15 @@
 #include <RmlUi/Core.h>
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <vector>
 
+#include "first_run.h"
 #include "render_vk.h"
 #include "hdfury/ui/settings.h"
 #include "rml_host.h"
@@ -25,6 +29,12 @@ struct Shell::Menus {
     Rml::Context* ctx = nullptr;
     FocusList nav;
     bool rml_up = false;
+
+    /* HDFURY_MENUS_SCRIPT (developer aid): one script across every screen
+     * loop (first run, then the launcher). */
+    std::vector<std::string> script;
+    size_t script_at = 0;
+    Uint64 script_next = 0;
 
     /* held direction (D-pad, stick) and its repeat */
     int held = 0;
@@ -119,107 +129,82 @@ void push_script_input(const std::string& st)
     SDL_PushEvent(&ev);
 }
 
-LauncherChoice Shell::run_launcher(const LauncherInfo& info)
+bool Shell::ensure_menus()
 {
-    if (!menus_) {
-        menus_ = std::make_unique<Menus>();
-        Menus& m = *menus_;
-        std::string err;
-        if (!m.host.init(window_, &err)) {
-            std::fprintf(stderr, "[menus] no GPU for the menus (%s): starting the game\n", err.c_str());
-            menus_.reset();
-            return LauncherChoice::Play;   /* the menus failing must not stop the game */
-        }
-        RenderTarget t;
-        t.vk = &m.host.vk;
-        t.mem_props = m.host.mem_props;
-        t.device = m.host.device;
-        t.queue = m.host.queue;
-        t.queue_family = m.host.queue_family;
-        t.render_pass = m.host.render_pass;
-        t.frames_in_flight = VkHost::kFrames;
-        if (!m.renderer.init(t)) {
-            std::fprintf(stderr, "[menus] the menu renderer failed to start: starting the game\n");
-            release_gpu();
-            return LauncherChoice::Play;
-        }
-        rml_start(&m.renderer);
-        m.rml_up = true;
-        int pw = 1280, ph = 720;
-        SDL_GetWindowSizeInPixels(window_, &pw, &ph);
-        m.ctx = Rml::CreateContext("menus", {pw, ph});
-        m.resize(window_);
-    }
+    if (menus_) return true;
+    menus_ = std::make_unique<Menus>();
     Menus& m = *menus_;
-
-    Rml::ElementDocument* doc = m.ctx->LoadDocument("screens/launcher.rml");
-    if (!doc) {
-        std::fprintf(stderr, "[menus] the launcher document did not load: starting the game\n");
-        return LauncherChoice::Play;
+    std::string err;
+    if (!m.host.init(window_, &err)) {
+        std::fprintf(stderr, "[menus] no GPU for the menus (%s)\n", err.c_str());
+        menus_.reset();
+        return false;
     }
-    if (Rml::Element* e = doc->GetElementById("game-line")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.game_line));
-    if (Rml::Element* e = doc->GetElementById("version")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.version));
-    doc->Show();
-    m.nav.attach(doc);
-
-    /* Every open gamepad reports events (and its kind, for the labels). */
-    {
-        int n = 0;
-        if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
-            for (int i = 0; i < n; i++) SDL_OpenGamepad(ids[i]);
-            if (n > 0) m.nav.pad = pad_style_of(ids[0]);
-            SDL_free(ids);
-        }
-        m.nav.refresh_hints();
+    RenderTarget t;
+    t.vk = &m.host.vk;
+    t.mem_props = m.host.mem_props;
+    t.device = m.host.device;
+    t.queue = m.host.queue;
+    t.queue_family = m.host.queue_family;
+    t.render_pass = m.host.render_pass;
+    t.frames_in_flight = VkHost::kFrames;
+    if (!m.renderer.init(t)) {
+        std::fprintf(stderr, "[menus] the menu renderer failed to start\n");
+        release_gpu();
+        return false;
     }
+    rml_start(&m.renderer);
+    m.rml_up = true;
+    int pw = 1280, ph = 720;
+    SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+    m.ctx = Rml::CreateContext("menus", {pw, ph});
+    m.resize(window_);
+    return true;
+}
 
+/* Every open gamepad reports events (and its kind, for the labels). */
+static void open_gamepads(FocusList& nav)
+{
+    int n = 0;
+    if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
+        for (int i = 0; i < n; i++) SDL_OpenGamepad(ids[i]);
+        if (n > 0) nav.pad = pad_style_of(ids[0]);
+        SDL_free(ids);
+    }
+    nav.refresh_hints();
+}
+
+bool Shell::loop(const std::function<FocusList&()>& nav_of, const std::function<void(Action)>& apply, const std::function<bool()>& frame)
+{
+    Menus& m = *menus_;
     /* HDFURY_MENUS_SCRIPT (developer aid, for tests with no one at the
-     * screen): comma-separated steps, one every 30 frames, pushed as real
-     * input events (dev_script.h); shot=<file.ppm> captures the frame. */
-    const std::vector<std::string> script = menu_script_steps("HDFURY_MENUS_SCRIPT");
-    size_t script_at = 0;
-
-    SettingsScreen settings;
+     * screen): comma-separated steps, one every half second, pushed as real
+     * input events (dev_script.h); shot=<file.ppm> captures the frame,
+     * wait=<s> waits. It carries on from one screen loop to the next. */
+    if (m.script_next == 0) {
+        m.script = menu_script_steps("HDFURY_MENUS_SCRIPT");
+        m.script_next = SDL_GetTicks() + 500;
+    }
     InputMapper input;
     uint64_t seen_generation = Settings::get().generation();
     const float density = SDL_GetWindowPixelDensity(window_);
-    LauncherChoice choice = LauncherChoice::Quit;
     unsigned frames = 0;
-    bool done = false;
 
-    /* The screen on top gets the action: Settings when open, else the launcher. */
-    auto apply = [&](Action a) {
-        if (a == Action::None) return;
-        if (settings.is_open()) {
-            if (settings.action(a)) {
-                settings.close();
-                doc->Show();
-                m.nav.attach(doc);
-                m.nav.set_focus(1);   /* back on Settings */
-            }
-            return;
-        }
-        switch (a) {
-        case Action::Up: m.nav.move(-1); break;
-        case Action::Down: m.nav.move(1); break;
-        case Action::Confirm: m.nav.activate(); break;
-        default: break;
-        }
-    };
-
-    while (!done) {
-        if (script_at < script.size() && frames >= 30 * (script_at + 1)) {
-            const std::string& st = script[script_at++];
+    for (;;) {
+        if (m.script_at < m.script.size() && SDL_GetTicks() >= m.script_next) {
+            const std::string st = m.script[m.script_at++];
             std::fprintf(stderr, "[menus] script: %s\n", st.c_str());
+            m.script_next = SDL_GetTicks() + 500;
             if (st.rfind("shot=", 0) == 0) m.host.save_next_frame(st.substr(5));
+            else if (st.rfind("wait=", 0) == 0) m.script_next = SDL_GetTicks() + (Uint64)(atof(st.c_str() + 5) * 1000);
             else push_script_input(st);
         }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            FocusList& nav = settings.is_open() ? settings.nav : m.nav;
+            FocusList& nav = nav_of();
             switch (e.type) {
             case SDL_EVENT_QUIT:
-            case SDL_EVENT_WINDOW_CLOSE_REQUESTED: settings.close(); m.nav.picked = "quit"; break;
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED: return false;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: m.resize(window_); break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 SDL_OpenGamepad(e.gdevice.which);
@@ -241,7 +226,6 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
             }
         }
         apply(input.repeat());
-        settings.tick();
 
         /* Live settings: the display mode follows the setting. */
         if (Settings::get().generation() != seen_generation) {
@@ -253,32 +237,7 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
             }
         }
 
-        if (!settings.is_open() && !m.nav.picked.empty()) {
-            const std::string picked = m.nav.picked;
-            m.nav.picked.clear();
-            if (picked == "settings") {
-                m.nav.detach();
-                doc->Hide();
-                SettingsContext sc;
-                sc.in_game = false;
-#ifdef SDL_PLATFORM_ANDROID
-                sc.desktop = false;
-#endif
-                sc.save_dir = info.save_dir;
-                if (!settings.open(m.ctx, sc)) {
-                    std::fprintf(stderr, "[menus] the settings document did not load\n");
-                    doc->Show();
-                    m.nav.attach(doc);
-                } else {
-                    settings.nav.input = m.nav.input;
-                    settings.nav.pad = m.nav.pad;
-                    settings.nav.refresh_hints();
-                }
-            } else {
-                choice = picked == "play" ? LauncherChoice::Play : LauncherChoice::Quit;
-                done = true;
-            }
-        }
+        if (frame()) return true;
 
         m.ctx->Update();
         static const float ground[4] = {11 / 255.0f, 16 / 255.0f, 23 / 255.0f, 1.0f};
@@ -295,10 +254,107 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
         ++frames;
         if (const char* shot = getenv("HDFURY_MENUS_SHOT"); shot && *shot && frames % 120 == 60) m.host.save_next_frame(shot);
     }
+}
+
+LauncherChoice Shell::run_launcher(const LauncherInfo& info)
+{
+    if (!ensure_menus()) return LauncherChoice::Play;   /* the menus failing must not stop the game */
+    Menus& m = *menus_;
+
+    Rml::ElementDocument* doc = m.ctx->LoadDocument("screens/launcher.rml");
+    if (!doc) {
+        std::fprintf(stderr, "[menus] the launcher document did not load: starting the game\n");
+        return LauncherChoice::Play;
+    }
+    if (Rml::Element* e = doc->GetElementById("game-line")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.game_line));
+    if (Rml::Element* e = doc->GetElementById("version")) e->SetInnerRML(Rml::StringUtilities::EncodeRml(info.version));
+    doc->Show();
+    m.nav.attach(doc);
+    open_gamepads(m.nav);
+
+    SettingsScreen settings;
+    LauncherChoice choice = LauncherChoice::Quit;
+
+    /* The screen on top gets the action: Settings when open, else the launcher. */
+    auto apply = [&](Action a) {
+        if (a == Action::None) return;
+        if (settings.is_open()) {
+            if (settings.action(a)) {
+                settings.close();
+                doc->Show();
+                m.nav.attach(doc);
+                m.nav.set_focus(1);   /* back on Settings */
+            }
+            return;
+        }
+        switch (a) {
+        case Action::Up: m.nav.move(-1); break;
+        case Action::Down: m.nav.move(1); break;
+        case Action::Confirm: m.nav.activate(); break;
+        default: break;
+        }
+    };
+    auto frame = [&]() -> bool {
+        settings.tick();
+        if (settings.is_open() || m.nav.picked.empty()) return false;
+        const std::string picked = m.nav.picked;
+        m.nav.picked.clear();
+        if (picked != "settings") {
+            choice = picked == "play" ? LauncherChoice::Play : LauncherChoice::Quit;
+            return true;
+        }
+        m.nav.detach();
+        doc->Hide();
+        SettingsContext sc;
+        sc.in_game = false;
+#ifdef SDL_PLATFORM_ANDROID
+        sc.desktop = false;
+#endif
+        sc.save_dir = info.save_dir;
+        if (!settings.open(m.ctx, sc)) {
+            std::fprintf(stderr, "[menus] the settings document did not load\n");
+            doc->Show();
+            m.nav.attach(doc);
+        } else {
+            settings.nav.input = m.nav.input;
+            settings.nav.pad = m.nav.pad;
+            settings.nav.refresh_hints();
+        }
+        return false;
+    };
+    if (!loop([&]() -> FocusList& { return settings.is_open() ? settings.nav : m.nav; }, apply, frame)) choice = LauncherChoice::Quit;
     settings.close();
     m.nav.detach();
     doc->Close();
     return choice;
+}
+
+FirstRunChoice Shell::run_first_run(const FirstRunInfo& info, std::string* error)
+{
+    if (!ensure_menus()) {
+        if (error) *error = "the menus could not start (no GPU for them)";
+        return FirstRunChoice::Quit;
+    }
+    Menus& m = *menus_;
+    FirstRunScreen fr;
+    FirstRunContext fc;
+    fc.data_root = info.data_root;
+    fc.save_dir = info.save_dir;
+#ifdef SDL_PLATFORM_ANDROID
+    fc.desktop = false;
+#endif
+    if (!fr.open(m.ctx, window_, fc)) {
+        if (error) *error = "the first-run document did not load";
+        return FirstRunChoice::Quit;
+    }
+    open_gamepads(fr.nav);
+    const bool shown = loop([&]() -> FocusList& { return fr.nav; }, [&](Action a) { fr.action(a); }, [&]() {
+        fr.tick();
+        return fr.result() != FirstRunResult::None;
+    });
+    const FirstRunResult r = shown ? fr.result() : FirstRunResult::Quit;
+    fr.close();   /* stops anything still running */
+    return r == FirstRunResult::Play ? FirstRunChoice::Play : r == FirstRunResult::Launcher ? FirstRunChoice::Launcher : FirstRunChoice::Quit;
 }
 
 void Shell::release_gpu()
