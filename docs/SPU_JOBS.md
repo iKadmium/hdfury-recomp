@@ -513,8 +513,36 @@ strip-like), the 256-byte pieces with 32-bit records (0x80 or 0x40, an
 index, a 16-bit value). A job visits ~15 nodes (track sections) and their
 boxes contain the ray. The first captured job's answer, to check a native
 cast against: distance 2.825, normal (-0.060, 0.990, 0.124), id 0x83, flag
-1. Next: how the job picks its nodes (the 16 KB and 8 KB blocks), the
-triangle and record formats, the hit rules; then native casts at the
-builder (0x001EEA74),
-checked against the job, as with LightProbes. The lifted module is
-game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree (4,534 lines).
+1. Native: see below.
+
+**Native (game/raymesh.cpp, the default; HDFURY_RAYMESH=0 for the job,
+=check to compare).** What the job does, worked out from 600 captured jobs
+and its code (clean-room):
+
+- A node's three runs: vertex floats (count = 3 x vertices), a float per
+  vertex, u16 index triples (count = triangles).
+- The answer is the nearest crossing of the segment (t in [0, 1]) with any
+  triangle of the nodes whose boxes it crosses (the job uses a slab test
+  with a 1e-4 epsilon and a coarser node choice, never a narrower one):
+  514 of 514 hits in the capture, distance to 1e-6, point 8e-5, normal
+  1e-7; every miss.
+- A hit writes +8 0x01000000, the segment at +16, the distance (t x length)
+  at +48, the point at +64, the unit normal (e1 x e2) at +80 with a
+  near-zero w, the node's table index at +112 (0x83 = 131: the hit node's
+  slot), at +116 the mean of the floats at (per-vertex run + 12 x vertex
+  index) -- a stride of 12 over a 4-byte array, so indices past a third
+  read other data, flushed to zero: 0, 1/3, 2/3 or 1 x 0x3EAAAAAA (514 of
+  514) -- and 1 at +120.
+- A miss leaves 100000 at +48 and zeros (the slot's +4, craft and ray, kept).
+
+The port does a RayMesh submit itself (job_submit.cpp hands it to
+raymesh.cpp) and submits no job: the casts run on two host threads
+(HDFURY_RAYMESH_THREADS), the node list and boxes read once a frame, and
+the queue's barrier waits for them, then wakes the workers so they pass its
+sync (light_probes.cpp, as for LightProbes). Check mode, a race: 168,000
+casts, all equal but one case -- 6 frames of one ray whose hit at t ~0.9955
+the job records (point, normal, id, flag 1) but leaves +8 at 0 and the
+distance at 100000; native says a plain miss. Laptop, uncapped: RayMesh's
+SPU work goes from 50-67% of a core to 0.2% (the queue's sync wake-ups);
+the casts take ~24 us each, ~0.12 cores; the race plays as before. The
+lifted module is game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree.
