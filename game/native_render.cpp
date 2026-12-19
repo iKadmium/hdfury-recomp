@@ -47,6 +47,7 @@
 #include "rsx_draw_engine.h"
 #include "rsx_shader_spirv.h"
 #include "rsx_vk_pipeline_list.h"
+#include "rsx_render_scale.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_vulkan_backend.h"
@@ -1833,15 +1834,17 @@ int record_draw(const rsx_engine_native_draw* d, const NPipe& np, VkDescriptorSe
     if (np.pipe != g_open.pipe) g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.pipe);
     /* as the engine sets it, in the title's pixels: the targets' (render scale) */
     const float rsx = cx.scale_x > 0.0f ? cx.scale_x : 1.0f, rsy = cx.scale_y > 0.0f ? cx.scale_y : 1.0f;
-    const VkViewport vpt{ 0.0f, 0.0f, d->W * rsx, d->H * rsy, 0.0f, 1.0f };
+    float kx, ox, ky, oy;   /* the scales, or the HUD's (its own shape, centred: rsx_render_scale.h) */
+    rsx_render_scale_map(fw, fh, rsx, rsy, &kx, &ox, &ky, &oy);
+    const VkViewport vpt{ ox, oy, d->W * kx, d->H * ky, 0.0f, 1.0f };
     g_vk.CmdSetViewport(cb, 0, 1, &vpt);
     if (getenv("HDFURY_SCALE_LOG")) {   /* diagnostic: each new draw size and target */
         static std::set<uint64_t> seen;
         const uint64_t k = (uint64_t)d->W << 48 ^ (uint64_t)d->H << 32 ^ (uint64_t)fw << 16 ^ fh ^ (uint64_t)(rsx * 1000) << 20;
         if (seen.insert(k).second) fprintf(stderr, "[render scale] native world draw: W %.0f H %.0f scale %.3f fw %u fh %u\n", d->W, d->H, rsx, fw, fh);
     }
-    const uint32_t sx0 = (uint32_t)std::lround(d->scissor[0] * rsx), sy0 = (uint32_t)std::lround(d->scissor[1] * rsy);
-    const uint32_t sx1 = (uint32_t)std::lround((d->scissor[0] + d->scissor[2]) * rsx), sy1 = (uint32_t)std::lround((d->scissor[1] + d->scissor[3]) * rsy);
+    const uint32_t sx0 = (uint32_t)std::lround(ox + d->scissor[0] * kx), sy0 = (uint32_t)std::lround(oy + d->scissor[1] * ky);
+    const uint32_t sx1 = (uint32_t)std::lround(ox + (d->scissor[0] + d->scissor[2]) * kx), sy1 = (uint32_t)std::lround(oy + (d->scissor[1] + d->scissor[3]) * ky);
     const uint32_t x0 = std::min(sx0, fw), y0 = std::min(sy0, fh);
     const uint32_t x1 = std::min(sx1, fw), y1 = std::min(sy1, fh);
     const VkRect2D sc{ { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };

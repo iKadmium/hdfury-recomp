@@ -293,24 +293,28 @@ diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
      return 0;
  }
  
-@@ -6287,19 +6369,29 @@
+@@ -6287,19 +6369,33 @@
      pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
      if (zq >= 0) pvkCmdBeginQuery(s_vk.cmd, s_zp.pool, (u32)zq, VK_QUERY_CONTROL_PRECISE_BIT);
      pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
 +    /* The title's viewport and scissor, in its pixels: the target's (local
 +     * patch, rsx_render_scale.h). */
 +    const float rsx_ = VK_OSX(rt0), rsy_ = VK_OSY(rt0);
++    float kx_, ox_, ky_, oy_;   /* the scales, or the HUD's (its own shape, centred) */
++    rsx_render_scale_map(w, h, rsx_, rsy_, &kx_, &ox_, &ky_, &oy_);
      VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
      if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
 -        vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
-+        vp.x = s_e2.vp[0] * rsx_; vp.y = s_e2.vp[1] * rsy_; vp.width = s_e2.vp[2] * rsx_; vp.height = s_e2.vp[3] * rsy_;
++        vp.x = ox_ + s_e2.vp[0] * kx_; vp.y = oy_ + s_e2.vp[1] * ky_; vp.width = s_e2.vp[2] * kx_; vp.height = s_e2.vp[3] * ky_;
++    } else if (ox_ != 0.0f || oy_ != 0.0f) {
++        vp.x = ox_; vp.width = (float)w - 2.0f * ox_; vp.y = oy_; vp.height = (float)h - 2.0f * oy_;
      }
      VkRect2D sc = { { 0, 0 }, { w, h } };
      if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
 -        u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
 -        u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
-+        const u32 sc0 = (u32)lrintf(s_e2.sc[0] * rsx_), sc1 = (u32)lrintf(s_e2.sc[1] * rsy_);
-+        const u32 sc2 = (u32)lrintf(s_e2.sc[2] * rsx_), sc3 = (u32)lrintf(s_e2.sc[3] * rsy_);
++        const u32 sc0 = (u32)lrintf(ox_ + s_e2.sc[0] * kx_), sc1 = (u32)lrintf(oy_ + s_e2.sc[1] * ky_);
++        const u32 sc2 = (u32)lrintf(s_e2.sc[2] * kx_), sc3 = (u32)lrintf(s_e2.sc[3] * ky_);
 +        u32 x0 = sc0 < w ? sc0 : w, y0 = sc1 < h ? sc1 : h;
 +        u32 x1 = sc0 + sc2, y1 = sc1 + sc3;
          if (x1 > w) x1 = w;
@@ -369,7 +373,37 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
  static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
  {
      const u64 serial = ++g.write_serial;
-@@ -4318,6 +4331,7 @@
+@@ -3627,6 +3640,29 @@
+     u32 mask = 0;
+     u32 feedback[RSX_BE_MAX_COLOR_TARGETS] = {0};
+     eng_pass_note(target_slots, n_targets);
++    /* The HUD (local patch, rsx_render_scale.h): a draw into the display
++     * buffer that samples no scaled target. The scene's composite samples
++     * the scene and keeps filling the target. */
++    if (rsx_render_scale_x() != rsx_render_scale_y()) {
++        /* into one of the title's display buffers (it draws the next frame
++         * into the one not on screen) */
++        int hud = 0;
++        if (n_targets && target_slots[0] < g.n_surfaces) {
++            const eng_surface* ts = &g.surfaces[target_slots[0]];
++            for (u32 b = 0; b < 8; b++)
++                if (g.display_buffers[b].valid && g.display_buffers[b].location == ts->location &&
++                    g.display_buffers[b].offset == ts->offset) hud = 1;
++        }
++        for (u32 u = 0; hud && u < RSX_BE_MAX_TEXTURES; u++) {
++            rsx_dsp_texture t;
++            eng_get_texture(u, &t);
++            if (!t.enabled || !((tex_used >> u) & 1u)) continue;
++            for (u32 i = 0; i < g.n_surfaces; i++)
++                if (g.surfaces[i].handle && g.surfaces[i].location == t.location && g.surfaces[i].offset == t.offset &&
++                    rsx_render_scale_applies(g.surfaces[i].w, g.surfaces[i].h)) { hud = 0; break; }
++        }
++        rsx_render_scale_set_hud(hud);
++    }
+     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+         rsx_dsp_texture t;
+         eng_get_texture(u, &t);
+@@ -4318,6 +4354,7 @@
      u32 targets[RSX_BE_MAX_COLOR_TARGETS];
      const u32 n_targets = eng_current_target_set(targets);
      if (!n_targets) return 1;
@@ -377,7 +411,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
      rsx_dsp_surface sf;
      rsx_dsp_get_surface(&g.rsx, &sf);
      { extern void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
-@@ -4376,6 +4390,7 @@
+@@ -4376,6 +4413,7 @@
      const u32 n_targets = eng_current_target_set(targets);
      if (!n_targets) return;
      const u32 target = targets[0];
@@ -385,7 +419,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
      rsx_dsp_surface sf;
      rsx_dsp_get_surface(&g.rsx, &sf);
  
-@@ -4527,7 +4542,7 @@
+@@ -4527,7 +4565,7 @@
        const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
        alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
        alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
@@ -394,7 +428,7 @@ diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
        if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; } }
  
      pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
-@@ -5165,7 +5180,7 @@
+@@ -5165,7 +5203,7 @@
      const u32 win = rsx_dsp_reg(st, 0x1D88);
      alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
      alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
@@ -451,7 +485,7 @@ diff --git a/libs/video/rsx_render_scale.h b/libs/video/rsx_render_scale.h
 new file mode 100644
 --- /dev/null
 +++ b/libs/video/rsx_render_scale.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,56 @@
 +/*
 + * rsx_render_scale.h -- drawing the title's display-sized targets at another
 + * size than the title gave them (local patch, hdfury-recomp).
@@ -486,6 +520,20 @@ new file mode 100644
 +float rsx_render_scale_y(void);
 +/* A target of this size (the title's pixels) is drawn scaled. */
 +int rsx_render_scale_applies(uint32_t w, uint32_t h);
++/* The HUD on a wider (or narrower) target than 16:9 (the title's display):
++ * set by the draw engine for each draw -- 1 for a draw into the display
++ * buffer that reads no scaled target (the HUD; the scene's composite reads
++ * the scene) -- so the HUD keeps its shape, at the vertical scale, centred,
++ * while the scene fills the target. */
++void rsx_render_scale_set_hud(int hud);
++int rsx_render_scale_hud(void);
++/* A target of host size host_w x host_h drawn at scale_x, scale_y: the
++ * current draw's mapping, host x = *ox + title x * *kx, host y = *oy + title
++ * y * *ky. The HUD's keeps its shape: the smaller scale on both axes,
++ * centred on the other (a band at the sides of a wider target, above and
++ * below a taller one). */
++void rsx_render_scale_map(uint32_t host_w, uint32_t host_h, float scale_x, float scale_y,
++                          float* kx, float* ox, float* ky, float* oy);
 +/* Its host size. */
 +uint32_t rsx_render_scale_w(uint32_t w, uint32_t h);
 +uint32_t rsx_render_scale_h(uint32_t w, uint32_t h);
@@ -498,7 +546,7 @@ diff --git a/libs/video/rsx_render_scale.c b/libs/video/rsx_render_scale.c
 new file mode 100644
 --- /dev/null
 +++ b/libs/video/rsx_render_scale.c
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,60 @@
 +/*
 + * rsx_render_scale.c -- see rsx_render_scale.h (local patch, hdfury-recomp).
 + */
@@ -520,6 +568,23 @@ new file mode 100644
 +    if (s_sx != 1.0f || s_sy != 1.0f)
 +        fprintf(stderr, "[render scale] display-sized targets drawn at %.3f x %.3f (display %ux%u)\n",
 +                s_sx, s_sy, display_w, display_h);
++}
++
++static int s_hud;
++void rsx_render_scale_set_hud(int hud) { s_hud = hud; }
++int rsx_render_scale_hud(void) { return s_hud; }
++
++void rsx_render_scale_map(uint32_t host_w, uint32_t host_h, float scale_x, float scale_y,
++                          float* kx, float* ox, float* ky, float* oy)
++{
++    *kx = scale_x; *ky = scale_y;
++    *ox = *oy = 0.0f;
++    if (s_hud && scale_x > 0.0f && scale_y > 0.0f && fabsf(scale_x - scale_y) > 1e-3f) {
++        const float k = scale_x < scale_y ? scale_x : scale_y;
++        *kx = *ky = k;
++        *ox = 0.5f * ((float)host_w - ((float)host_w / scale_x) * k);
++        *oy = 0.5f * ((float)host_h - ((float)host_h / scale_y) * k);
++    }
 +}
 +
 +float rsx_render_scale_x(void) { return s_sx; }
