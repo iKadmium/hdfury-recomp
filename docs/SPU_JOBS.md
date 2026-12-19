@@ -490,7 +490,31 @@ pieces hold 32-bit records like 0x800AFE2F / 0x4010FE34 (a flag 0x80 or
 0x40, an index, 0xFE, an index). The node read as zeros there: the mesh is
 streamed, so a node's buffer holds other data at other times. The bytes
 have to be taken from the job's own GETs (jm_trace's observer sees the
-payload). Next: the node format (the 208 bytes and how the walk picks the
-next), the triangle format, then native casts at the builder (0x001EEA74),
+payload).
+
+**The job's own bytes** (HDFURY_JM_TRACE_BYTES=006B1100,<jobs>: jm_trace.cpp
+keeps every GET and PUT of the first <jobs> RayMesh jobs in <file>.bin;
+analysed offline, never committed). A node, 208 bytes:
+
+| Offset | Contents |
+|---|---|
+| +0x00 | a count (5), then (1, address) x 3 |
+| +0x20 | a flag word, then (address, 0x40) x 3: the three 256-byte pieces fetched next |
+| +0x40 | a unit vector, w 1 |
+| +0x50 | two floats, then bytes that are not floats |
+| +0x60 | another unit vector (often a 0.7071 component), then bytes |
+| +0x70 | two floats, then bytes |
+| +0x80, +0x90 | the node's axis-aligned box, min and max (x, y, z, 1) |
+| +0xA0 | (address, count) x 3 into the triangle piece, e.g. (..E78C, 117), (..E968, 39), (..EA0C, 32) |
+| +0xB8 | small integers (0xFA8A, 0x1D19, 0x748), then bytes |
+
+The triangle pieces start with u16 index runs (20, 22, 21, 21, 22, 23 ...:
+strip-like), the 256-byte pieces with 32-bit records (0x80 or 0x40, an
+index, a 16-bit value). A job visits ~15 nodes (track sections) and their
+boxes contain the ray. The first captured job's answer, to check a native
+cast against: distance 2.825, normal (-0.060, 0.990, 0.124), id 0x83, flag
+1. Next: how the job picks its nodes (the 16 KB and 8 KB blocks), the
+triangle and record formats, the hit rules; then native casts at the
+builder (0x001EEA74),
 checked against the job, as with LightProbes. The lifted module is
 game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree (4,534 lines).
