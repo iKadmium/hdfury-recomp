@@ -1032,7 +1032,11 @@ to **02.51**) into native executables, built on
         between steps with interpolated state (camera, ships, effects).
         That needs the game's transforms reverse-engineered first; a project
         of its own.
-   4. Then resolution, aspect ratio and anti-aliasing.
+   4. Then resolution, aspect ratio and anti-aliasing. In progress
+      (2026-12-19, branch render/resolution): any render size and 16:9,
+      16:10 and 21:9 work through developer switches; settings, culling and
+      the window fit are next (docs/RENDERER.md, "Resolution and aspect
+      ratio").
 7. **Ports:** Linux x64, then Linux ARM64, then Android.
 8. **Packaging (polish, last):** an end-user build with an install step.
    The install step includes a shader pre-compile: every pipeline the game
