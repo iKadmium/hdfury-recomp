@@ -25,8 +25,8 @@ ADB=(adb ${ANDROID_SERIAL:+-s "$ANDROID_SERIAL"})
 {
     echo "PAD_FILE=$PAD"
     echo "HDFURY_LAUNCHER=0"
-    [ -n "${EXTRA_ENV:-}" ] && printf '%s\n' "$EXTRA_ENV"
-} | "${ADB[@]}" shell "cat > $FILES/env.txt"
+    if [ -n "${EXTRA_ENV:-}" ]; then printf '%s\n' "$EXTRA_ENV"; fi   # (an && here ended the script under set -e)
+} | "${ADB[@]}" shell "cat > $FILES/env.txt && chmod 666 $FILES/env.txt"   # adb's file is group-only: the app cannot read it
 restore() {
     "${ADB[@]}" shell "if [ -f $FILES/env.txt.drive-saved ]; then mv $FILES/env.txt.drive-saved $FILES/env.txt; else rm -f $FILES/env.txt; fi; rm -f $PAD" || true
 }

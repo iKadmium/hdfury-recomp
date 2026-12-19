@@ -396,3 +396,183 @@ it there (SweepVolume 50-63 ms/s, MaintParticles 0-97, RayMesh 2-29): with
 more and faster cores for the SPU workers, the jobs finish sooner. So native
 gameplay jobs pay off most on the Odin and weaker devices; past ~110-120 fps
 on either, the limit is the recompiled game code itself.
+
+## RayMesh: what goes in and out (2026-12-19, in progress)
+
+Laptop, a Talon's Junction race. `HDFURY_SUBMIT_STATS=<s>` and
+`HDFURY_SUBMIT_DUMP=<wid>` (game/job_submit.cpp, which owns the job queue's
+submit, guest 0x0047A1A4) gave the following.
+
+**The submit** (clean-room notes): r3 a handle it fills in (the queue position
+at +0, the queue at +4), r4 the queue object (workload id at +8, as the
+barrier reads it), r5 the job's descriptor, r6 the worker count it passes to
+the wake-up (0x004794C0). It hands the descriptor to 0x00479F18 with the
+queue's command area (+0x20).
+
+**Who submits.** Every RayMesh job comes from one builder, 0x001EEA74 (it
+returns to 0x001EEF5C). That builder is called from seven sites in 0x00216EBC
+(0x0021710C, 0x002171EC, 0x002172CC, 0x002173AC, 0x00217444, 0x0021748C,
+0x002174C4), and 0x00216EBC is called from 0x0024EE50. Each site runs ~467
+times a second, 3,270 jobs/s in all: at 60 fps, about 8 a frame per site. That
+looks like seven rays per craft per frame, for eight craft (to confirm). The
+other queues' builders, for later: SweepVolume (wid 5) 0x002060B4 from
+0x001A6234; MaintParticles (wid 7) 0x0037A414 and 0x0035ED5C; LightProbes
+(wid 9) 0x0004E404; SingleSpu (wid 1) 0x00081C1C.
+
+**The descriptor** (224 bytes; descriptors are 0xE0 apart). It is a list of
+16-byte entries: an LS address, a word (its high byte varies: 0x10, 0x18,
+0x19, 0x29, 0x2B ...), a size in its high half (in 4-byte words) with a low
+half that varies, and a main-memory address. Then a parameter block at LS
+0x600 (0x00000FFF, 0x00000A00, 0, 0x00000212, ...).
+
+| LS | Words (bytes) | Address | Per job | Probably |
+|---|---|---|---|---|
+| 0x200 | 0x7B0 (7,872) | 0x006B1100 | same | the job's code (module 6a9bbdb29c7f, 7.9 KB) |
+| 0x220 | 0x1C (112) | 0x11C07000 + 0x70 a job | **differs** | the query |
+| 0x240 | 0x1000 (16 K) | 0x1203F600 | same | starts with a table of 28 pointers (0x138xxxxx, 0x142xxxxx): the mesh's pieces? |
+| 0x260, 0x2A0-0x2E0 | 0 | 0 | | unused (or LS scratch) |
+| 0x280 | 0x2C (176) | 0x1202DA80 + 0xB0 a job | **differs** | the 176-byte result |
+| 0x300 | 0x800 (8 K) | 0x11C2F980 | same | |
+| 0x320, 0x340, 0x360 | 0x434 (4,304) each | 0x11C31C00, 0x11C3EF80, 0x11C4C300 | same | |
+
+**A segment against the collision mesh, nearest hit.** A query and its
+result, dumped together once the queue's barrier passed (HDFURY_SUBMIT_DUMP
+also pairs them: job_submit.cpp notes them at the submit, the barrier in
+light_probes.cpp prints them). Big-endian, floats unless said:
+
+| Query offset | What | Example |
+|---|---|---|
+| +0 | segment start (x, y, z, 1) | (-432.88, -24.17, 135.52, 1) |
+| +16 | segment end (x, y, z, 1) | (-433.70, -28.21, 135.54, 1): ~4.1 long, mostly down |
+| +32 | 0x01CC0000, 10 (u32s) | the same for every site |
+| +40 | three (address, 0x80) pairs | 0x11C59400, 0x11C59600, 0x11C59800 |
+| +64 | four (address, size) pairs: the descriptor's 0x300-0x360 blocks | 0x11C2F980 / 0x1000, 0x11C31C00 / 0x434, ... |
+| +96 | a per-site word, then an address | 0x00800000, 0x00800E70 ...; 0x11C3199C |
+
+| Result offset | What | Example |
+|---|---|---|
+| +4 | 0x01NN0000: NN counts 1, 2 ... by site | 0x01010000 |
+| +8 | 0x01000000 | |
+| +16, +32 | the segment, copied | |
+| +48 | distance from the start to the hit | 3.020 (start to hit point: 3.02) |
+| +64 | the hit point | (-433.48, -27.13, 135.53) |
+| +80 | the surface normal (unit), then a tiny w | (0.195, 0.981, -0.0008) |
+| +112 | u32: the triangle or surface (to find out) | 0xAD |
+| +120 | u32: 1 (hit?) | |
+
+So each craft casts seven short rays down at the track every frame: hover
+or ground following. Still to learn: the mesh's format (the 16 KB block's
+28-pointer table, the 8 KB and 4.3 KB blocks), which pieces the job fetches
+itself (it issues its own DMA in seven places; HDFURY_JM_TRACE shows them),
+the hit rules (nearest, back faces, ties), the result's other fields, and
+what the game reads back.
+
+**What a job fetches** (HDFURY_JM_TRACE, 1 s of a race: GETs between the
+module's code GET, 0x006B1100 into LS 0x4000, and its 176-byte result PUT).
+First the descriptor's blocks: the query (112 B into LS 0x6000), the 16 KB
+table (0x6400), its own result slot (176 B into 0xAC00, read before it is
+written), the 8 KB block (0xC000) and the three 4.3 KB blocks (0xE000,
+0xF400, 0x10800). Then a walk of ~15 nodes, each one:
+
+- 208 bytes at 0x13Fxxxxx into LS 0xB000 (the node),
+- three 256-byte pieces at 0x11Exxxxx, 0x680 apart, into 0xE000, 0xF400 and
+  0x10800 (the slots the 4.3 KB blocks were loaded into),
+- 896-1,152 bytes at 0x172xxxxx into 0xA400 (likely the triangles).
+
+Consecutive rays start at the same node (0x13F14100) and then part, so it
+walks a spatial structure from one root. ~30 KB of node fetches and ~37 KB
+of fixed blocks a ray; the first job took 182 us. All of it is already in
+guest memory, so a native cast reads it in place. First look at the data (HDFURY_SUBMIT_MEMDUMP, at a
+later moment than the trace, so not the same job's bytes): the 0x172xxxxx
+pieces are triangles -- u16 vertex indices, a few small counts (3, 1; 0x0C,
+0x2E), then xyz float vertices (y -48 to -50: track surface). The 256-byte
+pieces hold 32-bit records like 0x800AFE2F / 0x4010FE34 (a flag 0x80 or
+0x40, an index, 0xFE, an index). The node read as zeros there: the mesh is
+streamed, so a node's buffer holds other data at other times. The bytes
+have to be taken from the job's own GETs (jm_trace's observer sees the
+payload).
+
+**The job's own bytes** (HDFURY_JM_TRACE_BYTES=006B1100,<jobs>: jm_trace.cpp
+keeps every GET and PUT of the first <jobs> RayMesh jobs in <file>.bin;
+analysed offline, never committed). A node, 208 bytes:
+
+| Offset | Contents |
+|---|---|
+| +0x00 | a count (5), then (1, address) x 3 |
+| +0x20 | a flag word, then (address, 0x40) x 3: the three 256-byte pieces fetched next |
+| +0x40 | a unit vector, w 1 |
+| +0x50 | two floats, then bytes that are not floats |
+| +0x60 | another unit vector (often a 0.7071 component), then bytes |
+| +0x70 | two floats, then bytes |
+| +0x80, +0x90 | the node's axis-aligned box, min and max (x, y, z, 1) |
+| +0xA0 | (address, count) x 3 into the triangle piece, e.g. (..E78C, 117), (..E968, 39), (..EA0C, 32) |
+| +0xB8 | small integers (0xFA8A, 0x1D19, 0x748), then bytes |
+
+The triangle pieces start with u16 index runs (20, 22, 21, 21, 22, 23 ...:
+strip-like), the 256-byte pieces with 32-bit records (0x80 or 0x40, an
+index, a 16-bit value). A job visits ~15 nodes (track sections) and their
+boxes contain the ray. The first captured job's answer, to check a native
+cast against: distance 2.825, normal (-0.060, 0.990, 0.124), id 0x83, flag
+1. Native: see below.
+
+**Native (game/raymesh.cpp, the default; HDFURY_RAYMESH=0 for the job,
+=check to compare).** What the job does, worked out from 600 captured jobs
+and its code (clean-room):
+
+- A node's three runs: vertex floats (count = 3 x vertices), a float per
+  vertex, u16 index triples (count = triangles).
+- The answer is the nearest crossing of the segment (t in [0, 1]) with any
+  triangle of the nodes whose boxes it crosses (the job uses a slab test
+  with a 1e-4 epsilon and a coarser node choice, never a narrower one):
+  514 of 514 hits in the capture, distance to 1e-6, point 8e-5, normal
+  1e-7; every miss.
+- A hit writes +8 0x01000000, the segment at +16, the distance (t x length)
+  at +48, the point at +64, the unit normal (e1 x e2) at +80 with a
+  near-zero w, the node's table index at +112 (0x83 = 131: the hit node's
+  slot), at +116 the mean of the floats at (per-vertex run + 12 x vertex
+  index) -- a stride of 12 over a 4-byte array, so indices past a third
+  read other data, flushed to zero: 0, 1/3, 2/3 or 1 x 0x3EAAAAAA (514 of
+  514) -- and 1 at +120.
+- A miss leaves 100000 at +48 and zeros (the slot's +4, craft and ray, kept).
+
+The port does a RayMesh submit itself (job_submit.cpp hands it to
+raymesh.cpp) and submits no job: the casts run on two host threads
+(HDFURY_RAYMESH_THREADS), the node list and boxes read once a frame, and
+the queue's barrier waits for them, then wakes the workers so they pass its
+sync (light_probes.cpp, as for LightProbes). Check mode, a race: 168,000
+casts, all equal but one case -- 6 frames of one ray whose hit at t ~0.9955
+the job records (point, normal, id, flag 1) but leaves +8 at 0 and the
+distance at 100000; native says a plain miss. Laptop, uncapped: RayMesh's
+SPU work goes from 50-67% of a core to 0.2% (the queue's sync wake-ups);
+the casts take ~24 us each, ~0.12 cores; the race plays as before. The
+lifted module is game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree.
+
+Odin (2026-12-20, Linux, plugged in), A-B-B-A in one sitting, uncapped as
+in "Headroom" below (HDFURY_VBLANK_HZ=240, PS3RECOMP_GCM_FLIP_PACING=beat,
+GCM_FLIP_VSYNC_STALL=0, headless), 40 s of race each; clocks 2,227 / 2,246
+MHz in every run:
+
+| Run | RayMesh | Presents/s | Barrier wait on RayMesh, ms/s | Cores busy |
+|---|---|---|---|---|
+| A | native | 133.2 | 50, 20, 22 | 3.37 |
+| B | job | 99.5 | 125, 375, 340 | 3.37 |
+| B | job | 99.8 | 90, 354, 478 | 3.35 |
+| A | native | 128.0 | 40, 35, 28 | 3.35 |
+
+About +30% uncapped, the same CPU doing more frames.
+
+Legion Tab Gen 3 (Snapdragon 8 Gen 3, Android, plugged in), the same
+settings, A-B-B-A after a warm-up race (a fresh install builds the race's
+shaders on its loading screen first), 30 s of race each. Here presents
+are capped by the display, and the race does not hold 60 either way:
+
+| Run | RayMesh | Presents/s | Barrier wait on RayMesh, ms/s |
+|---|---|---|---|
+| A | native | 55.2 | 35, 36, 41 |
+| B | job | 44.9 | 295, 63, 110 |
+| B | job | 47.3 | 197, 208, 66 |
+| A | native | 56.4 | 39, 38, 41 |
+
+About +21%. SweepVolume (90-130 ms/s) is now its largest wait. Casts there: 8.8 us
+each. The barrier's other waits are now SweepVolume (60-100 ms/s) and
+MaintParticles (0-194).

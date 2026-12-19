@@ -114,6 +114,9 @@ void Settings::load(std::string* note)
         if (note) *note = "settings: " + p.generic_string() + " had " + std::to_string(bad) + " unreadable line(s); set aside as settings.ini.bad, defaults used";
         return;
     }
+#ifdef __ANDROID__
+    s.fullscreen = true;   /* always (settings.h): a saved 0 would bring the system bars back */
+#endif
     *this = s;
     if (note) *note = "settings: " + p.generic_string() + " (" + std::to_string(n) + " values)";
 }

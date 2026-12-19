@@ -23,7 +23,14 @@ struct Settings {
      * two choices); the menu shows them 720 first. */
     int resolution = 0;
     int aspect = 0;            /* 0 16:9, 1 16:10, 2 21:9, 3 the display's (next start) */
-    bool fullscreen = false;   /* display mode (desktop) */
+    /* Display mode (desktop). Android is always fullscreen: SDL hides the
+     * status and navigation bars (immersive mode) only for a fullscreen
+     * window, and the setting has no row there. */
+#ifdef __ANDROID__
+    bool fullscreen = true;
+#else
+    bool fullscreen = false;
+#endif
     bool edge_smoothing = true;   /* next start */
     bool vibration = true;
     bool show_fps = false;     /* frame rate in a corner over the game */
