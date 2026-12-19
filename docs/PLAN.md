@@ -1014,7 +1014,11 @@ to **02.51**) into native executables, built on
       host keeps up, slow. Correctness before enhancement.
    3. **High refresh.** By the timing model, probably no decoupling: the
       vblank clock at the display's rate (120, 144 Hz) and a flip completed
-      each vblank. Left: the floor check above; the frames corrupted above
+      each vblank. In (2026-12-19, untested above 60 for correctness):
+      Settings, Display, Frame rate limit: 60 or Display (HDFURY_REFRESH=
+      display); the vblank clock and the adaptive flip pacing (patch 0065)
+      follow the window's display. The laptop's 120 Hz panel: 77-81 fps
+      in a race at first. Left: the floor check above; the frames corrupted above
       60 flips/s (seen again at 120 Hz: a garbled HUD in a screenshot);
       physics, collisions and AI checked at small steps. The original
       decoupling plan, kept in case the floor is 1/60 s: The aim: logic at

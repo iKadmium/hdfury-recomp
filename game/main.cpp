@@ -334,6 +334,13 @@ static volatile LONG g_vblank_thread = 0;
  * FIFO drain, so the game waits where it is, as it would for a stalled RSX;
  * the frame clock shows the last frame again with the menu on it. */
 static std::atomic<int> g_menu_paused{0};
+/* The vblank rate: the PS3's 60 Hz, or the display's (Settings, Display,
+ * Frame rate limit: HDFURY_REFRESH=display), or HDFURY_VBLANK_HZ. The game
+ * steps its world by the vblanks since its last frame, capped near 1/30 s
+ * (docs/PLAN.md, phase 6), so a faster clock gives more frames of the same
+ * real-time race. Set by the main loop once the display is known. */
+static std::atomic<double> g_vblank_hz{60.0};
+extern "C" void cellGcm_set_refresh_hz(double hz);   /* patch 0065: flips may complete that often */
 extern "C" int rsx_vulkan_backend_present_again(void);
 static void vblank_clock(void*)
 {
@@ -345,12 +352,10 @@ static void vblank_clock(void*)
     HANDLE t = CreateWaitableTimerW(NULL, FALSE, NULL);   /* the compat timer is already fine-grained */
 #endif
     LARGE_INTEGER f, n; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&n);
-    /* HDFURY_VBLANK_HZ (experiment): another refresh rate than the PS3's 60. */
-    const char* hz_s = getenv("HDFURY_VBLANK_HZ");
-    const double hz = hz_s && atof(hz_s) > 0 ? atof(hz_s) : 60.0;
-    const double period = (double)f.QuadPart / hz;
+    double period = (double)f.QuadPart / g_vblank_hz.load();
     double next = (double)n.QuadPart + period;
     for (;;) {
+        period = (double)f.QuadPart / g_vblank_hz.load();   /* the rate may change once (the display's) */
         QueryPerformanceCounter(&n);
         double left = next - (double)n.QuadPart;
         if (left > f.QuadPart / 1000.0 * 1.5 && t) {   /* sleep to ~1 ms before, then spin */
@@ -1066,6 +1071,32 @@ static int run_windowed(std::string eboot)
             fflush(stdout);
             fflush(stderr);
             _exit(0);
+        }
+        /* The vblank rate, once: HDFURY_VBLANK_HZ, else the display's with
+         * HDFURY_REFRESH=display (once there is a window to ask about). */
+        static bool refresh_set = false;
+        if (!refresh_set) {
+            double hz = 0;
+            const char* vh = getenv("HDFURY_VBLANK_HZ");
+            const char* rf = getenv("HDFURY_REFRESH");
+            int nwin = 0;
+            SDL_Window** wins = nullptr;
+            if (vh && atof(vh) > 0) hz = atof(vh);
+            else if (!(rf && !strcmp(rf, "display"))) refresh_set = true;   /* 60, as on the PS3 */
+            else if ((wins = SDL_GetWindows(&nwin)) && nwin > 0) {
+                SDL_DisplayID d = SDL_GetDisplayForWindow(wins[0]);
+                if (!d) d = SDL_GetPrimaryDisplay();
+                const SDL_DisplayMode* m = d ? SDL_GetCurrentDisplayMode(d) : nullptr;
+                hz = m && m->refresh_rate > 0 ? m->refresh_rate : 60.0;
+            }
+            SDL_free(wins);
+            if (hz > 0) {
+                hz = (std::min)((std::max)(hz, 30.0), 240.0);
+                g_vblank_hz = hz;
+                cellGcm_set_refresh_hz(hz);
+                fprintf(stderr, "[vblank] %.2f Hz%s\n", hz, vh && atof(vh) > 0 ? " (HDFURY_VBLANK_HZ)" : ", the display's");
+                refresh_set = true;
+            }
         }
         /* until=<screen>: the script waits for that screen of the game's (game_screen.h) */
         if (script_at < script.size() && script[script_at].rfind("until=", 0) == 0 && hdfury_screen() == script[script_at].substr(6)) {

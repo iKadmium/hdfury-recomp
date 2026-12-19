@@ -93,6 +93,7 @@ void Settings::load(std::string* note)
         else if (k == "edge_smoothing") ok = parse_bool(v, &s.edge_smoothing);
         else if (k == "vibration") ok = parse_bool(v, &s.vibration);
         else if (k == "show_fps") ok = parse_bool(v, &s.show_fps);
+        else if (k == "frame_limit") ok = parse_int(v, 0, 1, &s.frame_limit);
         else if (k == "prompts") ok = parse_int(v, 0, 3, &s.prompts);
         else if (k == "swap_confirm") ok = parse_bool(v, &s.swap_confirm);
         else if (k == "volume") ok = parse_int(v, 0, 100, &s.volume);
@@ -134,6 +135,7 @@ void Settings::save() const
       << "start_in=" << start_in << "\n"
       << "shaders=" << shaders << "\n"
       << "show_fps=" << (show_fps ? 1 : 0) << "\n"
+      << "frame_limit=" << frame_limit << "\n"
       << "save_dir=" << save_dir << "\n"
       << "save_dir_used=" << save_dir_used << "\n";
     /* Written beside, then moved over: a crash mid-write leaves the old file. */
@@ -157,6 +159,7 @@ void Settings::apply_at_start() const
 {
     set_env_default("HDFURY_RESOLUTION", resolution == 1 ? "720" : "1080");
     set_env_default("HDFURY_AA", edge_smoothing ? "1" : "0");
+    set_env_default("HDFURY_REFRESH", frame_limit == 1 ? "display" : "60");
     set_env_default("HDFURY_SKIP_INTRO", skip_intro ? "1" : "0");
     set_env_default("HDFURY_LAUNCHER", start_in == 1 ? "0" : "1");
     set_env_default("PS3RECOMP_FULLSCREEN", fullscreen ? "1" : "0");
