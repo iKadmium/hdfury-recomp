@@ -465,6 +465,25 @@ or ground following. Still to learn: the mesh's format (the 16 KB block's
 28-pointer table, the 8 KB and 4.3 KB blocks), which pieces the job fetches
 itself (it issues its own DMA in seven places; HDFURY_JM_TRACE shows them),
 the hit rules (nearest, back faces, ties), the result's other fields, and
-what the game reads back. Then: native casts at the builder (0x001EEA74),
+what the game reads back.
+
+**What a job fetches** (HDFURY_JM_TRACE, 1 s of a race: GETs between the
+module's code GET, 0x006B1100 into LS 0x4000, and its 176-byte result PUT).
+First the descriptor's blocks: the query (112 B into LS 0x6000), the 16 KB
+table (0x6400), its own result slot (176 B into 0xAC00, read before it is
+written), the 8 KB block (0xC000) and the three 4.3 KB blocks (0xE000,
+0xF400, 0x10800). Then a walk of ~15 nodes, each one:
+
+- 208 bytes at 0x13Fxxxxx into LS 0xB000 (the node),
+- three 256-byte pieces at 0x11Exxxxx, 0x680 apart, into 0xE000, 0xF400 and
+  0x10800 (the slots the 4.3 KB blocks were loaded into),
+- 896-1,152 bytes at 0x172xxxxx into 0xA400 (likely the triangles).
+
+Consecutive rays start at the same node (0x13F14100) and then part, so it
+walks a spatial structure from one root. ~30 KB of node fetches and ~37 KB
+of fixed blocks a ray; the first job took 182 us. All of it is already in
+guest memory, so a native cast reads it in place. Next: the node format
+(the 208 bytes and how the walk picks the next), the triangle format, then
+native casts at the builder (0x001EEA74),
 checked against the job, as with LightProbes. The lifted module is
 game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree (4,534 lines).
