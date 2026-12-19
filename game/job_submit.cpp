@@ -137,6 +137,25 @@ void hdfury_job_barrier_passed(uint32_t queue)
         }
         return s;
     };
+    /* HDFURY_SUBMIT_MEMDUMP=<dir>,<ea>:<bytes>[,...] (diagnostics): those guest
+     * bytes, as they are now, into <dir>/<ea>.bin -- for working out formats
+     * offline. Game data: keep it out of the repo. */
+    if (const char* e = getenv("HDFURY_SUBMIT_MEMDUMP"); e && *e) {
+        std::string all(e);
+        const size_t c = all.find(',');
+        const std::string dir = all.substr(0, c);
+        for (size_t at = c; at != std::string::npos && at + 1 < all.size();) {
+            const size_t next = all.find(',', at + 1);
+            const std::string item = all.substr(at + 1, next == std::string::npos ? std::string::npos : next - at - 1);
+            at = next;
+            unsigned ea = 0, n = 0;
+            if (sscanf(item.c_str(), "%x:%u", &ea, &n) != 2 || !plausible(ea) || !n || n > (1u << 20)) continue;
+            char path[1024];
+            snprintf(path, sizeof path, "%s/%08X.bin", dir.c_str(), ea);
+            if (FILE* f = fopen(path, "wb")) { fwrite(vm_base + ea, 1, n, f); fclose(f); }
+        }
+        fprintf(stderr, "[submit-pair] memory dumped to %s\n", dir.c_str());
+    }
     for (const Pair& p : g_pairs) {
         if (!plausible(p.in) || !plausible(p.out)) continue;
         fprintf(stderr, "[submit-pair] site 0x%08X query 0x%08X result 0x%08X:%s%s\n", p.site, p.in, p.out,

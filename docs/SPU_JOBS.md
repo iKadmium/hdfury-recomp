@@ -482,8 +482,15 @@ written), the 8 KB block (0xC000) and the three 4.3 KB blocks (0xE000,
 Consecutive rays start at the same node (0x13F14100) and then part, so it
 walks a spatial structure from one root. ~30 KB of node fetches and ~37 KB
 of fixed blocks a ray; the first job took 182 us. All of it is already in
-guest memory, so a native cast reads it in place. Next: the node format
-(the 208 bytes and how the walk picks the next), the triangle format, then
-native casts at the builder (0x001EEA74),
+guest memory, so a native cast reads it in place. First look at the data (HDFURY_SUBMIT_MEMDUMP, at a
+later moment than the trace, so not the same job's bytes): the 0x172xxxxx
+pieces are triangles -- u16 vertex indices, a few small counts (3, 1; 0x0C,
+0x2E), then xyz float vertices (y -48 to -50: track surface). The 256-byte
+pieces hold 32-bit records like 0x800AFE2F / 0x4010FE34 (a flag 0x80 or
+0x40, an index, 0xFE, an index). The node read as zeros there: the mesh is
+streamed, so a node's buffer holds other data at other times. The bytes
+have to be taken from the job's own GETs (jm_trace's observer sees the
+payload). Next: the node format (the 208 bytes and how the walk picks the
+next), the triangle format, then native casts at the builder (0x001EEA74),
 checked against the job, as with LightProbes. The lifted module is
 game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree (4,534 lines).
