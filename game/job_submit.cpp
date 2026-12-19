@@ -28,6 +28,8 @@
 #include <mutex>
 #include <string>
 #include <tuple>
+#include <vector>
+#include <cstring>
 
 #include "ppu_recomp.h"
 
@@ -45,6 +47,11 @@ uint32_t back_chain(uint32_t sp) { return plausible(sp) ? be32(sp + 4) : 0; }
 std::mutex g_mu;
 std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, unsigned> g_sites;   /* wid, lr, up1, up2 -> calls */
 std::chrono::steady_clock::time_point g_next;
+
+struct Pair { uint32_t in, out, site; };
+std::vector<Pair> g_pairs;    /* HDFURY_SUBMIT_DUMP: queries and their result slots, one batch */
+uint32_t g_pair_queue;
+bool g_pairs_done;
 
 void report_locked(int secs)
 {
@@ -98,5 +105,41 @@ void (func_0047A1A4)(ppu_context* ctx)
                     saved_lr(sp1), (unsigned)ctx->gpr[6], hex.c_str());
         }
     }
+    /* A query and its result, together: noted here (after ~30 s of submits),
+     * printed by the barrier once the queue's jobs are done (hdfury_job_barrier_passed). */
+    if (dump_wid >= 0) {
+        const uint32_t q = (uint32_t)ctx->gpr[4], d = (uint32_t)ctx->gpr[5];
+        static std::atomic<int> seen{0};
+        if (plausible(q) && (int)be32(q + 8) == dump_wid && plausible(d) && seen.fetch_add(1) >= 30 * 3000) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_pairs.size() < 14 && !g_pairs_done) {
+                g_pair_queue = q;
+                g_pairs.push_back({ be32(d + 0x1C), be32(d + 0x4C), saved_lr(back_chain((uint32_t)ctx->gpr[1])) });
+            }
+        }
+    }
     func_0047A1A4_lifted(ctx);
+}
+
+/* light_probes.cpp's barrier, after the game's: the queue's jobs up to its sync are done. */
+void hdfury_job_barrier_passed(uint32_t queue)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_pairs.empty() || g_pairs_done || queue != g_pair_queue) return;
+    g_pairs_done = true;
+    auto words = [](const char* tag, uint32_t ea, uint32_t bytes) {
+        std::string s;
+        for (uint32_t o = 0; o < bytes; o += 4) {
+            const uint32_t w = be32(ea + o);
+            float f; memcpy(&f, &w, 4);
+            char b[64]; snprintf(b, sizeof b, "%s%08X(%g)", o % 16 ? " " : (std::string("\n[submit-pair]   ") + tag + " +" + std::to_string(o) + ": ").c_str(), w, (double)f);
+            s += b;
+        }
+        return s;
+    };
+    for (const Pair& p : g_pairs) {
+        if (!plausible(p.in) || !plausible(p.out)) continue;
+        fprintf(stderr, "[submit-pair] site 0x%08X query 0x%08X result 0x%08X:%s%s\n", p.site, p.in, p.out,
+                words("q", p.in, 112).c_str(), words("r", p.out, 176).c_str());
+    }
 }

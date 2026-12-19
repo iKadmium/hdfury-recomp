@@ -36,6 +36,7 @@
 void func_0004DF2C_lifted(ppu_context* ctx);
 void func_00479C50_lifted(ppu_context* ctx);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+void hdfury_job_barrier_passed(uint32_t queue);   /* job_submit.cpp */
 extern "C" int hdfury_probe_request(uint32_t out, uint32_t w, uint32_t h, const uint32_t* in, const uint16_t* wt);   /* native_render.cpp */
 
 namespace {
@@ -230,5 +231,6 @@ void (func_00479C50)(ppu_context* ctx)
         g_kicks++;
     }
     func_00479C50_lifted(ctx);
+    hdfury_job_barrier_passed(q);   /* job_submit.cpp (diagnostics) */
     g_need_token.store(true);
 }

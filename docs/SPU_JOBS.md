@@ -435,7 +435,36 @@ half that varies, and a main-memory address. Then a parameter block at LS
 | 0x300 | 0x800 (8 K) | 0x11C2F980 | same | |
 | 0x320, 0x340, 0x360 | 0x434 (4,304) each | 0x11C31C00, 0x11C3EF80, 0x11C4C300 | same | |
 
-Next: the query's 112 bytes and the 176-byte result (dumped after the
-barrier), what the game reads from the result, and the job's semantics from
-the lifted module (the oracle): then native ray casts at the builder, checked
-against the job, as with LightProbes.
+**A segment against the collision mesh, nearest hit.** A query and its
+result, dumped together once the queue's barrier passed (HDFURY_SUBMIT_DUMP
+also pairs them: job_submit.cpp notes them at the submit, the barrier in
+light_probes.cpp prints them). Big-endian, floats unless said:
+
+| Query offset | What | Example |
+|---|---|---|
+| +0 | segment start (x, y, z, 1) | (-432.88, -24.17, 135.52, 1) |
+| +16 | segment end (x, y, z, 1) | (-433.70, -28.21, 135.54, 1): ~4.1 long, mostly down |
+| +32 | 0x01CC0000, 10 (u32s) | the same for every site |
+| +40 | three (address, 0x80) pairs | 0x11C59400, 0x11C59600, 0x11C59800 |
+| +64 | four (address, size) pairs: the descriptor's 0x300-0x360 blocks | 0x11C2F980 / 0x1000, 0x11C31C00 / 0x434, ... |
+| +96 | a per-site word, then an address | 0x00800000, 0x00800E70 ...; 0x11C3199C |
+
+| Result offset | What | Example |
+|---|---|---|
+| +4 | 0x01NN0000: NN counts 1, 2 ... by site | 0x01010000 |
+| +8 | 0x01000000 | |
+| +16, +32 | the segment, copied | |
+| +48 | distance from the start to the hit | 3.020 (start to hit point: 3.02) |
+| +64 | the hit point | (-433.48, -27.13, 135.53) |
+| +80 | the surface normal (unit), then a tiny w | (0.195, 0.981, -0.0008) |
+| +112 | u32: the triangle or surface (to find out) | 0xAD |
+| +120 | u32: 1 (hit?) | |
+
+So each craft casts seven short rays down at the track every frame: hover
+or ground following. Still to learn: the mesh's format (the 16 KB block's
+28-pointer table, the 8 KB and 4.3 KB blocks), which pieces the job fetches
+itself (it issues its own DMA in seven places; HDFURY_JM_TRACE shows them),
+the hit rules (nearest, back faces, ties), the result's other fields, and
+what the game reads back. Then: native casts at the builder (0x001EEA74),
+checked against the job, as with LightProbes. The lifted module is
+game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree (4,534 lines).
