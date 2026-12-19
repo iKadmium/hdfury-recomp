@@ -130,7 +130,7 @@ OS), the controller is found with or without Steam running.
 ### Settings
 
 Settings (in the launcher, and from the Select menu in the game): Display
-(resolution, display mode with a 10 s "Keep this display mode?", edge
+(resolution, aspect ratio, display mode with a 10 s "Keep this display mode?", edge
 smoothing), Controls (vibration, button prompts, swap confirm and back),
 Audio (volume), Saves (the save folder) and General (skip intro, start in
 the launcher or the game). They are saved as they change, in `settings.ini`:
@@ -138,7 +138,7 @@ the launcher or the game). They are saved as they change, in `settings.ini`:
 (default `~/.config/hdfury-recomp`) elsewhere; `HDFURY_CONFIG_DIR` picks
 another folder. A file that cannot be read is set aside as
 `settings.ini.bad` and the defaults used. Environment variables still win
-over the file (`HDFURY_RESOLUTION`, `HDFURY_AA`, `HDFURY_SKIP_INTRO`,
+over the file (`HDFURY_RESOLUTION`, `HDFURY_ASPECT`, `HDFURY_AA`, `HDFURY_SKIP_INTRO`,
 `HDFURY_LAUNCHER`, `PS3RECOMP_FULLSCREEN`).
 ### Saves
 

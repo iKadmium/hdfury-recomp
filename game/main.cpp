@@ -71,7 +71,9 @@ void hdfury_android_saves_folder(const std::string& chosen);
 void hdfury_android_saves_flush();
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -203,14 +205,87 @@ extern "C" int  rsx_null_backend_pump_messages(void);
 #define VM_SIZE       0x100010000ull   /* the full 32-bit guest space + a 64K guard */
 #define STACK_TOP     0x0FF00000u      /* main-thread stack, below the 0x10000000 segment */
 #define STACK_SIZE    0x00100000u      /* what the main thread is told it has */
-/* The display mode the console reports, which the game follows: 1080p, or 720p
- * with HDFURY_RESOLUTION=720. Also the window's size. */
+/* The picture's size and shape (Settings, Display: Resolution and Aspect
+ * ratio; docs/RENDERER.md, "Resolution and aspect ratio"), from
+ * HDFURY_RESOLUTION -- 720, 1080 (the default), 1440, 2160 or any line
+ * count, "display" (the screen's), or <w>x<h> -- and HDFURY_ASPECT: 16:9
+ * (the default), 16:10, 21:9, any <a>:<b> or number, or "display".
+ *
+ * The game renders for the display mode the console reports: 720p for 720
+ * lines or fewer, else 1080p (also the window's first size). Its
+ * display-shaped targets are drawn at the chosen size instead
+ * (rsx_render_scale.h), and the race camera follows the shape. */
 extern "C" void cellVideoOut_set_resolution(uint8_t resolutionId);   /* cellVideoOut.c */
-static bool display_1080()
+struct RenderShape {
+    bool game_1080 = true;
+    uint32_t w = 1920, h = 1080;   /* the host size of the display-shaped targets */
+    float aspect = 16.0f / 9.0f;   /* the race camera's */
+};
+
+/* The primary display's desktop size in pixels; false without one. */
+static bool display_pixels(uint32_t* w, uint32_t* h)
 {
-    static const bool on = !(getenv("HDFURY_RESOLUTION") && atoi(getenv("HDFURY_RESOLUTION")) == 720);
-    return on;
+    const bool was = SDL_WasInit(SDL_INIT_VIDEO) != 0;
+    if (!was && !SDL_InitSubSystem(SDL_INIT_VIDEO)) return false;
+    const SDL_DisplayID d = SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode* m = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
+    bool ok = false;
+    if (m && m->w > 0 && m->h > 0) {
+        const float pd = m->pixel_density > 0 ? m->pixel_density : 1.0f;
+        *w = (uint32_t)lroundf((float)m->w * pd);
+        *h = (uint32_t)lroundf((float)m->h * pd);
+        if (*w < *h) std::swap(*w, *h);   /* a handheld that reports itself upright */
+        ok = true;
+    }
+    if (!was) SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return ok;
 }
+
+static const RenderShape& render_shape()
+{
+    static const RenderShape shape = [] {
+        RenderShape r;
+        const char* res = getenv("HDFURY_RESOLUTION");
+        const char* asp = getenv("HDFURY_ASPECT");
+        const bool want_display = (res && !strcmp(res, "display")) || (asp && !strcmp(asp, "display"));
+        uint32_t dw = 0, dh = 0;
+        const bool have_display = want_display && display_pixels(&dw, &dh);
+        if (want_display && !have_display) fprintf(stderr, "[boot] render: no display to match; 1080 lines, 16:9\n");
+
+        double aspect = 16.0 / 9.0;
+        if (asp && !strcmp(asp, "display")) {
+            if (have_display) aspect = (double)dw / (double)dh;
+        } else if (asp && *asp) {
+            double a = 0, b = 0;
+            if (sscanf(asp, "%lf:%lf", &a, &b) == 2 && a > 0 && b > 0) aspect = a / b;
+            else if (atof(asp) > 0) aspect = atof(asp);
+            if (a == 21 && b == 9) aspect = 64.0 / 27.0;   /* 21:9 as screens have it: 2560x1080, 5120x2160 */
+        }
+        aspect = (std::min)((std::max)(aspect, 1.25), 3.6);   /* 5:4 to 32:9 */
+
+        uint32_t w = 0, h = 1080;
+        unsigned ew = 0, eh = 0;
+        if (res && sscanf(res, "%ux%u", &ew, &eh) == 2 && ew > 0 && eh > 0) {
+            w = ew;   /* a size given outright: its own shape */
+            h = eh;
+            aspect = (double)ew / (double)eh;
+        } else if (res && !strcmp(res, "display")) {
+            if (have_display) h = dh;
+        } else if (res && atoi(res) > 0) {
+            h = (uint32_t)atoi(res);
+        }
+        h = (std::min)((std::max)(h, 360u), 4320u);
+        if (!w) w = (uint32_t)lround((double)h * aspect / 2.0) * 2;   /* even */
+        w = (std::min)((std::max)(w, 320u), 16384u);
+        r.game_1080 = h > 720;
+        r.w = w;
+        r.h = h;
+        r.aspect = (float)aspect;
+        return r;
+    }();
+    return shape;
+}
+static bool display_1080() { return render_shape().game_1080; }
 
 /* ---------------------------------------------------------------------------
  * Frame clock
@@ -1252,16 +1327,13 @@ int main(int argc, char** argv)
 #endif
     }
     if (display_1080()) cellVideoOut_set_resolution(1);   /* CELL_VIDEO_OUT_RESOLUTION_1080 */
-    /* HDFURY_RENDER_SIZE=<w>x<h> (e.g. 2560x1440): the game still renders for
-     * its display mode, and its display-sized targets are drawn that size
-     * instead (rsx_render_scale.h; another aspect than 16:9 stretches until
-     * the camera follows). */
+    /* The game still renders for its display mode; its display-sized targets
+     * are drawn at the chosen size (render_shape; rsx_render_scale.h). */
     {
-        const uint32_t dw = display_1080() ? 1920u : 1280u, dh = display_1080() ? 1080u : 720u;
-        unsigned rw = 0, rh = 0;
-        if (const char* e = getenv("HDFURY_RENDER_SIZE"); e && sscanf(e, "%ux%u", &rw, &rh) == 2 && rw >= 320 && rh >= 180 &&
-                                                          rw <= 16384 && rh <= 16384)
-            rsx_render_scale_set((float)rw / (float)dw, (float)rh / (float)dh, dw, dh);
+        const RenderShape& r = render_shape();
+        const uint32_t dw = r.game_1080 ? 1920u : 1280u, dh = r.game_1080 ? 1080u : 720u;
+        if (r.w != dw || r.h != dh) rsx_render_scale_set((float)r.w / (float)dw, (float)r.h / (float)dh, dw, dh);
+        printf("[boot] render: %ux%u (aspect %.3f), the game at %s\n", r.w, r.h, (double)r.aspect, r.game_1080 ? "1080p" : "720p");
     }
     /* The audio mixer SPU task relocates DSP plugins into local store at run
      * time and calls them (LS 0x37xxx-0x39xxx). No lift can exist for those,
@@ -1431,6 +1503,23 @@ static int boot_game(const std::string& eboot)
     }
 
     uint32_t entry = ppu_load_elf(eboot.c_str());
+    /* The race camera's aspect ratio (render_shape): the float at 0x732878,
+     * 16/9 in build 02.51. Another value keeps the vertical field of view and
+     * widens or narrows the horizontal one. Only written over 16/9, so
+     * another build's image is left alone. */
+    if (entry && render_shape().aspect != 16.0f / 9.0f) {
+        extern uint8_t* vm_base;
+        uint8_t* p = vm_base + 0x732878u;
+        const uint32_t was = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+        if (was == 0x3FE38E39u) {   /* 16/9 */
+            const float a = render_shape().aspect;
+            uint32_t bits;
+            memcpy(&bits, &a, 4);
+            p[0] = (uint8_t)(bits >> 24); p[1] = (uint8_t)(bits >> 16); p[2] = (uint8_t)(bits >> 8); p[3] = (uint8_t)bits;
+        } else {
+            fprintf(stderr, "[boot] render: the camera's aspect is not where build 02.51 has it (0x%08X); left at 16:9\n", was);
+        }
+    }
     /* HDFURY_POKE_F32=<addr>=<value>[,...] (developer aid): big-endian floats
      * written into the loaded image, e.g. to try a constant's effect. */
     if (const char* e = getenv("HDFURY_POKE_F32"); e && *e && entry) {

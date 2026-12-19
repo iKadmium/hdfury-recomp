@@ -276,7 +276,7 @@ methods that need it (patch 0043; uploads set a flag). Odin, 720p, A-B-B-A
 without / with both: RSX work p50 9.9 / 8.5 / 8.5 / 9.7 ms, GPU ~338 / 247 /
 251 / 306 Mcycles a second.
 
-## 1080p (the default; `HDFURY_RESOLUTION=720`)
+## 1080p (the default; `HDFURY_RESOLUTION=720` for 720p)
 
 A plain launch is now 1080p, full width, drawn natively with edges smoothed.
 `HDFURY_NATIVE=0` is the engine (on the laptop at 1080p: 39 fps against 52).
@@ -732,7 +732,7 @@ Goal: 16:9, 16:10 and 21:9 at 720, 1080, 1440 and 2160 lines, built so
 dynamic resolution scaling can follow. Branch `render/resolution`.
 
 **How it works.** The game keeps rendering for its display mode (1920x1080,
-or 1280x720 with `HDFURY_RESOLUTION=720`). Its display-shaped targets are
+or 1280x720 for 720 lines or fewer). Its display-shaped targets are
 drawn at another size on the host: the scene, the post chain and the display
 buffer (patch 0066, `rsx_render_scale.{h,c}`). A target is scaled when it is
 16:9 (or 32:9, the 720p 2x sample grid) and at least a quarter of the
@@ -781,29 +781,44 @@ at 16:9; 2560x1080 with aspect 64/27; 1920x1200 with aspect 1.6. Scene,
 HUD, shadows, reflections and exposure all correct. The laptop manages
 about 29 FPS at 1440p and about 32 FPS at 2160p.
 
-**Developer switches** (until the settings exist):
+**Settings** (Display tab, at the next start): Resolution (720p, 1080p,
+1440p, 2160p, Display) is the line count; Aspect ratio (16:9, 16:10, 21:9,
+Display) sets the width. 21:9 is 64:27 (2560x1080, 5120x2160); Display is
+the primary screen's desktop size, read once at start. They reach the game
+as `HDFURY_RESOLUTION` (720, 1080, 1440, 2160, any line count, `display`,
+or `<w>x<h>` outright) and `HDFURY_ASPECT` (`16:9`, `16:10`, `21:9`, any
+`<a>:<b>` or number, `display`); the environment wins over the file.
+`render_shape()` in `game/main.cpp` turns them into the game's display mode
+(720p for 720 lines or fewer, else 1080p), the render size
+(`rsx_render_scale_set`) and the camera aspect, written at `0x732878` after
+the load only if 16/9 is there (another build is left alone). The log says
+`[boot] render: <w>x<h> (aspect <a>), the game at <mode>`.
 
-- `HDFURY_RENDER_SIZE=<w>x<h>`: the host size of the display-shaped
-  targets (`game/main.cpp`).
-- `HDFURY_POKE_F32=0x732878=<aspect>`: the camera aspect; any
-  `<addr>=<float>` list is written after the ELF loads.
+Checked on the laptop, in a race, from settings.ini: 720 lines at 21:9
+(1706x720, the game's 720p mode with a horizontal scale: new) and 1080
+lines at Display (this screen is 3440x1440: 2580x1080 at 43:18). In the
+720/21:9 shot the weapon name under LAP read "achine Gun", cut at its left:
+maybe its slide-in, maybe a clip rectangle the HUD mapping misses. Worth a
+look side by side with 16:9.
+
+**Developer switches:**
+
+- `HDFURY_POKE_F32=<addr>=<float>[,...]`: floats written after the ELF
+  loads (after the camera aspect, so it can override it).
 - `HDFURY_SCALE_LOG=1`: each new draw size, target and scale, from the
   engine and native paths.
 - `HDFURY_GAME_SCRIPT="until=InGame,wait=30,shot=<file>.ppm"` takes a
   screenshot in a race. The overlay must be drawing something for the shot
   to be saved, so add `HDFURY_SHOW_FPS=1`. Shots are the window's size,
-  scaled down from the render size.
+  scaled down from the render size. `tools/drive-to-race.sh` gets there
+  (with `PS3RECOMP_VK_WINDOW=1`, and 60 s after InGame for the shot).
 
 **Next.**
 
 1. **Culling:** a longer 21:9 run watching for objects popping in at the
    sides. The game's culling may use its own aspect or field of view; none
    was seen in single shots.
-2. **Settings:** Resolution (720 / 1080 / 1440 / 2160 / match window) and
-   Aspect (16:9 / 16:10 / 21:9 / match display), at the next start. They set
-   the render size (`rsx_render_scale_set`) and write the camera aspect at
-   `0x732878` after load. 720 uses the game's own 720p mode with no scale.
-   The two developer switches then go.
+2. **Settings:** done (above).
 3. **Window fit:** a render shape different from the window's is stretched
    by the present blit (`vk_eng_present`); it should be letterboxed.
 4. **16:10, optional:** "Vert+" (keep the horizontal field of view, show

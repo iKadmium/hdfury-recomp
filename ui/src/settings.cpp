@@ -88,7 +88,8 @@ void Settings::load(std::string* note)
         if (eq == std::string::npos) { bad++; continue; }
         const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
         bool ok = true;
-        if (k == "resolution") ok = parse_int(v, 0, 1, &s.resolution);
+        if (k == "resolution") ok = parse_int(v, 0, 4, &s.resolution);
+        else if (k == "aspect") ok = parse_int(v, 0, 3, &s.aspect);
         else if (k == "fullscreen") ok = parse_bool(v, &s.fullscreen);
         else if (k == "edge_smoothing") ok = parse_bool(v, &s.edge_smoothing);
         else if (k == "vibration") ok = parse_bool(v, &s.vibration);
@@ -125,6 +126,7 @@ void Settings::save() const
     std::ostringstream o;
     o << "# hdfury-recomp settings (the Settings menu writes this file)\n"
       << "resolution=" << resolution << "\n"
+      << "aspect=" << aspect << "\n"
       << "fullscreen=" << (fullscreen ? 1 : 0) << "\n"
       << "edge_smoothing=" << (edge_smoothing ? 1 : 0) << "\n"
       << "vibration=" << (vibration ? 1 : 0) << "\n"
@@ -157,7 +159,10 @@ void Settings::changed()
 
 void Settings::apply_at_start() const
 {
-    set_env_default("HDFURY_RESOLUTION", resolution == 1 ? "720" : "1080");
+    static const char* const lines[] = {"1080", "720", "1440", "2160", "display"};
+    static const char* const shapes[] = {"16:9", "16:10", "21:9", "display"};
+    set_env_default("HDFURY_RESOLUTION", lines[resolution >= 0 && resolution <= 4 ? resolution : 0]);
+    set_env_default("HDFURY_ASPECT", shapes[aspect >= 0 && aspect <= 3 ? aspect : 0]);
     set_env_default("HDFURY_AA", edge_smoothing ? "1" : "0");
     set_env_default("HDFURY_REFRESH", frame_limit == 1 ? "display" : "60");
     set_env_default("HDFURY_SKIP_INTRO", skip_intro ? "1" : "0");
