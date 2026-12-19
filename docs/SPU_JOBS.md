@@ -559,6 +559,20 @@ MHz in every run:
 | B | job | 99.8 | 90, 354, 478 | 3.35 |
 | A | native | 128.0 | 40, 35, 28 | 3.35 |
 
-About +30% uncapped, the same CPU doing more frames. Casts there: 8.8 us
+About +30% uncapped, the same CPU doing more frames.
+
+Legion Tab Gen 3 (Snapdragon 8 Gen 3, Android, plugged in), the same
+settings, A-B-B-A after a warm-up race (a fresh install builds the race's
+shaders on its loading screen first), 30 s of race each. Here presents
+are capped by the display, and the race does not hold 60 either way:
+
+| Run | RayMesh | Presents/s | Barrier wait on RayMesh, ms/s |
+|---|---|---|---|
+| A | native | 55.2 | 35, 36, 41 |
+| B | job | 44.9 | 295, 63, 110 |
+| B | job | 47.3 | 197, 208, 66 |
+| A | native | 56.4 | 39, 38, 41 |
+
+About +21%. SweepVolume (90-130 ms/s) is now its largest wait. Casts there: 8.8 us
 each. The barrier's other waits are now SweepVolume (60-100 ms/s) and
 MaintParticles (0-194).
