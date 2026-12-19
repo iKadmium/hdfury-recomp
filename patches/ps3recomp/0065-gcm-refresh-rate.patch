@@ -1,0 +1,20 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -898,7 +898,15 @@
+  * count, vblank interrupt and handler stay on the ticker. Completions are
+  * polled wherever one may have become possible: after each drain, on the
+  * beat, and while the guest waits on or polls the flip status. */
+-#define GCM_FLIP_PERIOD_NS 16666667ull
++/* The display period (local patch): the PS3's 60 Hz unless a port's vblank
++ * clock runs at another rate (a high-refresh display), when flips may
++ * complete as often as its ticks. */
++static volatile u64 s_flip_period_ns = 16666667ull;   /* one aligned word: a plain load or store is whole */
++void cellGcm_set_refresh_hz(double hz)
++{
++    if (hz >= 20.0 && hz <= 500.0) s_flip_period_ns = (u64)(1e9 / hz);
++}
++#define GCM_FLIP_PERIOD_NS (s_flip_period_ns)
+ static int s_flip_done_any;
+ static u64 s_flip_done_ns;
+ static unsigned long long s_flip_adaptive_completions;

@@ -990,10 +990,38 @@ to **02.51**) into native executables, built on
       its time step (the vblank/flip counter, `sys_time_get_system_time`, a
       timebase read). That separates a variable step capped near 1/30 s from
       a fixed step per frame.
+      Measured (2026-12-19, laptop, Talon's Junction): the lap timer against
+      wall time over ~21 s, with the vblank clock at other rates
+      (HDFURY_VBLANK_HZ; HDFURY_GAME_SCRIPT "until=InGame,wait=..,shot=.."
+      for the screenshots). The vblank handler's stamp follows the clock
+      (16.67 / 33.3 / 8.4 ms, HDFURY_VBL_PROBE).
+      | Vblank | fps | Race time per wall second |
+      |---|---|---|
+      | 60 Hz | 55-60 | 0.98 |
+      | 60 Hz | 30-42 | 0.94 |
+      | 30 Hz | 27-29 | 0.90 (the share of frames made) |
+      | 120 Hz, flips on every tick | 38-64 | 0.96 |
+      So the step is the time since the last frame, counted in vblanks, and
+      capped at about 1/30 s: no fixed 1/60 step. With the clock at 120 Hz
+      the race keeps real time. Below 30 fps the race slows (the cap: 15 fps,
+      0.53x); above the vblank rate it runs fast (uncapped at 60 Hz vblank:
+      frames of zero or one vblank, at least one counted). Not shown yet:
+      that a frame shorter than 1/60 s counts one 120 Hz vblank and not a
+      1/60 s floor (the laptop never rendered faster than 64 fps here; the
+      Odin, which reached 80-110 uncapped, can).
    2. **60 Hz pacing.** Pace flips to the PS3's 60 Hz vblank so the game
       neither runs fast (the intro presents ~115/s unpaced) nor, once the
       host keeps up, slow. Correctness before enhancement.
-   3. **Decouple rendering from logic (high refresh).** The aim: logic at
+   3. **High refresh.** By the timing model, probably no decoupling: the
+      vblank clock at the display's rate (120, 144 Hz) and a flip completed
+      each vblank. In (2026-12-19, untested above 60 for correctness):
+      Settings, Display, Frame rate limit: 60 or Display (HDFURY_REFRESH=
+      display); the vblank clock and the adaptive flip pacing (patch 0065)
+      follow the window's display. The laptop's 120 Hz panel: 77-81 fps
+      in a race at first. Left: the floor check above; the frames corrupted above
+      60 flips/s (seen again at 120 Hz: a garbled HUD in a screenshot);
+      physics, collisions and AI checked at small steps. The original
+      decoupling plan, kept in case the floor is 1/60 s: The aim: logic at
       the rate the game was built for, rendering at the display's (120, 144
       Hz, VRR) without changing how the game plays. It's not 2008 any more.
       - With a capped variable step: run uncapped above 60 and keep the cap
@@ -1105,9 +1133,10 @@ to **02.51**) into native executables, built on
      and on Android mirrored to a folder in shared storage (docs/MENUS.md,
      "Settings"); first run on Android reads the disc image the system picker
      gives (a content:// address).
+   - Done: the AppImages (x86-64 and ARM64) and the Windows build as a single
+     zip.
    - Still to do: on Android, "I have the files" for the updates (a content://
-     folder); release defaults and settings; the Windows zip self-contained
-     (the C++ runtime, no D3D12); SDL3; the AppImages.
+     folder); release defaults and settings.
 
 ## Open questions
 

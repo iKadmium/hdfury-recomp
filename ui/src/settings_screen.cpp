@@ -33,6 +33,11 @@ void SettingsScreen::build()
     display.rows.push_back({"aa", "Edge smoothing", "Smooths jagged edges on the track and ships. Costs a little GPU time.",
                             {"Off", "On"}, false, false, false, true,
                             [&s] { return s.edge_smoothing ? 1 : 0; }, [&s](int v) { s.edge_smoothing = v == 1; }});
+    display.rows.push_back({"limit", "Frame rate limit",
+                            "60 is the game as it was made. Display runs it as fast as your screen refreshes (120 or 144 Hz, say), "
+                            "with the race still in real time, if the device keeps up.",
+                            {"60", "Display"}, false, false, false, true,
+                            [&s] { return s.frame_limit; }, [&s](int v) { s.frame_limit = v; }});
     display.rows.push_back({"fps", "Frame rate",
                             "Shows frames per second, and how long a frame takes on average, at the top of the screen over the game.",
                             {"Off", "On"}, false, false, false, false,

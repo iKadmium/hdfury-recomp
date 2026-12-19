@@ -23,6 +23,7 @@ struct Settings {
     bool edge_smoothing = true;   /* next start */
     bool vibration = true;
     bool show_fps = false;     /* frame rate in a corner over the game */
+    int frame_limit = 0;       /* 0: 60 fps, as on the PS3; 1: the display's refresh rate (next start) */
     int prompts = 0;           /* 0 automatic, 1 Xbox, 2 PlayStation, 3 Nintendo */
     bool swap_confirm = false; /* the menus: east confirms, south goes back */
     int volume = 100;          /* 0-100 */
