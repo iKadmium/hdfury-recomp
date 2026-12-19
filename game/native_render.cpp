@@ -197,6 +197,7 @@ struct Vk {
     PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
     VkPhysicalDeviceMemoryProperties memprops{};
     VkShaderModule vs = VK_NULL_HANDLE;
+    VkPipelineCache cache = VK_NULL_HANDLE;   /* rsx_vk_native_ctx::pipeline_cache */
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::map<VkFormat, VkRenderPass> passes;
     std::map<VkImageView, VkFramebuffer> fbs;
@@ -220,6 +221,7 @@ bool vk_init(const rsx_vk_native_ctx* c)
     auto gdpa = (PFN_vkGetDeviceProcAddr)c->get_instance_proc(c->instance, "vkGetDeviceProcAddr");
     if (!gdpa) return false;
     g_vk.dev = c->device;
+    g_vk.cache = c->pipeline_cache;   /* the backend's, kept on disk */
 #define LOAD(n) g_vk.n = (PFN_vk##n)gdpa(c->device, "vk" #n); if (!g_vk.n) { fprintf(stderr, "[native] no vk" #n "\n"); return false; }
     LOAD(CreateShaderModule) LOAD(CreatePipelineLayout) LOAD(CreateGraphicsPipelines) LOAD(CreateRenderPass)
     LOAD(CreateFramebuffer) LOAD(CmdBeginRenderPass) LOAD(CmdEndRenderPass) LOAD(CmdBindPipeline)
@@ -324,7 +326,8 @@ VkPipeline pipeline(VkRenderPass rp, const rsx_be_render_state& rs)
     gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy;
     gi.layout = g_vk.layout; gi.renderPass = rp;
     VkPipeline p = VK_NULL_HANDLE;
-    if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    if (g_vk.CreateGraphicsPipelines(g_vk.dev, g_vk.cache, 1, &gi, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    rsx_vulkan_backend_pipeline_cache_built();   /* saved with the backend's */
     g_vk.pipes[key] = p;
     return p;
 }
@@ -827,7 +830,8 @@ NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool g
     gi.pDepthStencilState = &S.ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy;
     gi.layout = np.layout; gi.renderPass = rp;
     { const uint64_t t0 = clk_ns();
-      if (g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &np.pipe) != VK_SUCCESS) np.pipe = VK_NULL_HANDLE;
+      if (g_vk.CreateGraphicsPipelines(g_vk.dev, g_vk.cache, 1, &gi, nullptr, &np.pipe) != VK_SUCCESS) np.pipe = VK_NULL_HANDLE;
+      rsx_vulkan_backend_pipeline_cache_built();   /* saved with the backend's */
       g_c_pipe.add(clk_ns() - t0); }
     g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
     g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
@@ -1907,7 +1911,8 @@ bool probe_init(const rsx_vk_native_ctx* c)
     VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
     gi.pDepthStencilState = &dss;   /* (no depth attachment, but a driver here wants one) */
     gi.layout = g_pg.pl; gi.renderPass = g_pg.pass;
-    { const VkResult pr = g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &g_pg.pipe);
+    { const VkResult pr = g_vk.CreateGraphicsPipelines(g_vk.dev, g_vk.cache, 1, &gi, nullptr, &g_pg.pipe);
+      rsx_vulkan_backend_pipeline_cache_built();
       if (pr != VK_SUCCESS) return false; }
     g_pg.ready = true; g_pg.failed = false;
     return true;
