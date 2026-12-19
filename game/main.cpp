@@ -46,7 +46,8 @@
 #include "port_extension.h"   /* optional build extensions (PORT_EXTENSIONS) */
 #include "data_paths.h"       /* where the game's files are */
 #include "shader_prep.h"
-#include "shader_job.h"      /* preparing the shaders ahead of time */
+#include "shader_job.h"
+#include "game_screen.h"      /* preparing the shaders ahead of time */
 #include "hdfury/ui/shell.h"   /* the window and the menus */
 #include "hdfury/ui/game_menu.h"   /* the menu over the game */
 #include "hdfury/ui/settings.h"    /* the player's settings */
@@ -1066,7 +1067,13 @@ static int run_windowed(std::string eboot)
             fflush(stderr);
             _exit(0);
         }
-        if (script_at < script.size() && SDL_GetTicks() >= script_next) {
+        /* until=<screen>: the script waits for that screen of the game's (game_screen.h) */
+        if (script_at < script.size() && script[script_at].rfind("until=", 0) == 0 && hdfury_screen() == script[script_at].substr(6)) {
+            fprintf(stderr, "[menus] game script: %s reached\n", script[script_at].c_str());
+            script_at++;
+            script_next = SDL_GetTicks();
+        }
+        if (script_at < script.size() && script[script_at].rfind("until=", 0) != 0 && SDL_GetTicks() >= script_next) {
             const std::string& st = script[script_at++];
             fprintf(stderr, "[menus] game script: %s\n", st.c_str());
             script_next = SDL_GetTicks() + 1000;
