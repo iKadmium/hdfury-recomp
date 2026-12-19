@@ -1431,6 +1431,31 @@ static int boot_game(const std::string& eboot)
     }
 
     uint32_t entry = ppu_load_elf(eboot.c_str());
+    /* HDFURY_POKE_F32=<addr>=<value>[,...] (developer aid): big-endian floats
+     * written into the loaded image, e.g. to try a constant's effect. */
+    if (const char* e = getenv("HDFURY_POKE_F32"); e && *e && entry) {
+        extern uint8_t* vm_base;
+        std::string all(e);
+        size_t at = 0;
+        while (at < all.size()) {
+            size_t end = all.find(',', at);
+            if (end == std::string::npos) end = all.size();
+            const std::string item = all.substr(at, end - at);
+            const size_t eq = item.find('=');
+            if (eq != std::string::npos) {
+                const uint32_t addr = (uint32_t)strtoul(item.substr(0, eq).c_str(), nullptr, 16);
+                const float v = (float)atof(item.substr(eq + 1).c_str());
+                uint32_t bits;
+                memcpy(&bits, &v, 4);
+                if (addr && addr < 0x40000000u) {
+                    vm_base[addr] = (uint8_t)(bits >> 24); vm_base[addr + 1] = (uint8_t)(bits >> 16);
+                    vm_base[addr + 2] = (uint8_t)(bits >> 8); vm_base[addr + 3] = (uint8_t)bits;
+                    fprintf(stderr, "[poke] 0x%08X = %g\n", addr, (double)v);
+                }
+            }
+            at = end + 1;
+        }
+    }
     if (!entry) {
         fprintf(stderr, "ERROR: could not load %s\n", eboot.c_str());
         return 1;
