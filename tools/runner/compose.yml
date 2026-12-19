@@ -1,0 +1,29 @@
+# The release runner, on the build machine (tools/runner/README.md):
+#   cd tools/runner && docker compose up -d --build
+# It waits for a release job (.github/workflows/release.yml), builds the
+# packages, attaches them to the release, and registers again for the next.
+name: hdfury-runner
+services:
+  runner:
+    build:
+      context: ../..
+      dockerfile: .devcontainer/Dockerfile
+      target: runner
+    image: hdfury/runner
+    restart: unless-stopped
+    environment:
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-iKadmium/hdfury-recomp}
+      RUNNER_NAME: ${RUNNER_NAME:-hdfury-release}
+      RUNNER_PAT: ${RUNNER_PAT:?set RUNNER_PAT in tools/runner/.env (see README.md)}
+    volumes:
+      # The checkout and its build trees (build/<preset>), kept between
+      # releases: a release rebuilds what changed, not everything.
+      - work:/work
+      - ccache:/ccache
+      # The Android release key (tools/android/make-release-key.sh), read-only:
+      # android-release.jks and android-release.env, where build-release.sh
+      # looks for them ($HOME/.hdfury). Never in GitHub secrets.
+      - ${HDFURY_ANDROID_KEY_DIR:?set HDFURY_ANDROID_KEY_DIR in tools/runner/.env}:/home/runner/.hdfury:ro
+volumes:
+  work:
+  ccache:

@@ -1,0 +1,66 @@
+# Release packages: when a release is published, the self-hosted runner on the
+# build machine (tools/runner/README.md) builds the packages for its tag and
+# attaches them. Publish it as a pre-release; the flag is cleared once the
+# packages are on it. Actions -> release -> Run workflow rebuilds a tag.
+#
+# Locked to the repository owner: the job runs only for releases the owner
+# made and runs the owner started (by account id, which a rename keeps), and
+# only on the runner labelled hdfury-release (it has no other labels). Fork
+# pull requests need approval before any workflow runs (repository setting).
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag to build (the release must exist)
+        required: true
+
+permissions:
+  contents: write   # attach the packages to the release
+
+# One release build at a time; a second waits rather than cancelling.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.actor_id == 11450259 &&
+      (github.event_name == 'workflow_dispatch' || github.event.release.author.id == 11450259)
+    runs-on: [hdfury-release]
+    timeout-minutes: 300
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          submodules: recursive
+          fetch-depth: 0              # the APK's version code is the commit count
+          clean: false                # keep build/ and data/: a release rebuilds what changed
+          persist-credentials: false
+
+      # Untracked files out, ignored ones (build/, data/) kept; our patches are
+      # applied again to clean submodules at configure.
+      - name: Clean the checkout
+        run: |
+          git clean -fdq
+          git submodule foreach -q --recursive 'git reset -q --hard && git clean -fdq'
+
+      - name: Build the packages
+        run: bash tools/build-release.sh "$TAG"
+
+      - name: Attach them to the release
+        run: |
+          out="out/release/$TAG"
+          (cd "$out" && sha256sum -c SHA256SUMS)
+          gh release upload "$TAG" "$out"/hdfury-recomp-* "$out/SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: No longer a pre-release
+        if: github.event_name == 'release' && github.event.release.prerelease
+        run: gh release edit "$TAG" --prerelease=false --latest --repo "$GITHUB_REPOSITORY"

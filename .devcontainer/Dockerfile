@@ -1,10 +1,17 @@
 # hdfury-recomp dev container
 #
-# One image for every host-side job: running the ps3recomp lifting tools,
+# One toolchain for every host-side job: running the ps3recomp lifting tools,
 # building for Linux x64 natively, and cross-compiling for Windows x64 with
 # clang-cl + lld-link against the MSVC CRT / Windows SDK fetched by xwin.
 # Vulkan is tested headlessly on lavapipe (Mesa's software Vulkan driver).
-FROM debian:trixie
+#
+# Three stages share it:
+#   toolchain  everything the builds need
+#   runner     + a self-hosted GitHub Actions runner that builds the release
+#              packages (tools/runner/README.md): docker build --target runner
+#   dev        + the dev user: tools/dev.sh, the devcontainer and CI. The
+#              last stage, so it is what a plain docker build makes.
+FROM debian:trixie AS toolchain
 
 ARG LLVM_VER=19
 ARG XWIN_VER=0.10.0
@@ -147,7 +154,40 @@ ARG SPIRV_TOOLS_VER=v2025.1
 ARG SPIRV_HEADERS_VER=vulkan-sdk-1.4.309.0
 RUN git clone -q --depth 1 --branch ${SPIRV_HEADERS_VER} https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv-headers  && git clone -q --depth 1 --branch ${SPIRV_TOOLS_VER} https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/spirv-tools  && build_spirv_tools() {         prefix=$1; shift;         cmake -S /tmp/spirv-headers -B /tmp/spirv-headers/build-$$ -G Ninja -DCMAKE_INSTALL_PREFIX=$prefix      && cmake --install /tmp/spirv-headers/build-$$ && rm -rf /tmp/spirv-headers/build-$$      && cmake -S /tmp/spirv-tools -B /tmp/spirv-tools/build -G Ninja "$@"             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$prefix             -DSPIRV-Headers_SOURCE_DIR=/tmp/spirv-headers             -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_WERROR=OFF -DBUILD_SHARED_LIBS=OFF      && cmake --build /tmp/spirv-tools/build && cmake --install /tmp/spirv-tools/build      && rm -rf /tmp/spirv-tools/build; }  && build_spirv_tools /opt/android-arm64         -DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=31 -DANDROID_STL=c++_static  && build_spirv_tools /opt/win64         -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/windows-x64-clang-cl.cmake -DXWIN_DIR=/opt/xwin         -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL  && build_spirv_tools /opt/arm64         -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/linux-arm64-clang.cmake  && rm -rf /tmp/spirv-headers /tmp/spirv-tools
 
-# Non-root user matching the usual host UID.
+# Inside this image: tools/dev.sh runs its command here instead of starting
+# another container (the runner builds this way; no Docker inside).
+ENV HDFURY_IN_CONTAINER=1
+
+# ---------------------------------------------------------------------------
+# The release runner: a self-hosted GitHub Actions runner on the toolchain.
+# Its job (.github/workflows/release.yml) runs tools/build-release.sh here.
+# Ephemeral and non-root, with no Docker socket; tools/runner/entrypoint.sh
+# registers it for one job at a time. The runner updates itself when GitHub
+# requires a newer one; this is only the version it starts from.
+FROM toolchain AS runner
+ARG RUNNER_VER=2.339.1
+ARG RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
+RUN apt-get update && apt-get install -y --no-install-recommends gh jq \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -u 1000 -s /bin/bash runner \
+ && mkdir -p /opt/actions-runner /work /ccache \
+ && curl -fsSL -o /tmp/runner.tgz \
+        https://github.com/actions/runner/releases/download/v${RUNNER_VER}/actions-runner-linux-x64-${RUNNER_VER}.tar.gz \
+ && echo "${RUNNER_SHA256}  /tmp/runner.tgz" | sha256sum -c - \
+ && tar -xzf /tmp/runner.tgz -C /opt/actions-runner \
+ && rm /tmp/runner.tgz \
+ && /opt/actions-runner/bin/installdependencies.sh \
+ && rm -rf /var/lib/apt/lists/* \
+ && chown -R runner:runner /opt/actions-runner /work /ccache
+COPY --chmod=755 tools/runner/entrypoint.sh /usr/local/bin/runner-entrypoint
+# Starts as root to read the registration secret, then runs as runner
+# (the entrypoint drops to it before anything else).
+WORKDIR /opt/actions-runner
+ENTRYPOINT ["/usr/local/bin/runner-entrypoint"]
+
+# ---------------------------------------------------------------------------
+# Development: the toolchain with a non-root user matching the usual host UID.
+FROM toolchain AS dev
 RUN useradd -m -u 1000 -s /bin/bash dev && echo "dev ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/dev \
  && mkdir -p /ccache && chown dev:dev /ccache
 USER dev
