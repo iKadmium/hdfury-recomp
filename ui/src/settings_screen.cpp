@@ -34,7 +34,7 @@ void SettingsScreen::build()
                             {"Off", "On"}, false, false, false, true,
                             [&s] { return s.edge_smoothing ? 1 : 0; }, [&s](int v) { s.edge_smoothing = v == 1; }});
     display.rows.push_back({"fps", "Frame rate",
-                            "Shows frames per second, and how long a frame takes on average, in a corner over the game.",
+                            "Shows frames per second, and how long a frame takes on average, at the top of the screen over the game.",
                             {"Off", "On"}, false, false, false, false,
                             [&s] { return s.show_fps ? 1 : 0; }, [&s](int v) { s.show_fps = v == 1; }});
     display.rows.push_back({"shaders", "Prepare shaders",

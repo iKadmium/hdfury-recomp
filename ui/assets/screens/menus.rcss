@@ -263,19 +263,18 @@ body.notice.quiet .notice-title { font-size: 18dp; }
 body.notice.quiet .notice-count { font-size: 15dp; margin: 2dp 0 6dp 0; }
 body.notice.quiet .pbar, body.notice.quiet .pfill { height: 6dp; border-radius: 3dp; }
 
-/* Frame rate (fps.rml): a small readout in the top-left corner over the game */
-body.fps { background-color: transparent; }
+/* Frame rate (fps.rml): a small readout centred on the top edge over the
+ * game, above the shield meter, where the race's HUD leaves room */
+body.fps { background-color: transparent; flex-direction: row; justify-content: center; align-items: flex-start; }
 .fps-card {
     display: block;
-    position: absolute;
-    left: 16dp;
-    top: 14dp;
-    padding: 4dp 10dp 5dp 10dp;
-    border-radius: 6dp;
+    margin-top: 2dp;
+    padding: 2dp 8dp 3dp 8dp;
+    border-radius: 5dp;
     background-color: #0b1017b0;
     font-family: "Chakra Petch";
     font-weight: 600;
-    font-size: 18dp;
+    font-size: 15dp;
     line-height: 1.1;
     color: #e9eef5;
 }
