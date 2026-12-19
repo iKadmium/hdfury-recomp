@@ -546,3 +546,19 @@ distance at 100000; native says a plain miss. Laptop, uncapped: RayMesh's
 SPU work goes from 50-67% of a core to 0.2% (the queue's sync wake-ups);
 the casts take ~24 us each, ~0.12 cores; the race plays as before. The
 lifted module is game/jobmods/jobmod_6a9bbdb29c7f_e0030 in the build tree.
+
+Odin (2026-12-20, Linux, plugged in), A-B-B-A in one sitting, uncapped as
+in "Headroom" below (HDFURY_VBLANK_HZ=240, PS3RECOMP_GCM_FLIP_PACING=beat,
+GCM_FLIP_VSYNC_STALL=0, headless), 40 s of race each; clocks 2,227 / 2,246
+MHz in every run:
+
+| Run | RayMesh | Presents/s | Barrier wait on RayMesh, ms/s | Cores busy |
+|---|---|---|---|---|
+| A | native | 133.2 | 50, 20, 22 | 3.37 |
+| B | job | 99.5 | 125, 375, 340 | 3.37 |
+| B | job | 99.8 | 90, 354, 478 | 3.35 |
+| A | native | 128.0 | 40, 35, 28 | 3.35 |
+
+About +30% uncapped, the same CPU doing more frames. Casts there: 8.8 us
+each. The barrier's other waits are now SweepVolume (60-100 ms/s) and
+MaintParticles (0-194).
