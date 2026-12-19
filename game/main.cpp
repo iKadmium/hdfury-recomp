@@ -47,6 +47,7 @@
 #include "data_paths.h"       /* where the game's files are */
 #include "shader_prep.h"
 #include "shader_job.h"
+#include "rsx_render_scale.h"        /* display-sized targets at another size */
 #include "game_screen.h"      /* preparing the shaders ahead of time */
 #include "hdfury/ui/shell.h"   /* the window and the menus */
 #include "hdfury/ui/game_menu.h"   /* the menu over the game */
@@ -1251,6 +1252,17 @@ int main(int argc, char** argv)
 #endif
     }
     if (display_1080()) cellVideoOut_set_resolution(1);   /* CELL_VIDEO_OUT_RESOLUTION_1080 */
+    /* HDFURY_RENDER_SIZE=<w>x<h> (e.g. 2560x1440): the game still renders for
+     * its display mode, and its display-sized targets are drawn that size
+     * instead (rsx_render_scale.h; another aspect than 16:9 stretches until
+     * the camera follows). */
+    {
+        const uint32_t dw = display_1080() ? 1920u : 1280u, dh = display_1080() ? 1080u : 720u;
+        unsigned rw = 0, rh = 0;
+        if (const char* e = getenv("HDFURY_RENDER_SIZE"); e && sscanf(e, "%ux%u", &rw, &rh) == 2 && rw >= 320 && rh >= 180 &&
+                                                          rw <= 16384 && rh <= 16384)
+            rsx_render_scale_set((float)rw / (float)dw, (float)rh / (float)dh, dw, dh);
+    }
     /* The audio mixer SPU task relocates DSP plugins into local store at run
      * time and calls them (LS 0x37xxx-0x39xxx). No lift can exist for those,
      * so run them in the SPU interpreter, which hands back to the lifted mixer

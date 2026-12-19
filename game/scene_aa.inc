@@ -31,7 +31,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
     uint w, h;
     src.GetDimensions(w, h);
     float2 px = float2(1.0 / (float)w, 1.0 / (float)h);
-    float2 uv = pos.xy * float2(1.0 / 1920.0, 1.0 / 1080.0) * pc.xy;
+    float2 uv = pos.xy * px * pc.xy;   /* the output is the scene's size (1920x1080, or at the render scale) */
     float4 c = tex(uv);
     float lC = dot(c.rgb, float3(0.299, 0.587, 0.114));
     float lN = lum(uv + px * float2(0, -1)), lS = lum(uv + px * float2(0, 1));
@@ -190,6 +190,7 @@ uint32_t aa_scene_read(uint32_t src, uint32_t tw, uint32_t th, uint32_t w, uint3
     if (h != 1080 || th != 1080 || w < 960 || w > tw || sf->clip_w != 1920 || sf->clip_h != 1080) return 0;   /* the scene, into the display buffer */
     if (g_aa.failed || src == g_aa.out) return 0;
     if (g_aa.out && g_aa.src == src && g_aa.serial == serial && g_aa.w == w && g_aa.h == h) return g_aa.out;
+    if (getenv("HDFURY_SCALE_LOG")) { static int n; if (n++ < 3) fprintf(stderr, "[render scale] aa reads target %u (%ux%u), %ux%u of it\n", src, tw, th, w, h); }
     sync_views();
     const VkImageView view = rsx_vk_native_texture_view(src, 0);
     const rsx_draw_backend* be = rsx_draw_engine_backend();
@@ -203,7 +204,7 @@ uint32_t aa_scene_read(uint32_t src, uint32_t tw, uint32_t th, uint32_t w, uint3
     if (!aa_init(&c)) return 0;
     if (!g_aa.fb) {
         VkFramebufferCreateInfo fi{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
-        fi.renderPass = g_aa.rp; fi.attachmentCount = 1; fi.pAttachments = c.color_view; fi.width = 1920; fi.height = 1080; fi.layers = 1;
+        fi.renderPass = g_aa.rp; fi.attachmentCount = 1; fi.pAttachments = c.color_view; fi.width = c.w; fi.height = c.h; fi.layers = 1;   /* 1920x1080, or at the render scale */
         if (g_vk.CreateFramebuffer(g_vk.dev, &fi, nullptr, &g_aa.fb) != VK_SUCCESS) { g_aa.fb = VK_NULL_HANDLE; return 0; }
     }
     VkDescriptorSet& set = g_aa.sets[view];
@@ -222,11 +223,11 @@ uint32_t aa_scene_read(uint32_t src, uint32_t tw, uint32_t th, uint32_t w, uint3
     }
     barrier_all(c.cmd);
     VkRenderPassBeginInfo rbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-    rbi.renderPass = g_aa.rp; rbi.framebuffer = g_aa.fb; rbi.renderArea = { { 0, 0 }, { 1920, 1080 } };
+    rbi.renderPass = g_aa.rp; rbi.framebuffer = g_aa.fb; rbi.renderArea = { { 0, 0 }, { c.w, c.h } };
     g_vk.CmdBeginRenderPass(c.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     g_vk.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_aa.pipe);
-    const VkViewport vpt{ 0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f };
-    const VkRect2D sc{ { 0, 0 }, { 1920, 1080 } };
+    const VkViewport vpt{ 0.0f, 0.0f, (float)c.w, (float)c.h, 0.0f, 1.0f };
+    const VkRect2D sc{ { 0, 0 }, { c.w, c.h } };
     const float pc[4] = { (float)w / tw, (float)h / th, (w - 0.5f) / tw, (h - 0.5f) / th };
     g_vk.CmdPushConstants(c.cmd, g_aa.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
     g_vk.CmdSetViewport(c.cmd, 0, 1, &vpt);

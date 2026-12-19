@@ -1831,10 +1831,19 @@ int record_draw(const rsx_engine_native_draw* d, const NPipe& np, VkDescriptorSe
     }
     if (!cmp) count_begin(cb);   /* a mirror draw counts no pixels */
     if (np.pipe != g_open.pipe) g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, np.pipe);
-    const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
+    /* as the engine sets it, in the title's pixels: the targets' (render scale) */
+    const float rsx = cx.scale_x > 0.0f ? cx.scale_x : 1.0f, rsy = cx.scale_y > 0.0f ? cx.scale_y : 1.0f;
+    const VkViewport vpt{ 0.0f, 0.0f, d->W * rsx, d->H * rsy, 0.0f, 1.0f };
     g_vk.CmdSetViewport(cb, 0, 1, &vpt);
-    const uint32_t x0 = std::min(d->scissor[0], fw), y0 = std::min(d->scissor[1], fh);
-    const uint32_t x1 = std::min(d->scissor[0] + d->scissor[2], fw), y1 = std::min(d->scissor[1] + d->scissor[3], fh);
+    if (getenv("HDFURY_SCALE_LOG")) {   /* diagnostic: each new draw size and target */
+        static std::set<uint64_t> seen;
+        const uint64_t k = (uint64_t)d->W << 48 ^ (uint64_t)d->H << 32 ^ (uint64_t)fw << 16 ^ fh ^ (uint64_t)(rsx * 1000) << 20;
+        if (seen.insert(k).second) fprintf(stderr, "[render scale] native world draw: W %.0f H %.0f scale %.3f fw %u fh %u\n", d->W, d->H, rsx, fw, fh);
+    }
+    const uint32_t sx0 = (uint32_t)std::lround(d->scissor[0] * rsx), sy0 = (uint32_t)std::lround(d->scissor[1] * rsy);
+    const uint32_t sx1 = (uint32_t)std::lround((d->scissor[0] + d->scissor[2]) * rsx), sy1 = (uint32_t)std::lround((d->scissor[1] + d->scissor[3]) * rsy);
+    const uint32_t x0 = std::min(sx0, fw), y0 = std::min(sy0, fh);
+    const uint32_t x1 = std::min(sx1, fw), y1 = std::min(sy1, fh);
     const VkRect2D sc{ { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
     g_vk.CmdSetScissor(cb, 0, 1, &sc);
     g_nvk.CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, d->stencil_ref & 0xFFu);
@@ -2750,11 +2759,15 @@ shadow:
     }
     if (!cmp) count_begin(c->cmd);
     if (pipe != g_open.pipe) g_vk.CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    const VkViewport vpt{ 0.0f, 0.0f, d->W, d->H, 0.0f, 1.0f };   /* as the engine sets it */
+    /* as the engine sets it, in the title's pixels: the target's (render scale; 1 for a shadow map) */
+    const float rsx = c->scale_x > 0.0f ? c->scale_x : 1.0f, rsy = c->scale_y > 0.0f ? c->scale_y : 1.0f;
+    const VkViewport vpt{ 0.0f, 0.0f, d->W * rsx, d->H * rsy, 0.0f, 1.0f };
     g_vk.CmdSetViewport(c->cmd, 0, 1, &vpt);
-    VkRect2D sc{ { (int32_t)std::min(d->scissor[0], c->depth_w), (int32_t)std::min(d->scissor[1], c->depth_h) }, { 0, 0 } };
-    sc.extent.width = std::min(d->scissor[0] + d->scissor[2], c->depth_w) - (uint32_t)sc.offset.x;
-    sc.extent.height = std::min(d->scissor[1] + d->scissor[3], c->depth_h) - (uint32_t)sc.offset.y;
+    const uint32_t s0 = (uint32_t)std::lround(d->scissor[0] * rsx), s1 = (uint32_t)std::lround(d->scissor[1] * rsy);
+    const uint32_t s2 = (uint32_t)std::lround((d->scissor[0] + d->scissor[2]) * rsx), s3 = (uint32_t)std::lround((d->scissor[1] + d->scissor[3]) * rsy);
+    VkRect2D sc{ { (int32_t)std::min(s0, c->depth_w), (int32_t)std::min(s1, c->depth_h) }, { 0, 0 } };
+    sc.extent.width = std::min(s2, c->depth_w) - (uint32_t)sc.offset.x;
+    sc.extent.height = std::min(s3, c->depth_h) - (uint32_t)sc.offset.y;
     g_vk.CmdSetScissor(c->cmd, 0, 1, &sc);
     /* the backend's conversion: units count in the depth format's steps */
     g_vk.CmdSetDepthBias(c->cmd, d->depth_bits == 16u ? d->bias_units * 256.0f : d->bias_units, 0.0f, d->bias_slope);
