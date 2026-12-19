@@ -603,3 +603,125 @@ walker rebuilds for the same draw, before any draw relies on it.
   with the light-probe switches (`HDFURY_PROBES_GPU=0`,
   `HDFURY_LIGHT_PROBES=0`). The start straight the drive scripts reach does
   not show it; it needs the reported track.
+
+## The game's files: materials, models, textures (2026-12-18)
+
+Worked out for the shader catalogue (docs/PLAN.md): every shader the game
+can use, found in its files rather than recorded by playing. Readers in
+`tools/gamefiles/`. All big-endian; "offset" is from the file's start.
+
+**Archives.** USRDIR/data00..06.psarc (PSARC as PSDevWiki describes it):
+~11.7k files. 1,632 `.rcsmaterial`, 643 `.rcsmodel`, 742 `.vex`, 7,333
+`.gtf`; no separate shader files.
+
+**`.rcsmaterial`: a material's technique list, as the game uses it in
+memory, with offsets for pointers** (the layout native_resolve.cpp reads at
+`material+0xC`). Checked on all 1,590 the disc holds; none fails.
+- +0 technique count, +4 the techniques (64 bytes each).
+- A technique T: +0/+4 the pass key words (the pass selects the technique
+  whose two words sum as its own do), +8 vertex bindings, +0xC fragment
+  bindings, +0x10 the effect E, +0x14 the fragment program F, +0x20 the
+  effect id (8 bytes), +0x28 the bindings (two u16 each, as the binder
+  reads them), +0x2C each binding's name key (u32, vertex ones first; the
+  key as for passes: CRC-32 without the final inversion).
+- **Open bindings.** A binding whose entry is 0xFFFF in the file is filled
+  in when the material is loaded, by its name: the instance's parameter of
+  that name (+0 of each 32-byte parameter), else the palette entry of that
+  name, else it stays open (nothing bound). The palette's names are a
+  string table in the game; entry *i* is the (0x16 + *i*)th name, after
+  the pass name words. The texture ones: paraboloidReflectionTex 0x08,
+  paraboloidIblTex 0x09, directionalLight0ShadowTex 0x11,
+  directionalLight0LightmapTex 0x12, textureSpotNTex / textureSpotNShadowTex
+  0x18/0x19, 0x1E/0x1F, 0x24/0x25 (N = 0, 1, 2), shadowMapTex 0x29,
+  screenSpaceRefractionTex / ReflectionTex 0x32/0x33, zoneTexInner, Outer,
+  InnerNearest, OuterNearest, Vis 0x3C-0x40, zoneAnisoPalette / Outer
+  0x41/0x42, ambientShadowTex 0x4B. Checked against a race (Talon's
+  Junction): every in-memory binding the file has open is what this gives.
+- What those entries hold, as races bind them: shadowMapTex,
+  directionalLight0ShadowTex and textureSpotNTex the Z24S8 layout (format
+  0xB2; sampled with a depth compare); directionalLight0LightmapTex and
+  textureSpotNShadowTex a one-channel target (format 0xA1, remap 0xA9FF, no
+  gamma); the paraboloid maps one of three A8R8G8B8 layouts (0x85 and 0x86
+  on the track, 0xA5 on ships). A pass's SpotN is the number of spot lights
+  (Spot0: none): Spot1 binds textureSpot0Tex/ShadowTex, Spot2 those of
+  spots 0 and 1.
+- The effect E starts `SHO` + a version byte: u16 +0xA its vertex inputs,
+  their (attribute, slot) pairs at E + u16(+0x10), the vertex program
+  record V at E + u16(+0x16): instruction count and start slot (u16 +0,
+  +2), input and output masks (+4, +8), the code at V + u16(+0x12).
+- F: its header H = F + u16(+0x16): size (+0), the texture-coordinate masks
+  (u16 +4, +6), the shader control word (+8), the code at H + u32(+0x10).
+- The whole disc: 74,876 techniques, 3,570 distinct vertex programs and
+  7,854 distinct fragment programs (byte for byte: the game patches each
+  material's constants into its fragment programs, so structurally far
+  fewer), 17,942 pairs, 418 pass keys. The common pass keys are in nearly
+  every material: one technique per pass a material can be drawn in.
+
+**`.rcsmodel`: a model, its material instances the runtime material
+objects** (what render_state() and the binder read). Checked on all 623.
+- A relocation table (its offset at +4): the offsets the loader turns into
+  pointers.
+- +0x2C the material instance count, +0x30 their list.
+- A material instance M: +4 the path of its `.rcsmaterial` (the loader puts
+  that file's technique list at M+0xC), +0x10 the flag word (blend, alpha
+  test, depth test and write, colour writes), +0x14/+0x16 the blend factors,
+  +0x18 the alpha function, +0x1C its reference (a float), +0x30/+0x34 its
+  parameters: 32 bytes each, a name hash (+0) matching one in the
+  material's file, +4 flags (bit 0: the sampler word applies), +0xC the
+  sampler word, +0x18 a texture's `.gtf` path or the constants, +0x1C their
+  count (or, loaded, the texture object).
+- The whole disc: 15,682 instances, using 1,565 of the materials and 4,632
+  textures; only 54 distinct render states.
+
+**`.gtf`: textures.** The documented GTF header: version, size, texture
+count, then per texture its attributes and the GPU's texture descriptor
+(format, mipmaps, dimension, cube, remap, width, height, depth, pitch).
+7,149 on the disc: DXT1/3/5 nearly all, a few A8R8G8B8 (some linear) and
+B8; all 2D, 23 cubes.
+
+**Still to map for the catalogue:** which passes draw each model's
+materials, and each pass's targets (format, samples, depth): the pass keys
+are set by the render command streams (ops 0x11/0x12) and the game's pass
+code.
+
+**Texture objects** (the 11 words a texture binding puts on its unit; worked
+out with `HDFURY_TEXOBJ_DUMP=<file>`, each object a material binds with its
+`.gtf` path, compared against the GTF headers). For a texture loaded from a
+`.gtf`, every word follows from its header and the binding's sampler word
+(175 of 175 a race binds):
+- format: 1 (location) | cube << 2 | 8 | dimension << 4 | format << 8 |
+  mipmaps << 16;
+- address: 0x60000000 | the sampler fold (native_resolve.cpp's
+  texture_fold: wrap S/T/R, anisotropy, gamma);
+- control0 0x80078000; control1 the header's remap; filter 0x02063E80;
+  image rect width << 16 | height; border colour 0; control3 depth << 20 |
+  pitch; 0x0B00's word 0x2DC4; 0x1D00's 0.
+
+Textures the game makes at runtime instead (formats fixed by its code, to be
+tabled for the catalogue):
+- one material parameter with no file (name hash 0x37B5DB58, in 7,553
+  material instances);
+- the 96 `billboard*.gtf` boards, replaced by a 512x256 linear texture
+  (format 0xA4, pitch 0x400) of the game's;
+- textures bound per draw through the palette (binding top bits 11): the
+  game's render targets (reflection and environment maps and the like).
+
+**Pass keys** (the technique key words; `tools/gamefiles/passnames.py`).
+Each word is CRC-32 of a name, without the final inversion. The game keeps
+the parts in one table (around 0x617438). The first word is the family,
+the kind of geometry: `Static`, `StaticUncompressed`, `StaticQuake`,
+`RigidBody` (the ships); the render context's Rc+0xD4. The second is the
+pass, Rc+0xD0: the standalone `ZAlphaOnly`, `AmbientShadow`,
+`SunOcclusionLightmap`, `SunOcclusionVertex`, or a lighting configuration
+`[ShadowToAlpha|HalfBright][ZoneMode|ZoneTrans][Ambient|IBL|IleLightmap|
+IleVertex][Sun][ShadowMap][Spot0-3][SVC0|SVC1]`. All 143 pass words on the
+disc are named.
+
+The passes' targets (`HDFURY_PASS_TARGETS=<file>`, a race at 1080p, joined
+with the names): the lit (`HalfBright...`) and `ShadowToAlpha...` passes
+draw into one A8R8G8B8 target (colour format 8) with a Z24S8 depth (format
+2), no antialiasing grid; the `SunOcclusion...` passes into one 8-bit target
+(format 9) with the same depth. Render context flags (Rc+4, less its dirty
+bits): 0x3870 for the sun occlusion passes, 0x38F8 for the rest
+(`HDFURY_PASS_DUMP=<file>`). `ZAlphaOnly` and `AmbientShadow` were not drawn
+natively in that race.

@@ -224,6 +224,15 @@ void read_call(const ppu_context* ctx, Call& c)
         c.fmt_slot[c.nfmt] = (uint32_t)k;
         c.fmt_word[c.nfmt++] = rd8(e + 5) << 8 | (fmt >> 4) << 4 | (fmt & 15);
         c.bound[c.nbound++] = { (uint32_t)k, rd8(e + 7), rd8(e + 4) != 0 };
+        if (rd8(e + 4) != 0) {   /* the attribute Edge computes (the light term): its id, once each (diagnostic) */
+            static const bool say = getenv("HDFURY_EDGE_TERM_LOG") != nullptr;
+            static std::atomic<uint32_t> seen[8];
+            if (say) {
+                bool known = false;
+                for (auto& x : seen) { uint32_t v = x.load(); if (v == id) { known = true; break; } if (v == 0 && x.compare_exchange_strong(v, id)) break; }
+                if (!known) fprintf(stderr, "[edge] light term attribute id %08x (slot %d)\n", id, k);
+            }
+        }
     }
 }
 

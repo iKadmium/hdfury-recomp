@@ -60,10 +60,10 @@ void watch_save_manager(uint32_t obj)
 
 void on_print(const ppu_context* ctx)
 {
-    if (!g_ms) return;
     const uint32_t s = (uint32_t)ctx->gpr[3];
     if (!s || s >= 0x10000000u) return;
     const char* msg = (const char*)vm_base + s;
+    if (!g_ms) return;
     if (!strncmp(msg, "Switching Screen", 16))
         fprintf(stderr, "[autosave-probe] thread %zu%s switches screen\n", tid_hash(),
                 tid_hash() == g_savemgr_thread.load() ? " (the save manager's)" : "");

@@ -1,0 +1,734 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2182,6 +2182,46 @@
+         g.decoded_textures_valid &= ~(1u << unit);
+ }
+ 
++/* ---- translation context (local patch) -------------------------------------
++ * What a pipeline's programs are translated from: a register state, its
++ * decoded texture units (a cache, as decoding is per draw), whether 3D
++ * textures can be made, and optionally the two programs given outright
++ * instead of fetched through the registers. The engine's own context is its
++ * live state (eng_ctx); rsx_engine_translate_state makes one from a state of
++ * the caller's, so a port can translate with no engine running. */
++typedef struct eng_tr_ctx {
++    const rsx_dispatch* st;
++    rsx_dsp_texture* tex;             /* [RSX_DSP_NUM_TEXTURES] */
++    u32* tex_valid;
++    int volumes;
++    int given;
++    const u8* vp; u32 vp_instrs;
++    const u8* fp; u32 fp_size;
++} eng_tr_ctx;
++
++static eng_tr_ctx eng_ctx(void)
++{
++    eng_tr_ctx c;
++    memset(&c, 0, sizeof c);
++    c.st = &g.rsx;
++    c.tex = g.decoded_textures;
++    c.tex_valid = &g.decoded_textures_valid;
++    c.volumes = g.be && g.be->texture_create_3d && g.be->texture_upload_3d;
++    return c;
++}
++
++static void tr_get_texture(const eng_tr_ctx* c, u32 unit, rsx_dsp_texture* out)
++{
++    if (!(*c->tex_valid & (1u << unit))) {
++#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
++        s_texture_decodes++;
++#endif
++        rsx_dsp_get_texture(c->st, unit, &c->tex[unit]);
++        *c->tex_valid |= 1u << unit;
++    }
++    *out = c->tex[unit];
++}
++
+ static void eng_get_texture(u32 unit, rsx_dsp_texture* out)
+ {
+ #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+@@ -2191,14 +2231,8 @@
+         return;
+     }
+ #endif
+-    if (!(g.decoded_textures_valid & (1u << unit))) {
+-#ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+-        s_texture_decodes++;
+-#endif
+-        rsx_dsp_get_texture(&g.rsx, unit, &g.decoded_textures[unit]);
+-        g.decoded_textures_valid |= 1u << unit;
+-    }
+-    *out = g.decoded_textures[unit];
++    const eng_tr_ctx c = eng_ctx();
++    tr_get_texture(&c, unit, out);
+ }
+ 
+ #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
+@@ -2208,27 +2242,28 @@
+ 
+ /* ---- pipelines ----------------------------------------------------------- */
+ 
+-static u32 eng_vtex_mask(void)
++static u32 tr_vtex_mask(const eng_tr_ctx* c)
+ {
+     u32 mask = 0;
+     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
+         rsx_dsp_vertex_texture vt;
+-        rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
++        rsx_dsp_get_vertex_texture(c->st, u, &vt);
+         if (vt.enabled && vt.width && vt.height) mask |= 1u << u;
+     }
+     return mask;
+ }
++static u32 eng_vtex_mask(void) { const eng_tr_ctx c = eng_ctx(); return tr_vtex_mask(&c); }
+ 
+ /* Units addressed in texels (RSX_TEX_FMT_UNNORM), with each one's size in
+  * dim. No host sampling mode is unnormalised for these, so the fragment
+  * program divides the coordinates instead, and the divisor makes the sizes
+  * pipeline identity (rsx_live_draw.c keys them the same way). */
+-static u32 eng_unnorm_units(u32 dim[RSX_DSP_NUM_TEXTURES][3])
++static u32 tr_unnorm_units(const eng_tr_ctx* c, u32 dim[RSX_DSP_NUM_TEXTURES][3])
+ {
+     u32 mask = 0;
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         rsx_dsp_texture t;
+-        eng_get_texture(u, &t);
++        tr_get_texture(c, u, &t);
+         dim[u][0] = dim[u][1] = dim[u][2] = 0;
+         if (!t.enabled || !(t.format & RSX_TEX_FMT_UNNORM) || !t.width || !t.height)
+             continue;
+@@ -2244,25 +2279,26 @@
+  * depth), declared Texture3D and sampled with three coordinates. Only when
+  * the backend can create one: otherwise the first slice stays a 2D texture
+  * and the program samples it in 2D, as before. */
+-static u32 eng_volume_mask(void)
++static u32 tr_volume_mask(const eng_tr_ctx* c)
+ {
+-    if (!g.be->texture_create_3d || !g.be->texture_upload_3d) return 0;
++    if (!c->volumes) return 0;
+     u32 mask = 0;
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         rsx_dsp_texture t;
+-        eng_get_texture(u, &t);
++        tr_get_texture(c, u, &t);
+         if (t.enabled && !t.cubemap && t.dimension == 3 && t.depth > 1 && t.width && t.height)
+             mask |= 1u << u;
+     }
+     return mask;
+ }
++static u32 eng_volume_mask(void) { const eng_tr_ctx c = eng_ctx(); return tr_volume_mask(&c); }
+ 
+-static u32 eng_cube_mask(void)
++static u32 tr_cube_mask(const eng_tr_ctx* c)
+ {
+     u32 mask = 0;
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         rsx_dsp_texture t;
+-        eng_get_texture(u, &t);
++        tr_get_texture(c, u, &t);
+         /* A cube face is square by construction, so a non-square image
+          * cannot be one; the fragment program is compiled against this mask
+          * and a texturecube slot filled with a 2D texture is a validation
+@@ -2272,19 +2308,27 @@
+     }
+     return mask;
+ }
++static u32 eng_cube_mask(void) { const eng_tr_ctx c = eng_ctx(); return tr_cube_mask(&c); }
+ 
+ /* Are both of the guest's own programs resident? One answer, used by the
+  * layout and by the pipeline, because they must not disagree: the built-in
+  * program declares all sixteen inputs, so narrowing the layout for it would
+  * leave the pipeline's vertex descriptor short of what the shader reads. */
+-static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
+-                              const u8** out_fp, u32* out_fp_size)
++static int tr_guest_programs(const eng_tr_ctx* c, const u8** out_vp, u32* out_vp_instrs,
++                             const u8** out_fp, u32* out_fp_size)
+ {
++    if (c->given) {
++        if (out_vp) *out_vp = c->vp;
++        if (out_vp_instrs) *out_vp_instrs = c->vp_instrs;
++        if (out_fp) *out_fp = c->fp;
++        if (out_fp_size) *out_fp_size = c->fp_size;
++        return c->vp_instrs && c->fp_size;
++    }
+     const u8* vp_uc = NULL;
+     u32 vp_instrs = 0;
+-    const u32 start = rsx_dsp_vp_start(&g.rsx);
++    const u32 start = rsx_dsp_vp_start(c->st);
+     if (start < RSX_DSP_VP_INSTR) {
+-        vp_uc = (const u8*)(g.rsx.vp + start * 4);
++        vp_uc = (const u8*)(c->st->vp + start * 4);
+         vp_instrs = rsx_vp_program_size_instrs(
+             vp_uc, (RSX_DSP_VP_INSTR - start) * 16u);
+     }
+@@ -2294,9 +2338,9 @@
+      * never read back as zero. */
+     const u8* fp_uc = NULL;
+     u32 fp_size = 0;
+-    if (rsx_dsp_reg(&g.rsx, 0x08E4)) {
++    if (rsx_dsp_reg(c->st, 0x08E4)) {
+         u32 fp_loc = 0;
+-        const u32 fp_off = rsx_dsp_fragment_program(&g.rsx, &fp_loc);
++        const u32 fp_off = rsx_dsp_fragment_program(c->st, &fp_loc);
+         fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, 16);
+         /* in tiled main memory: as far as the size scan may look, detiled */
+         const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
+@@ -2312,15 +2356,21 @@
+     if (out_fp_size) *out_fp_size = fp_size;
+     return vp_instrs && fp_size;
+ }
++static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
++                              const u8** out_fp, u32* out_fp_size)
++{
++    const eng_tr_ctx c = eng_ctx();
++    return tr_guest_programs(&c, out_vp, out_vp_instrs, out_fp, out_fp_size);
++}
+ 
+ /* The layout the active vertex program actually reads. An uncertain analysis
+  * falls back to all sixteen registers (rsx_live_draw.c:3625-3643). */
+-static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
++static void tr_vertex_layout(const eng_tr_ctx* c, rsx_vertex_layout_plan* layout)
+ {
+     u32 mask = 0xFFFFu;
+     const u8* uc = NULL;
+     u32 instrs = 0;
+-    if (eng_guest_programs(&uc, &instrs, NULL, NULL)) {
++    if (tr_guest_programs(c, &uc, &instrs, NULL, NULL)) {
+         rsx_vp_input_analysis analysis = { 0xFFFFu, 0 };
+         if (rsx_vp_analyze_inputs(uc, instrs * 16u, &analysis) == (int)instrs &&
+             analysis.exact && analysis.input_mask)
+@@ -2328,6 +2378,11 @@
+     }
+     rsx_vertex_layout_plan_init(layout, mask);
+ }
++static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
++{
++    const eng_tr_ctx c = eng_ctx();
++    tr_vertex_layout(&c, layout);
++}
+ 
+ /* What a draw runs before a title has loaded programs of its own.
+  *
+@@ -2474,12 +2529,12 @@
+  * Returns the op per plane, two bits each (0 = no plane enabled), the form
+  * rsx_vp_apply_user_clip takes. PS3RECOMP_ENG_USER_CLIP=0 ignores the
+  * register (the old behaviour). */
+-static u32 eng_user_clip_key(void)
++static u32 tr_user_clip_key(const eng_tr_ctx* c)
+ {
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_USER_CLIP"); on = e ? atoi(e) : 1; }
+     if (!on) return 0;
+-    const u32 ctl = rsx_dsp_reg(&g.rsx, 0x1478u);
++    const u32 ctl = rsx_dsp_reg(c->st, 0x1478u);
+     u32 key = 0;
+     for (u32 p = 0; p < 6; p++) {
+         const u32 op = (ctl >> (p * 4u)) & 0xFu;
+@@ -2487,6 +2542,7 @@
+     }
+     return key;
+ }
++static u32 eng_user_clip_key(void) { const eng_tr_ctx c = eng_ctx(); return tr_user_clip_key(&c); }
+ 
+ /* A guest fragment program's name for the debug knobs: its structural hash
+  * (inline constants excluded) seeded with the FNV offset basis, the value
+@@ -2647,123 +2703,141 @@
+  * pair generated as for a new pipeline, nothing created or cached. */
+ static struct { int on; u64 key; int fixed; u32 nconst, tex_used; } s_translate;
+ 
+-static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+-                            const rsx_be_render_state* rs,
+-                            rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
+-                            u32* out_tex_used, u64* out_fp_hash)
++/* What a pipeline's two programs are made from (local patch): gathered from a
++ * translation context (tr_gather), keyed (tr_key), generated (tr_generate).
++ * The engine does all three on its live state (eng_pipeline_get); a port
++ * does them on a state of its own (rsx_engine_translate_state). */
++typedef struct eng_tr_in {
++    int fixed;
++    const u8* vp_uc; u32 vp_instrs;
++    const u8* fp_uc; u32 fp_size;
++    u32 fp_ctrl, srgb_output, a2c, cube_mask, vol_mask, vtex_mask;
++    int vp_branch_bits_used;
++    u32 vp_branch_bits, ucp, clip_ctl, dbz;
++    rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES];
++    u32 shadow_mask;
++    u8 gamma_masks[RSX_DSP_NUM_TEXTURES];
++    u32 gamma_units;
++    u8 expand_masks[RSX_DSP_NUM_TEXTURES];
++    u32 expand_units;
++    u32 unnorm_mask;
++    u32 unnorm_dim[RSX_DSP_NUM_TEXTURES][3];
++    u32 wpos_grid[2];
++    int wpos_scaled;
++} eng_tr_in;
++
++/* 0 when the fragment program's constants cannot be read. */
++static int tr_gather(const eng_tr_ctx* c, u32 dbz_unit, eng_tr_in* in, rsx_fp_constant_block* fpc)
+ {
+-    *out_fixed = 1;
+-    *out_tex_used = 0;
+-    *out_fp_hash = 0;
+-    const u8* vp_uc = NULL;
+-    const u8* fp_uc = NULL;
+-    u32 vp_instrs = 0, fp_size = 0;
++    memset(in, 0, sizeof *in);
+     /* No resident program pair means the built-in one; see kEngFixedVS. */
+-    const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size);
++    const int fixed = in->fixed = !tr_guest_programs(c, &in->vp_uc, &in->vp_instrs, &in->fp_uc, &in->fp_size);
+ 
+-    const u32 fp_ctrl  = rsx_dsp_shader_control(&g.rsx);
+-    const u32 srgb_output = !fixed && rsx_fp_srgb_output_enabled(
+-        rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl,
+-        rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
++    in->fp_ctrl = rsx_dsp_shader_control(c->st);
++    in->srgb_output = !fixed && rsx_fp_srgb_output_enabled(
++        rsx_dsp_reg(c->st, 0x1FECu), in->fp_ctrl,
++        rsx_dsp_reg(c->st, 0x0208u) & 0x1Fu);
+     /* Alpha to coverage: both the antialiasing and the A2C enable set, on an
+      * antialiased surface. How a title cuts out sprites and foliage with
+      * neither blending nor an alpha test; without it their whole quads draw. */
+-    const u32 aa_mode = (rsx_dsp_reg(&g.rsx, 0x0208u) >> 12) & 0xFu;
+-    const u32 a2c = !fixed && (rsx_dsp_reg(&g.rsx, 0x1D7Cu) & 0x11u) == 0x11u
+-                        ? (aa_mode == 3u ? 2u : aa_mode >= 4u ? 4u : 0u) : 0u;
+-    const u32 cube_mask = eng_cube_mask();
+-    const u32 vol_mask = eng_volume_mask();
+-    const u32 vtex_mask = eng_vtex_mask();
++    const u32 aa_mode = (rsx_dsp_reg(c->st, 0x0208u) >> 12) & 0xFu;
++    in->a2c = !fixed && (rsx_dsp_reg(c->st, 0x1D7Cu) & 0x11u) == 0x11u
++                  ? (aa_mode == 3u ? 2u : aa_mode >= 4u ? 4u : 0u) : 0u;
++    in->cube_mask = tr_cube_mask(c);
++    in->vol_mask = tr_volume_mask(c);
++    in->vtex_mask = tr_vtex_mask(c);
+     /* BRB/CLB outcomes are baked into the program: the branch bits are
+      * identity only for a program that tests them. */
+-    const int vp_branch_bits_used = !fixed && rsx_vp_uses_branch_bits(vp_uc, vp_instrs * 16u);
+-    const u32 vp_branch_bits = vp_branch_bits_used ? rsx_dsp_reg(&g.rsx, 0x1FF8u) : 0;
+-    const u32 ucp = fixed ? 0 : eng_user_clip_key();
+-    const u32 dbz = fixed ? 0 : s_dbz.unit;   /* eng_depth_bounds_prepare: unit + 1 */
+-
+-    rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES] = {{0}};
+-    u32 shadow_mask = 0;
+-    const u32 sampled_units = fixed ? 0 : rsx_fp_texture_units(fp_uc, fp_size);
++    in->vp_branch_bits_used = !fixed && rsx_vp_uses_branch_bits(in->vp_uc, in->vp_instrs * 16u);
++    in->vp_branch_bits = in->vp_branch_bits_used ? rsx_dsp_reg(c->st, 0x1FF8u) : 0;
++    in->ucp = fixed ? 0 : tr_user_clip_key(c);
++    in->clip_ctl = rsx_dsp_reg(c->st, 0x1478u);
++    in->dbz = fixed ? 0 : dbz_unit;   /* eng_depth_bounds_prepare: unit + 1 */
++
++    const u32 sampled_units = fixed ? 0 : rsx_fp_texture_units(in->fp_uc, in->fp_size);
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+         if (!(sampled_units & (1u << u))) continue;
+         rsx_dsp_texture t;
+-        eng_get_texture(u, &t);
+-        rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension,
++        tr_get_texture(c, u, &t);
++        rsx_fp_shadow_desc_from_texture(&in->shadow[u], t.format, t.dimension,
+             t.cubemap, t.mipmaps, t.filter, t.wrap, t.control0);
+-        if (shadow[u].enabled) shadow_mask |= 1u << u;
++        if (in->shadow[u].enabled) in->shadow_mask |= 1u << u;
+     }
+-    u8 gamma_masks[RSX_DSP_NUM_TEXTURES] = {0};
+     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+-        rsx_dsp_texture t; eng_get_texture(u, &t);
+-        if (t.enabled) gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
++        rsx_dsp_texture t; tr_get_texture(c, u, &t);
++        if (t.enabled) in->gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+     }
+-    const u32 gamma_units = fixed ? 0 : rsx_fp_texture_gamma_units(fp_uc, fp_size, gamma_masks);
++    in->gamma_units = fixed ? 0 : rsx_fp_texture_gamma_units(in->fp_uc, in->fp_size, in->gamma_masks);
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
+-        if (!(gamma_units & (1u << u))) gamma_masks[u] = 0;
++        if (!(in->gamma_units & (1u << u))) in->gamma_masks[u] = 0;
+     /* Texture sign expansion: SET_TEXTURE_ADDRESS's UNSIGNED_REMAP_BIASED
+      * asks that every fetch come back re-centred to -1..1. Same rule as
+      * gamma: only units the program samples count. */
+-    u8 expand_masks[RSX_DSP_NUM_TEXTURES] = {0};
+     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+-        rsx_dsp_texture t; eng_get_texture(u, &t);
+-        if (t.enabled) expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
++        rsx_dsp_texture t; tr_get_texture(c, u, &t);
++        if (t.enabled) in->expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+     }
+-    const u32 expand_units = fixed ? 0 : rsx_fp_texture_expand_units(fp_uc, fp_size, expand_masks);
++    in->expand_units = fixed ? 0 : rsx_fp_texture_expand_units(in->fp_uc, in->fp_size, in->expand_masks);
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
+-        if (!(expand_units & (1u << u))) expand_masks[u] = 0;
++        if (!(in->expand_units & (1u << u))) in->expand_masks[u] = 0;
+ 
+-    u32 unnorm_dim[RSX_DSP_NUM_TEXTURES][3];
+     /* Shadow helpers normalize against the bound resource themselves. Only
+      * sampled ordinary UN units need baked dimensions or cache identity. */
+-    const u32 unnorm_mask = eng_unnorm_units(unnorm_dim) &
+-        (fixed ? 0xFFFFu : sampled_units) & ~shadow_mask;
++    in->unnorm_mask = tr_unnorm_units(c, in->unnorm_dim) &
++        (fixed ? 0xFFFFu : sampled_units) & ~in->shadow_mask;
+     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++)
+-        if (!(unnorm_mask & (1u << u)))
+-            unnorm_dim[u][0] = unnorm_dim[u][1] = unnorm_dim[u][2] = 0;
++        if (!(in->unnorm_mask & (1u << u)))
++            in->unnorm_dim[u][0] = in->unnorm_dim[u][1] = in->unnorm_dim[u][2] = 0;
+ 
+-    g.fp_constants.count = 0;
+-    if (!fixed && rsx_fp_collect_constants(fp_uc, fp_size, &g.fp_constants) < 0)
++    fpc->count = 0;
++    if (!fixed && rsx_fp_collect_constants(in->fp_uc, in->fp_size, fpc) < 0)
+         return 0;
+ 
+     /* An antialiased target is held at its sample grid; WPOS must still count
+      * pixels (rsx_fp_apply_wpos_grid). */
+     rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
+-    const u32 wpos_grid[2] = { sf.aa_sx ? sf.aa_sx : 1u, sf.aa_sy ? sf.aa_sy : 1u };
+-    const int wpos_scaled = !fixed && (wpos_grid[0] > 1u || wpos_grid[1] > 1u);
++    rsx_dsp_get_surface(c->st, &sf);
++    in->wpos_grid[0] = sf.aa_sx ? sf.aa_sx : 1u;
++    in->wpos_grid[1] = sf.aa_sy ? sf.aa_sy : 1u;
++    in->wpos_scaled = !fixed && (in->wpos_grid[0] > 1u || in->wpos_grid[1] > 1u);
++    return 1;
++}
+ 
+-    /* Identity: the vertex program's own bytes, the fragment program's
+-     * STRUCTURE (its inline constants are hoisted into the buffered block, so
+-     * a constant change must not be a new pipeline), the export-width bit of
+-     * SHADER_CONTROL, the cube and vertex-texture masks, the input layout,
+-     * and the structural render state. */
++/* Identity: the vertex program's own bytes, the fragment program's
++ * STRUCTURE (its inline constants are hoisted into the buffered block, so
++ * a constant change must not be a new pipeline), the export-width bit of
++ * SHADER_CONTROL, the cube and vertex-texture masks, the input layout,
++ * and the structural render state. 0: the fragment program has no key. */
++static u64 tr_key(const eng_tr_in* in, const rsx_vertex_layout_plan* layout,
++                  rsx_be_format rt_fmt, u32 rt_count, const rsx_be_render_state* rs)
++{
+     u64 key = 1469598103934665603ull;
+-    if (fixed) {
++    if (in->fixed) {
+         static const u32 fixed_tag = 0x4E464958u;   /* "XIFN" */
+         key = eng_fnv1a(&fixed_tag, sizeof fixed_tag, key);
+     } else {
+-        key = eng_vp_hash(vp_uc, vp_instrs * 16u, key);
+-        if (vp_branch_bits_used) key = eng_fnv1a(&vp_branch_bits, sizeof vp_branch_bits, key);
+-        key = rsx_fp_structure_key(fp_uc, fp_size, key);
++        key = eng_vp_hash(in->vp_uc, in->vp_instrs * 16u, key);
++        if (in->vp_branch_bits_used) key = eng_fnv1a(&in->vp_branch_bits, sizeof in->vp_branch_bits, key);
++        key = rsx_fp_structure_key(in->fp_uc, in->fp_size, key);
+         if (!key) return 0;
+-        const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
++        const u32 fp_ctrl_key = in->fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
+         key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
+-        if (srgb_output) key = eng_fnv1a(&srgb_output, sizeof srgb_output, key);
+-        if (a2c) { const u32 k = 0xA2C00000u | a2c; key = eng_fnv1a(&k, sizeof k, key); }
+-        if (gamma_units) key = eng_fnv1a(gamma_masks, sizeof gamma_masks, key);
+-        if (expand_units) key = eng_fnv1a(expand_masks, sizeof expand_masks, key);
+-        key = eng_fnv1a(&cube_mask, sizeof cube_mask, key);
+-        if (vol_mask) key = eng_fnv1a(&vol_mask, sizeof vol_mask, key);
+-        if (shadow_mask) {
+-            key = eng_fnv1a(&shadow_mask, sizeof shadow_mask, key);
+-            key = eng_fnv1a(shadow, sizeof shadow, key);
+-        }
+-        key = eng_fnv1a(&vtex_mask, sizeof vtex_mask, key);
+-        if (ucp) key = eng_fnv1a(&ucp, sizeof ucp, key);
+-        if (dbz) { const u32 tag = 0x5A424400u | dbz; key = eng_fnv1a(&tag, sizeof tag, key); }
+-        key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
+-        if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
+-        if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
++        if (in->srgb_output) key = eng_fnv1a(&in->srgb_output, sizeof in->srgb_output, key);
++        if (in->a2c) { const u32 k = 0xA2C00000u | in->a2c; key = eng_fnv1a(&k, sizeof k, key); }
++        if (in->gamma_units) key = eng_fnv1a(in->gamma_masks, sizeof in->gamma_masks, key);
++        if (in->expand_units) key = eng_fnv1a(in->expand_masks, sizeof in->expand_masks, key);
++        key = eng_fnv1a(&in->cube_mask, sizeof in->cube_mask, key);
++        if (in->vol_mask) key = eng_fnv1a(&in->vol_mask, sizeof in->vol_mask, key);
++        if (in->shadow_mask) {
++            key = eng_fnv1a(&in->shadow_mask, sizeof in->shadow_mask, key);
++            key = eng_fnv1a(in->shadow, sizeof in->shadow, key);
++        }
++        key = eng_fnv1a(&in->vtex_mask, sizeof in->vtex_mask, key);
++        if (in->ucp) key = eng_fnv1a(&in->ucp, sizeof in->ucp, key);
++        if (in->dbz) { const u32 tag = 0x5A424400u | in->dbz; key = eng_fnv1a(&tag, sizeof tag, key); }
++        key = eng_fnv1a(&in->unnorm_mask, sizeof in->unnorm_mask, key);
++        if (in->unnorm_mask) key = eng_fnv1a(in->unnorm_dim, sizeof in->unnorm_dim, key);
++        if (in->wpos_scaled) key = eng_fnv1a(in->wpos_grid, sizeof in->wpos_grid, key);
+     }
+     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
+     key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
+@@ -2772,66 +2846,58 @@
+      * a host API matches the two against each other. */
+     key = eng_fnv1a(&rt_count, sizeof rt_count, key);
+     key = rsx_draw_engine_hash_render_state(rs, key);
+-    s_pipeline_key = key;
+-
+-    u32 slot = eng_pipeline_slot(key);
+-    if (!s_translate.on) {   /* translate-only (rsx_draw_engine_translate): no cache, no pipeline */
+-        for (; g.pipeline_index[slot]; slot = (slot + 1u) & (ENG_PIPELINE_INDEX - 1u)) {
+-            const eng_pipeline* p = &g.pipelines[g.pipeline_index[slot] - 1u];
+-            if (p->key == key) {
+-                *out_fixed = p->fixed;
+-                *out_tex_used = p->tex_used;
+-                *out_fp_hash = p->fp_hash;
+-                return p->handle;
+-            }
+-        }
+-        if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
+-    }
++    return key;
++}
+ 
+-    u32 handle = 0;
++/* The two programs, into vs and ps. *vi / *fi as the decompilers return them
++ * (> 0 made); *nconst the fragment constants the program buffers (it must be
++ * nconst_want); *dbz_bit the unit depth bounds reads, if any. */
++static void tr_generate(const eng_tr_in* in, const rsx_vertex_layout_plan* layout,
++                        const rsx_be_render_state* rs, u32 nconst_want,
++                        char* vs, size_t vs_size, char* ps, size_t ps_size,
++                        int* vi_out, int* fi_out, u32* nconst_out, u32* dbz_bit_out)
++{
+     int vi = 1, fi = 1;
+     u32 nconst = 0;
+     u32 dbz_bit = 0;
+-    if (fixed) {
+-        snprintf(s_vs_hlsl, sizeof s_vs_hlsl, "%s", kEngFixedVS);
+-        snprintf(s_ps_hlsl, sizeof s_ps_hlsl, "%s", kEngFixedPS);
++    if (in->fixed) {
++        snprintf(vs, vs_size, "%s", kEngFixedVS);
++        snprintf(ps, ps_size, "%s", kEngFixedPS);
+     } else {
+-        rsx_vp_set_branch_bits(vp_branch_bits);
+-        vi = rsx_vp_decompile_compact_ex(vp_uc, vp_instrs * 16u, vtex_mask,
+-                                         layout->mask, s_vs_hlsl,
+-                                         sizeof s_vs_hlsl);
+-        if (vi > 0 && ucp && rsx_vp_apply_user_clip(s_vs_hlsl, sizeof s_vs_hlsl, ucp) < 0) {
++        rsx_vp_set_branch_bits(in->vp_branch_bits);
++        vi = rsx_vp_decompile_compact_ex(in->vp_uc, in->vp_instrs * 16u, in->vtex_mask,
++                                         layout->mask, vs, vs_size);
++        if (vi > 0 && in->ucp && rsx_vp_apply_user_clip(vs, vs_size, in->ucp) < 0) {
+             vi = -1;
+             static u32 said;
+             if (PS3_LOG_FIRST(said, 8))
+                 fprintf(stderr, "[rsx engine] user clip planes 0x%06X: vertex program text not in the"
+-                                " decompiler's form, draw skipped\n", rsx_dsp_reg(&g.rsx, 0x1478u));
++                                " decompiler's form, draw skipped\n", in->clip_ctl);
+         }
+-        fi = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(fp_uc, fp_size, fp_ctrl, cube_mask, vol_mask,
+-                shadow_mask ? shadow : NULL, gamma_masks, expand_units ? expand_masks : NULL,
+-                s_ps_hlsl, sizeof s_ps_hlsl, &nconst);
+-        if (fi > 0 && nconst != g.fp_constants.count) fi = -1;
+-        if (fi > 0 && wpos_scaled &&
+-            rsx_fp_apply_wpos_grid(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0], wpos_grid[1]) < 0)
++        fi = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(in->fp_uc, in->fp_size, in->fp_ctrl,
++                in->cube_mask, in->vol_mask, in->shadow_mask ? in->shadow : NULL, in->gamma_masks,
++                in->expand_units ? in->expand_masks : NULL, ps, ps_size, &nconst);
++        if (fi > 0 && nconst != nconst_want) fi = -1;
++        if (fi > 0 && in->wpos_scaled &&
++            rsx_fp_apply_wpos_grid(ps, ps_size, in->wpos_grid[0], in->wpos_grid[1]) < 0)
+             fi = -1;
+-        if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
+-                                                (const u32 (*)[3])unnorm_dim, cube_mask,
+-                                                vol_mask) < 0)
++        if (fi > 0 && rsx_fp_apply_unnorm_scale(ps, ps_size, in->unnorm_mask,
++                                                (const u32 (*)[3])in->unnorm_dim, in->cube_mask,
++                                                in->vol_mask) < 0)
+             fi = -1;
+-        if (fi > 0 && srgb_output &&
+-            rsx_fp_apply_srgb_output(s_ps_hlsl, sizeof s_ps_hlsl) < 0)
++        if (fi > 0 && in->srgb_output &&
++            rsx_fp_apply_srgb_output(ps, ps_size) < 0)
+             fi = -1;
+         if (fi > 0 && rs->alpha_test_enable &&
+-            rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
+-                                             rs->alpha_func) < 0)
++            rsx_fp_apply_alpha_test_buffered(ps, ps_size, rs->alpha_func) < 0)
+             fi = -1;
+-        if (fi > 0 && a2c && rsx_fp_apply_alpha_coverage(s_ps_hlsl, sizeof s_ps_hlsl, a2c) < 0) {
++        if (fi > 0 && in->a2c && rsx_fp_apply_alpha_coverage(ps, ps_size, in->a2c) < 0) {
+             static u32 said;   /* drawn uncut rather than dropped */
+             if (PS3_LOG_FIRST(said, 8)) fprintf(stderr, "[rsx engine] alpha to coverage not applied to a fragment program (unexpected text)\n");
+         }
+-        if (fi > 0 && dbz) {
+-            if (rsx_fp_apply_depth_bounds(s_ps_hlsl, sizeof s_ps_hlsl, dbz - 1u) > 0) {
+-                dbz_bit = 1u << (dbz - 1u);   /* read with Load: no rsx_samp[] names it */
++        if (fi > 0 && in->dbz) {
++            if (rsx_fp_apply_depth_bounds(ps, ps_size, in->dbz - 1u) > 0) {
++                dbz_bit = 1u << (in->dbz - 1u);   /* read with Load: no rsx_samp[] names it */
+             } else {
+                 static u32 said;   /* drawn unbounded rather than dropped */
+                 if (PS3_LOG_FIRST(said, 8))
+@@ -2840,6 +2906,47 @@
+             }
+         }
+     }
++    *vi_out = vi; *fi_out = fi; *nconst_out = nconst; *dbz_bit_out = dbz_bit;
++}
++
++static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
++                            const rsx_be_render_state* rs,
++                            rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
++                            u32* out_tex_used, u64* out_fp_hash)
++{
++    *out_fixed = 1;
++    *out_tex_used = 0;
++    *out_fp_hash = 0;
++    const eng_tr_ctx tc = eng_ctx();
++    eng_tr_in in;
++    if (!tr_gather(&tc, s_dbz.unit, &in, &g.fp_constants)) return 0;
++    const int fixed = in.fixed;
++    const u8* fp_uc = in.fp_uc;
++    const u32 fp_size = in.fp_size, fp_ctrl = in.fp_ctrl;
++    const u64 key = tr_key(&in, layout, rt_fmt, rt_count, rs);
++    if (!key) return 0;
++    s_pipeline_key = key;
++
++    u32 slot = eng_pipeline_slot(key);
++    if (!s_translate.on) {   /* translate-only (rsx_draw_engine_translate): no cache, no pipeline */
++        for (; g.pipeline_index[slot]; slot = (slot + 1u) & (ENG_PIPELINE_INDEX - 1u)) {
++            const eng_pipeline* p = &g.pipelines[g.pipeline_index[slot] - 1u];
++            if (p->key == key) {
++                *out_fixed = p->fixed;
++                *out_tex_used = p->tex_used;
++                *out_fp_hash = p->fp_hash;
++                return p->handle;
++            }
++        }
++        if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
++    }
++
++    u32 handle = 0;
++    int vi = 1, fi = 1;
++    u32 nconst = 0;
++    u32 dbz_bit = 0;
++    tr_generate(&in, layout, rs, g.fp_constants.count, s_vs_hlsl, sizeof s_vs_hlsl,
++                s_ps_hlsl, sizeof s_ps_hlsl, &vi, &fi, &nconst, &dbz_bit);
+     if (s_translate.on) {
+         s_translate.key = key;
+         s_translate.fixed = fixed;
+@@ -5065,6 +5172,44 @@
+     return 0;
+ }
+ 
++/* RSX_TRANSLATE_CHECK=1 (local patch): each translation the engine makes for
++ * a port (rsx_draw_engine_translate) made again by rsx_engine_translate_state
++ * on a copy of the same registers and programs, and the two compared: the
++ * key and both programs, byte for byte. A count every 1000; the first few
++ * differences in full. Draws whose depth bounds the engine rewrites are not
++ * compared (that is per-draw state the copy does not carry). */
++static void eng_translate_check(const rsx_engine_translation* live)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("RSX_TRANSLATE_CHECK"); on = e && *e == '1'; }
++    if (!on || s_dbz.unit) return;
++    static char vs[256 * 1024], ps[256 * 1024];
++    static unsigned long long n, same, differ, failed;
++    const u8* vp = NULL; const u8* fp = NULL; u32 vpn = 0, fps = 0;
++    eng_guest_programs(&vp, &vpn, &fp, &fps);
++    const eng_tr_ctx tc = eng_ctx();
++    rsx_engine_state_translation t;
++    memset(&t, 0, sizeof t);
++    t.vs_hlsl = vs; t.vs_size = sizeof vs; t.ps_hlsl = ps; t.ps_size = sizeof ps;
++    n++;
++    if (rsx_engine_translate_state(&g.rsx, vp, vpn, fp, fps, live->rt_count, tc.volumes, &t) != 0) {
++        failed++;
++    } else if (t.key == live->key && strcmp(vs, live->vs_hlsl) == 0 && strcmp(ps, live->ps_hlsl) == 0 &&
++               t.tex_used == live->tex_used && t.fp_nconst == live->fp_nconst) {
++        same++;
++    } else {
++        differ++;
++        if (differ <= 4)
++            fprintf(stderr, "[translate check] differs: key %016llx / %016llx, vs %s, ps %s, tex %04x / %04x\n",
++                    (unsigned long long)live->key, (unsigned long long)t.key,
++                    strcmp(vs, live->vs_hlsl) ? "differs" : "same", strcmp(ps, live->ps_hlsl) ? "differs" : "same",
++                    live->tex_used, t.tex_used);
++    }
++    if (n % 1000 == 0 || n == 1)
++        fprintf(stderr, "[translate check] %llu translations: %llu the same, %llu differ, %llu failed\n",
++                n, same, differ, failed);
++}
++
+ int rsx_draw_engine_translate(rsx_engine_translation* out)
+ {
+     memset(out, 0, sizeof *out);
+@@ -5092,9 +5237,52 @@
+     out->fixed = s_translate.fixed;
+     out->fp_nconst = s_translate.nconst;
+     out->tex_used = s_translate.tex_used;
++    eng_translate_check(out);
+     return 0;
+ }
+ 
++int rsx_engine_translate_state(const rsx_dispatch* st, const u8* vp, u32 vp_instrs,
++                               const u8* fp, u32 fp_size, u32 rt_count, int volumes,
++                               rsx_engine_state_translation* out)
++{
++    static volatile int lock;   /* the decompilers keep settings between calls */
++    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) { }
++    int rc = -1;
++    rsx_dsp_texture tex[RSX_DSP_NUM_TEXTURES];
++    u32 valid = 0;
++    eng_tr_ctx c;
++    memset(&c, 0, sizeof c);
++    c.st = st; c.tex = tex; c.tex_valid = &valid; c.volumes = volumes;
++    c.given = 1; c.vp = vp; c.vp_instrs = vp_instrs; c.fp = fp; c.fp_size = fp_size;
++    static rsx_fp_constant_block fpc;   /* under the lock */
++    eng_tr_in in;
++    out->key = 0; out->fixed = 0; out->fp_nconst = 0; out->tex_used = 0;
++    tr_vertex_layout(&c, &out->layout);
++    rsx_draw_engine_decode_render_state(st, &out->rs);
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(st, &sf);
++    if (sf.color_target == CELL_GCM_SURFACE_TARGET_NONE) out->rs.color_mask = 0;
++    out->rt_fmt = eng_surface_format(sf.color_format);
++    if (rt_count && tr_gather(&c, 0, &in, &fpc)) {
++        const u64 key = tr_key(&in, &out->layout, out->rt_fmt, rt_count, &out->rs);
++        if (key) {
++            int vi = 1, fi = 1;
++            u32 nconst = 0, dbz_bit = 0;
++            tr_generate(&in, &out->layout, &out->rs, fpc.count, out->vs_hlsl, out->vs_size,
++                        out->ps_hlsl, out->ps_size, &vi, &fi, &nconst, &dbz_bit);
++            if (vi > 0 && fi > 0) {
++                out->key = key;
++                out->fixed = in.fixed;
++                out->fp_nconst = nconst;
++                out->tex_used = in.fixed ? 0xFFFFu : (eng_sampled_units(out->ps_hlsl) | dbz_bit);
++                rc = 0;
++            }
++        }
++    }
++    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
++    return rc;
++}
++
+ u32 rsx_draw_engine_readback_center(void)
+ {
+     if (!g.ready || !g.be->readback) return 0;
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -449,6 +449,28 @@
+ } rsx_engine_translation;
+ int rsx_draw_engine_translate(rsx_engine_translation* out);
+ 
++/* Translation with no engine (local patch): what rsx_draw_engine_translate
++ * gives, for a register state of the caller's own and the two programs given
++ * outright (the vertex program's instructions, the fragment program's bytes
++ * as in guest memory). rt_count: the colour targets the pass has; volumes:
++ * the backend can make 3D textures. vs_hlsl / ps_hlsl are the caller's
++ * buffers (sizes in vs_size / ps_size). 0 when translated. Any thread; calls
++ * are taken one at a time. */
++typedef struct rsx_engine_state_translation {
++    char* vs_hlsl; size_t vs_size;
++    char* ps_hlsl; size_t ps_size;
++    u64 key;
++    int fixed;
++    u32 fp_nconst;
++    u32 tex_used;
++    rsx_vertex_layout_plan layout;
++    rsx_be_render_state rs;
++    rsx_be_format rt_fmt;
++} rsx_engine_state_translation;
++int rsx_engine_translate_state(const rsx_dispatch* st, const u8* vp, u32 vp_instrs,
++                               const u8* fp, u32 fp_size, u32 rt_count, int volumes,
++                               rsx_engine_state_translation* out);
++
+ /* For a port's own texture cache (local patch). The backend the engine
+  * drives (its texture_create/_upload/_release make the port's images too);
+  * the backend format a decoded layout's host format maps to; texture unit

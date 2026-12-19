@@ -1,0 +1,1459 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -107,6 +107,8 @@
+     list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_backend.c")
+     # HLSL -> SPIR-V for guest programs: a stub unless glslang is found below.
+     list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp")
++    # The pipeline list: recorded builds, built again ahead of time (local patch).
++    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vk_pipeline_list.cpp")
+ endif()
+ 
+ # The Metal backend is Objective-C and Apple-only, so it is added explicitly
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -56,6 +56,7 @@
+ #include "rsx_vp_decompiler.h"
+ #include "rsx_fp_decompiler.h"
+ #include "rsx_shader_spirv.h"
++#include "rsx_vk_pipeline_list.h"   /* the pipeline list (local patch) */
+ #include "rsx_draw_engine.h"
+ #include "metal_frame_rate.h"   /* portable bounded present-rate statistics */
+ #include "rsx_present_thread.h"
+@@ -413,6 +414,30 @@
+     return found;
+ }
+ 
++/* The device features the backend turns on, from those the device has:
++ * shared with the pipeline list's builder (rsx_vk_pipeline_list.cpp), whose
++ * device must match this one for the driver's cache entries to be ours. */
++void rsx_vk_wanted_features(const VkPhysicalDeviceFeatures* have, VkPhysicalDeviceFeatures* want)
++{
++    /* DXT (BC1-3) is how PS3 titles ship most textures; Vulkan gates it
++     * behind a feature, enabled only when the device reports it. */
++    want->textureCompressionBC = have->textureCompressionBC;
++    /* User clip planes (rsx_vp_apply_user_clip) write ClipDistance. */
++    want->shaderClipDistance = have->shaderClipDistance;
++    /* The depth bounds test: a deferred renderer bounds its light pass to
++     * the geometry and its sky to the far plane with it. Optional in
++     * Vulkan; without it the test stays off, as before. */
++    want->depthBounds = have->depthBounds;
++    /* SET_ZMIN_MAX_CONTROL's depth clamp (rs->depth_clamp). Optional too;
++     * without it such draws are clipped, as before. */
++    want->depthClamp = have->depthClamp;
++    /* Per-target colour mask and blend enable (an MRT set's targets B..D
++     * have their own); without it every target takes target A's. */
++    want->independentBlend = have->independentBlend;
++    /* ZPASS pixel counts: sample counts, not just "any". */
++    want->occlusionQueryPrecise = have->occlusionQueryPrecise;
++}
++
+ static int vk_pick_device(void)
+ {
+     u32 n = 0;
+@@ -806,8 +831,36 @@
+  * the cache answered adds nothing; the data only grows), beside the file and
+  * then moved over it. Reading a cache's data while other threads build
+  * pipelines with it is allowed. */
++static void vk_pipeline_cache_save_locked(void);
++static unsigned s_vk_pipe_cache_saves;
+ void rsx_vulkan_backend_pipeline_cache_save(void)
+ {
++    /* local patch: any thread, one at a time (the main loop's timer, and a
++     * port's shader job, which must know its pipelines are on disk when
++     * this returns) */
++    static int busy;
++    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) {
++#ifdef _WIN32
++        Sleep(1);
++#else
++        struct timespec ts = { 0, 1000000 };
++        nanosleep(&ts, NULL);
++#endif
++    }
++    vk_pipeline_cache_save_locked();
++    __atomic_add_fetch(&s_vk_pipe_cache_saves, 1u, __ATOMIC_RELEASE);
++    __atomic_clear(&busy, __ATOMIC_RELEASE);
++}
++
++/* local patch: saves made so far (each one holds every pipeline built
++ * through the cache before it started). */
++unsigned rsx_vulkan_backend_pipeline_cache_saves(void)
++{
++    return __atomic_load_n(&s_vk_pipe_cache_saves, __ATOMIC_ACQUIRE);
++}
++
++static void vk_pipeline_cache_save_locked(void)
++{
+     if (!s_vk.pipe_cache || !s_vk.pipe_cache_path[0]) return;
+     const unsigned pending = __atomic_exchange_n(&s_vk.pipe_cache_new, 0u, __ATOMIC_RELAXED);
+     if (!pending) return;
+@@ -1101,7 +1154,9 @@
+ /* ---------------------------------------------------------------------------
+  * Render pass, framebuffer, pipelines
+  * -------------------------------------------------------------------------*/
+-static int vk_pick_depth_format(void)
++/* The depth format the backend uses on a device (local patch: shared with
++ * the pipeline list's builder, whose render passes must be the backend's). */
++VkFormat rsx_vk_choose_depth_format(VkPhysicalDevice phys, PFN_vkGetPhysicalDeviceFormatProperties gpfp)
+ {
+     /* With stencil first -- titles use it for shadows, reflections and UI
+      * masks -- and D32 first within each group: a D32 depth aspect copies out
+@@ -1114,23 +1169,26 @@
+                                       VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+     for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+         VkFormatProperties fp;
+-        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, candidates[i], &fp);
+-        if ((fp.optimalTilingFeatures & need) == need) {
+-            s_vk.depth_format = candidates[i]; goto chosen;
+-        }
++        gpfp(phys, candidates[i], &fp);
++        if ((fp.optimalTilingFeatures & need) == need) return candidates[i];
+     }
+     /* TRANSFER_DST is a 1.1 format feature bit; 1.0 drivers may not report
+      * it although clears work. Retry on the attachment bit alone. */
+     for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+         VkFormatProperties fp;
+-        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, candidates[i], &fp);
+-        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+-            s_vk.depth_format = candidates[i]; goto chosen;
+-        }
++        gpfp(phys, candidates[i], &fp);
++        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) return candidates[i];
++    }
++    return VK_FORMAT_UNDEFINED;
++}
++
++static int vk_pick_depth_format(void)
++{
++    s_vk.depth_format = rsx_vk_choose_depth_format(s_vk.phys, pvkGetPhysicalDeviceFormatProperties);
++    if (s_vk.depth_format == VK_FORMAT_UNDEFINED) {
++        VK_LOG("no usable depth format\n");
++        return -1;
+     }
+-    VK_LOG("no usable depth format\n");
+-    return -1;
+-chosen:
+     s_vk.depth_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+     if (s_vk.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+         s_vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
+@@ -4675,6 +4733,30 @@
+     o->ndyn = s_vk.depth_bounds_ok ? 6u : 5u;
+ }
+ 
++/* The device, for building pipelines on it ahead of their first use (local
++ * patch; rsx_vk_pipeline_list.h, rsx_vkpl_build_on): 0 once the backend has
++ * one. Not through the pipeline list's recorder: these are not the game's. */
++int rsx_vk_build_device(rsx_vkpl_device* d)
++{
++    if (!d || !s_vk.device || !s_vk.pipe_cache) return -1;
++    d->instance = s_vk.instance;
++    d->physical_device = s_vk.phys;
++    d->device = s_vk.device;
++    d->get_instance_proc = pvkGetInstanceProcAddr;
++    d->pipeline_cache = s_vk.pipe_cache;
++    return 0;
++}
++
++/* Describing pipelines with no device (local patch; rsx_vk_pipeline_list.h,
++ * capturing): the device features the state depends on are assumed present
++ * (the list's builder drops what its device lacks). Returns the old value. */
++int rsx_vk_assume_depth_bounds(int on)
++{
++    const int old = s_vk.depth_bounds_ok;
++    s_vk.depth_bounds_ok = on;
++    return old;
++}
++
+ /* For a port's native pipeline: the state an engine pipeline would have. */
+ int rsx_vk_native_pipeline_state(const rsx_be_render_state* rs, rsx_be_format fmt, u32 rt_count,
+                                  rsx_vk_native_pstate* out)
+@@ -6020,7 +6102,7 @@
+     vk_cmd_after_everything(s_vk.cmd);
+     memset(c, 0, sizeof *c);
+     c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
+-    c->get_instance_proc = pvkGetInstanceProcAddr;
++    c->get_instance_proc = rsx_vkpl_wrap_gipa(pvkGetInstanceProcAddr);   /* the pipeline list sees its builds */
+     c->pipeline_cache = s_vk.pipe_cache;
+     c->cmd = s_vk.cmd;
+     c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
+@@ -6053,7 +6135,7 @@
+     vk_cmd_after_everything(s_vk.cmd);
+     memset(c, 0, sizeof *c);
+     c->instance = s_vk.instance; c->phys = s_vk.phys; c->device = s_vk.device;
+-    c->get_instance_proc = pvkGetInstanceProcAddr;
++    c->get_instance_proc = rsx_vkpl_wrap_gipa(pvkGetInstanceProcAddr);   /* the pipeline list sees its builds */
+     c->pipeline_cache = s_vk.pipe_cache;
+     c->cmd = s_vk.cmd;
+     c->n_color = 1; c->color_view[0] = o->im.view; c->color_image[0] = o->im.img;
+@@ -6430,24 +6512,10 @@
+     VkPhysicalDeviceFeatures have, want;
+     memset(&want, 0, sizeof want);
+     pvkGetPhysicalDeviceFeatures(s_vk.phys, &have);
+-    want.textureCompressionBC = have.textureCompressionBC;
+-    /* User clip planes (rsx_vp_apply_user_clip) write ClipDistance. */
+-    want.shaderClipDistance = have.shaderClipDistance;
++    rsx_vk_wanted_features(&have, &want);
+     s_vk.bc_ok = have.textureCompressionBC ? 1 : 0;
+-    /* The depth bounds test: a deferred renderer bounds its light pass to
+-     * the geometry and its sky to the far plane with it. Optional in
+-     * Vulkan; without it the test stays off, as before. */
+-    want.depthBounds = have.depthBounds;
+     s_vk.depth_bounds_ok = have.depthBounds ? 1 : 0;
+-    /* SET_ZMIN_MAX_CONTROL's depth clamp (rs->depth_clamp). Optional too;
+-     * without it such draws are clipped, as before. */
+-    want.depthClamp = have.depthClamp;
+     s_vk.depth_clamp_ok = have.depthClamp ? 1 : 0;
+-    /* Per-target colour mask and blend enable (an MRT set's targets B..D
+-     * have their own); without it every target takes target A's. */
+-    want.independentBlend = have.independentBlend;
+-    /* ZPASS pixel counts: sample counts, not just "any". */
+-    want.occlusionQueryPrecise = have.occlusionQueryPrecise;
+     s_zp_precise = have.occlusionQueryPrecise ? 1 : 0;
+     s_vk.indep_blend_ok = have.independentBlend ? 1 : 0;
+     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+@@ -6458,6 +6526,15 @@
+     VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+     if (vk_load_device_functions()) return -1;
+     vk_pipe_cache_open();
++    /* The pipeline list (local patch): with $PS3RECOMP_PIPELINE_LIST, what a
++     * pipeline is built from goes through the recorder. */
++    if (rsx_vkpl_recording()) {
++        rsx_vkpl_attach(s_vk.device, pvkGetDeviceProcAddr);
++#define VK_RECORD(n) p##n = (PFN_##n)rsx_vkpl_device_proc(#n, (PFN_vkVoidFunction)p##n);
++        VK_RECORD(vkCreateShaderModule) VK_RECORD(vkDestroyShaderModule) VK_RECORD(vkCreateDescriptorSetLayout)
++        VK_RECORD(vkCreatePipelineLayout) VK_RECORD(vkCreateRenderPass) VK_RECORD(vkCreateGraphicsPipelines)
++#undef VK_RECORD
++    }
+     if (s_vk.host_import_ok) {
+         pvkGetMemoryHostPointerPropertiesEXT = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+             pvkGetDeviceProcAddr(s_vk.device, "vkGetMemoryHostPointerPropertiesEXT");
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -90,6 +90,7 @@
+ unsigned rsx_vulkan_backend_pipeline_cache_pending(void);
+ void rsx_vulkan_backend_pipeline_cache_built(void);   /* one built through it elsewhere */
+ void rsx_vulkan_backend_pipeline_cache_save(void);
++unsigned rsx_vulkan_backend_pipeline_cache_saves(void);   /* saves made so far (local patch) */
+ void rsx_vulkan_backend_window_close(void);
+ 
+ /* Read the frame back to host memory (and to PS3RECOMP_VK_DUMP if set), and
+diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
+--- a/libs/video/rsx_shader_spirv.cpp
++++ b/libs/video/rsx_shader_spirv.cpp
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include "rsx_shader_spirv.h"
++#include "rsx_vk_pipeline_list.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -289,6 +290,8 @@
+         it = c.map.emplace(key, std::move(spirv)).first;
+     }
+     const std::vector<unsigned int>& spirv = it->second;
++    /* the pipeline list keeps the HLSL a module came from (local patch) */
++    rsx_vkpl_note_hlsl(hlsl, stage, spirv.data(), (uint32_t)spirv.size());
+     if (spirv.size() > max_words) {
+         char n[64];
+         snprintf(n, sizeof n, "%zu words, room for %u", spirv.size(), max_words);
+diff --git a/libs/video/rsx_vk_pipeline_list.h b/libs/video/rsx_vk_pipeline_list.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vk_pipeline_list.h
+@@ -0,0 +1,96 @@
++/*
++ * ps3recomp - the pipeline list (local patch): every graphics pipeline a run
++ * builds, recorded with everything needed to build it again, and built again
++ * from such lists ahead of time into the pipeline cache
++ * (rsx_vulkan_backend.h, PS3RECOMP_PIPELINE_CACHE), so a first use costs the
++ * driver next to nothing.
++ *
++ * Recording sits between a renderer and the driver for the calls a pipeline
++ * depends on: shader modules, descriptor set layouts, pipeline layouts,
++ * render passes and the pipelines themselves (rsx_vkpl_device_proc). Each
++ * new pipeline is appended to $PS3RECOMP_PIPELINE_LIST with its whole state
++ * inline and the shaders it uses; a shader the HLSL translator produced is
++ * kept as its HLSL (rsx_vkpl_note_hlsl), so building it again also fills the
++ * SPIR-V cache, any other as its SPIR-V. A pipeline already in the file is
++ * not written twice.
++ *
++ * Building (rsx_vkpl_build): lists in memory (one shipped with a release, a
++ * player's own), on a Vulkan device of its own made as the backend makes its
++ * (the same GPU, features and extensions, so the driver's cache entries are
++ * the backend's), on worker threads; the cache file is written at the end.
++ */
++#ifndef RSX_VK_PIPELINE_LIST_H
++#define RSX_VK_PIPELINE_LIST_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <vulkan/vulkan.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* ---- recording ---------------------------------------------------------- */
++
++/* $PS3RECOMP_PIPELINE_LIST is set: the backend records. */
++int rsx_vkpl_recording(void);
++/* The device the calls below are made on, and where its real functions
++ * come from. Once, after the device is made. */
++void rsx_vkpl_attach(VkDevice device, PFN_vkGetDeviceProcAddr gdpa);
++/* For a device function: the recorder's own when it has one for `name`
++ * (it calls `real` on), else `real`. */
++PFN_vkVoidFunction rsx_vkpl_device_proc(const char* name, PFN_vkVoidFunction real);
++/* A vkGetInstanceProcAddr for a renderer that loads its device functions
++ * itself (vkGetDeviceProcAddr through it returns the recorder's). */
++PFN_vkGetInstanceProcAddr rsx_vkpl_wrap_gipa(PFN_vkGetInstanceProcAddr real);
++/* The translator: this SPIR-V is that HLSL's (stage: RSX_SHADER_STAGE_*). */
++void rsx_vkpl_note_hlsl(const char* hlsl, int stage, const uint32_t* spirv, uint32_t words);
++
++/* ---- capturing: describing pipelines with no GPU ------------------------ */
++
++/* A stand-in device whose create calls succeed with made-up handles: a
++ * renderer's own code, given this vkGetInstanceProcAddr (and the device from
++ * rsx_vkpl_capture_device), describes the pipelines it would build into a
++ * list in memory instead. One capture at a time; nothing else records
++ * meanwhile. _end gives the list (a file's bytes; valid until the next
++ * capture) and how many pipelines are in it. */
++PFN_vkGetInstanceProcAddr rsx_vkpl_capture_begin(void);
++VkDevice rsx_vkpl_capture_device(void);
++const void* rsx_vkpl_capture_end(size_t* size, unsigned* pipelines);
++
++/* ---- building ahead of time --------------------------------------------- */
++
++typedef struct rsx_vkpl_progress {
++    /* the pipelines built so far of all of them; any thread */
++    void (*report)(void* user, unsigned done, unsigned total);
++    void* user;
++    const volatile int* cancel;   /* when it points at non-zero: stop (what was built is kept) */
++} rsx_vkpl_progress;
++
++/* Lists in memory (each one file's bytes); the pipeline cache at
++ * cache_path is read first and written at the end. 0 when it finished (or
++ * was cancelled), -1 when there was no device to build on. *built: the
++ * pipelines built. */
++int rsx_vkpl_build(const void* const* lists, const size_t* sizes, int n_lists,
++                   const char* cache_path, rsx_vkpl_progress* progress, unsigned* built);
++/* The same, on a device someone else made (the game's, while it runs: a
++ * race's pipelines built during its loading screen), into that device's
++ * pipeline cache; nothing is written. Pipelines are made and destroyed: the
++ * cache is what keeps them. threads: worker threads (0: one). */
++typedef struct rsx_vkpl_device {
++    VkInstance instance;
++    VkPhysicalDevice physical_device;
++    VkDevice device;
++    PFN_vkGetInstanceProcAddr get_instance_proc;
++    VkPipelineCache pipeline_cache;
++    unsigned threads;
++} rsx_vkpl_device;
++int rsx_vkpl_build_on(const rsx_vkpl_device* device, const void* const* lists, const size_t* sizes, int n_lists,
++                      rsx_vkpl_progress* progress, unsigned* built);
++/* How many pipelines the lists hold (duplicates counted once). */
++unsigned rsx_vkpl_count(const void* const* lists, const size_t* sizes, int n_lists);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/libs/video/rsx_vk_pipeline_list.cpp b/libs/video/rsx_vk_pipeline_list.cpp
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vk_pipeline_list.cpp
+@@ -0,0 +1,1091 @@
++/*
++ * ps3recomp - the pipeline list (local patch; rsx_vk_pipeline_list.h).
++ *
++ * File: "HDPL", a version word, then records, each a type byte, a length
++ * word and its bytes:
++ *   'S' a shader: u64 key, u8 kind (0 SPIR-V, 1 HLSL), u8 stage
++ *       (RSX_SHADER_STAGE_*), then the SPIR-V words or the HLSL text
++ *   'P' a pipeline: u64 key, then its state (put_pipeline below), the
++ *       shaders by key, the layout and the render pass inline
++ * Every value little-endian. A shader record comes before the first
++ * pipeline that uses it. Keys are FNV-1a 64 of what they name.
++ */
++#include "rsx_vk_pipeline_list.h"
++#include "rsx_shader_spirv.h"
++#include "rsx_shader_msl.h"   /* RSX_SHADER_STAGE_* */
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++extern "C" void rsx_vk_wanted_features(const VkPhysicalDeviceFeatures* have, VkPhysicalDeviceFeatures* want);
++extern "C" VkFormat rsx_vk_choose_depth_format(VkPhysicalDevice phys, PFN_vkGetPhysicalDeviceFormatProperties gpfp);
++
++namespace {
++
++constexpr uint32_t kMagic = 0x4C504448u;   /* "HDPL" */
++constexpr uint32_t kVersion = 1;
++
++uint64_t fnv(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull)
++{
++    const uint8_t* b = static_cast<const uint8_t*>(p);
++    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
++    return h;
++}
++
++/* ---- bytes in, bytes out ---------------------------------------------- */
++
++struct Out {
++    std::vector<uint8_t> b;
++    void u8(uint32_t v) { b.push_back((uint8_t)v); }
++    void u32(uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
++    void u64(uint64_t v) { u32((uint32_t)v); u32((uint32_t)(v >> 32)); }
++    void f32(float f) { uint32_t v; memcpy(&v, &f, 4); u32(v); }
++    void bytes(const void* p, size_t n) { const uint8_t* q = (const uint8_t*)p; b.insert(b.end(), q, q + n); }
++    void blob(const std::vector<uint8_t>& v) { u32((uint32_t)v.size()); bytes(v.data(), v.size()); }
++    void str(const char* s) { const uint32_t n = s ? (uint32_t)strlen(s) : 0; u32(n); bytes(s, n); }
++};
++
++struct In {
++    const uint8_t* p;
++    size_t n, at = 0;
++    bool bad = false;
++    In(const void* d, size_t len) : p((const uint8_t*)d), n(len) {}
++    bool need(size_t k) { if (bad || n - at < k || at > n) { bad = true; return false; } return true; }
++    uint32_t u8() { if (!need(1)) return 0; return p[at++]; }
++    uint32_t u32() { if (!need(4)) return 0; uint32_t v = 0; for (int i = 0; i < 4; i++) v |= (uint32_t)p[at++] << (8 * i); return v; }
++    uint64_t u64() { const uint64_t lo = u32(); return lo | ((uint64_t)u32() << 32); }
++    float f32() { const uint32_t v = u32(); float f; memcpy(&f, &v, 4); return f; }
++    const uint8_t* bytes(size_t k) { if (!need(k)) return nullptr; const uint8_t* r = p + at; at += k; return r; }
++    std::vector<uint8_t> blob() { const uint32_t k = u32(); const uint8_t* r = bytes(k); return r ? std::vector<uint8_t>(r, r + k) : std::vector<uint8_t>(); }
++    std::string str() { const uint32_t k = u32(); const uint8_t* r = bytes(k); return r ? std::string((const char*)r, k) : std::string(); }
++};
++
++/* ---- object state, written out ---------------------------------------- */
++
++bool put_set_layout(Out& o, const VkDescriptorSetLayoutCreateInfo* ci)
++{
++    o.u32(ci->flags);
++    o.u32(ci->bindingCount);
++    for (uint32_t i = 0; i < ci->bindingCount; i++) {
++        const VkDescriptorSetLayoutBinding& b = ci->pBindings[i];
++        if (b.pImmutableSamplers) return false;   /* not kept: such pipelines are not recorded */
++        o.u32(b.binding); o.u32(b.descriptorType); o.u32(b.descriptorCount); o.u32(b.stageFlags);
++    }
++    return !ci->pNext;
++}
++
++void put_refs(Out& o, uint32_t n, const VkAttachmentReference* r)
++{
++    o.u32(r ? n : 0);
++    if (r) for (uint32_t i = 0; i < n; i++) { o.u32(r[i].attachment); o.u32(r[i].layout); }
++}
++
++bool put_render_pass(Out& o, const VkRenderPassCreateInfo* ci)
++{
++    if (ci->pNext) return false;
++    o.u32(ci->flags);
++    o.u32(ci->attachmentCount);
++    for (uint32_t i = 0; i < ci->attachmentCount; i++) {
++        const VkAttachmentDescription& a = ci->pAttachments[i];
++        o.u32(a.flags); o.u32(a.format); o.u32(a.samples); o.u32(a.loadOp); o.u32(a.storeOp);
++        o.u32(a.stencilLoadOp); o.u32(a.stencilStoreOp); o.u32(a.initialLayout); o.u32(a.finalLayout);
++    }
++    o.u32(ci->subpassCount);
++    for (uint32_t i = 0; i < ci->subpassCount; i++) {
++        const VkSubpassDescription& s = ci->pSubpasses[i];
++        o.u32(s.flags); o.u32(s.pipelineBindPoint);
++        put_refs(o, s.inputAttachmentCount, s.pInputAttachments);
++        put_refs(o, s.colorAttachmentCount, s.pColorAttachments);
++        put_refs(o, s.colorAttachmentCount, s.pResolveAttachments);
++        put_refs(o, 1, s.pDepthStencilAttachment);
++        o.u32(s.preserveAttachmentCount);
++        for (uint32_t k = 0; k < s.preserveAttachmentCount; k++) o.u32(s.pPreserveAttachments[k]);
++    }
++    o.u32(ci->dependencyCount);
++    for (uint32_t i = 0; i < ci->dependencyCount; i++) {
++        const VkSubpassDependency& d = ci->pDependencies[i];
++        o.u32(d.srcSubpass); o.u32(d.dstSubpass); o.u32(d.srcStageMask); o.u32(d.dstStageMask);
++        o.u32(d.srcAccessMask); o.u32(d.dstAccessMask); o.u32(d.dependencyFlags);
++    }
++    return true;
++}
++
++void put_stencil(Out& o, const VkStencilOpState& s)
++{
++    o.u32(s.failOp); o.u32(s.passOp); o.u32(s.depthFailOp); o.u32(s.compareOp);
++    o.u32(s.compareMask); o.u32(s.writeMask); o.u32(s.reference);
++}
++
++/* The fixed-function state of a pipeline (the shaders, layout and render
++ * pass are written by the caller). False: something this does not keep. */
++bool put_state(Out& o, const VkGraphicsPipelineCreateInfo* g)
++{
++    if (g->pNext || g->pTessellationState || g->flags || g->basePipelineHandle) return false;
++    const VkPipelineVertexInputStateCreateInfo* vi = g->pVertexInputState;
++    if (!vi || vi->pNext) return false;
++    o.u32(vi->vertexBindingDescriptionCount);
++    for (uint32_t i = 0; i < vi->vertexBindingDescriptionCount; i++) {
++        const VkVertexInputBindingDescription& b = vi->pVertexBindingDescriptions[i];
++        o.u32(b.binding); o.u32(b.stride); o.u32(b.inputRate);
++    }
++    o.u32(vi->vertexAttributeDescriptionCount);
++    for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount; i++) {
++        const VkVertexInputAttributeDescription& a = vi->pVertexAttributeDescriptions[i];
++        o.u32(a.location); o.u32(a.binding); o.u32(a.format); o.u32(a.offset);
++    }
++    const VkPipelineInputAssemblyStateCreateInfo* ia = g->pInputAssemblyState;
++    if (!ia) return false;
++    o.u32(ia->topology); o.u32(ia->primitiveRestartEnable);
++    const VkPipelineViewportStateCreateInfo* vp = g->pViewportState;
++    o.u32(vp ? 1 : 0);
++    if (vp) {
++        o.u32(vp->viewportCount); o.u32(vp->scissorCount);
++        o.u32(vp->pViewports ? 1 : 0);
++        if (vp->pViewports) for (uint32_t i = 0; i < vp->viewportCount; i++) {
++            const VkViewport& v = vp->pViewports[i];
++            o.f32(v.x); o.f32(v.y); o.f32(v.width); o.f32(v.height); o.f32(v.minDepth); o.f32(v.maxDepth);
++        }
++        o.u32(vp->pScissors ? 1 : 0);
++        if (vp->pScissors) for (uint32_t i = 0; i < vp->scissorCount; i++) {
++            const VkRect2D& r = vp->pScissors[i];
++            o.u32((uint32_t)r.offset.x); o.u32((uint32_t)r.offset.y); o.u32(r.extent.width); o.u32(r.extent.height);
++        }
++    }
++    const VkPipelineRasterizationStateCreateInfo* rs = g->pRasterizationState;
++    if (!rs || rs->pNext) return false;
++    o.u32(rs->depthClampEnable); o.u32(rs->rasterizerDiscardEnable); o.u32(rs->polygonMode); o.u32(rs->cullMode);
++    o.u32(rs->frontFace); o.u32(rs->depthBiasEnable); o.f32(rs->depthBiasConstantFactor); o.f32(rs->depthBiasClamp);
++    o.f32(rs->depthBiasSlopeFactor); o.f32(rs->lineWidth);
++    const VkPipelineMultisampleStateCreateInfo* ms = g->pMultisampleState;
++    o.u32(ms ? 1 : 0);
++    if (ms) {
++        o.u32(ms->rasterizationSamples); o.u32(ms->sampleShadingEnable); o.f32(ms->minSampleShading);
++        o.u32(ms->pSampleMask ? 1 : 0);
++        if (ms->pSampleMask) o.u32(ms->pSampleMask[0]);
++        o.u32(ms->alphaToCoverageEnable); o.u32(ms->alphaToOneEnable);
++    }
++    const VkPipelineDepthStencilStateCreateInfo* ds = g->pDepthStencilState;
++    o.u32(ds ? 1 : 0);
++    if (ds) {
++        o.u32(ds->depthTestEnable); o.u32(ds->depthWriteEnable); o.u32(ds->depthCompareOp);
++        o.u32(ds->depthBoundsTestEnable); o.u32(ds->stencilTestEnable);
++        put_stencil(o, ds->front); put_stencil(o, ds->back);
++        o.f32(ds->minDepthBounds); o.f32(ds->maxDepthBounds);
++    }
++    const VkPipelineColorBlendStateCreateInfo* cb = g->pColorBlendState;
++    o.u32(cb ? 1 : 0);
++    if (cb) {
++        o.u32(cb->logicOpEnable); o.u32(cb->logicOp);
++        o.u32(cb->attachmentCount);
++        for (uint32_t i = 0; i < cb->attachmentCount; i++) {
++            const VkPipelineColorBlendAttachmentState& a = cb->pAttachments[i];
++            o.u32(a.blendEnable); o.u32(a.srcColorBlendFactor); o.u32(a.dstColorBlendFactor); o.u32(a.colorBlendOp);
++            o.u32(a.srcAlphaBlendFactor); o.u32(a.dstAlphaBlendFactor); o.u32(a.alphaBlendOp); o.u32(a.colorWriteMask);
++        }
++        for (int i = 0; i < 4; i++) o.f32(cb->blendConstants[i]);
++    }
++    const VkPipelineDynamicStateCreateInfo* dy = g->pDynamicState;
++    o.u32(dy ? dy->dynamicStateCount : 0);
++    if (dy) for (uint32_t i = 0; i < dy->dynamicStateCount; i++) o.u32(dy->pDynamicStates[i]);
++    o.u32(g->subpass);
++    return true;
++}
++
++/* ---- recording -------------------------------------------------------- */
++
++struct Shader { uint8_t kind = 0, stage = 0; std::vector<uint8_t> data; uint64_t key = 0; };
++
++struct Recorder {
++    std::mutex m;
++    bool tried = false, on = false;
++    std::string path;
++    FILE* f = nullptr;
++    VkDevice device = VK_NULL_HANDLE;
++    PFN_vkGetDeviceProcAddr gdpa = nullptr;
++    PFN_vkCreateShaderModule create_module = nullptr;
++    PFN_vkDestroyShaderModule destroy_module = nullptr;
++    PFN_vkCreateDescriptorSetLayout create_dsl = nullptr;
++    PFN_vkCreatePipelineLayout create_pl = nullptr;
++    PFN_vkCreateRenderPass create_rp = nullptr;
++    PFN_vkCreateGraphicsPipelines create_gp = nullptr;
++    PFN_vkGetInstanceProcAddr real_gipa = nullptr;
++    std::unordered_map<uint64_t, std::shared_ptr<Shader>> modules;      /* VkShaderModule -> it */
++    std::unordered_map<uint64_t, std::vector<uint8_t>> dsl, pl, rp;      /* handle -> its state */
++    std::unordered_map<uint64_t, std::pair<int, std::string>> hlsl;      /* SPIR-V's FNV -> stage, HLSL */
++    std::unordered_set<uint64_t> written_shaders, written_pipes;
++    unsigned recorded = 0;
++    std::vector<uint8_t>* mem = nullptr;   /* capturing: the list goes here, not to a file */
++};
++/* The recorder writing $PS3RECOMP_PIPELINE_LIST, and the one capturing a
++ * list in memory from a stand-in device (rsx_vkpl_capture_begin); R is
++ * whichever is active. */
++Recorder R_file, R_cap;
++thread_local Recorder* Rp = &R_file;   /* a capture is its thread's alone */
++std::mutex g_cap_one;                 /* one capture at a time */
++#define R (*Rp)
++
++template <class H> uint64_t hk(H h) { uint64_t v = 0; memcpy(&v, &h, sizeof h); return v; }
++
++void record(char type, const std::vector<uint8_t>& payload)
++{
++    Out o;
++    o.u8((uint8_t)type);
++    o.u32((uint32_t)payload.size());
++    o.bytes(payload.data(), payload.size());
++    if (R.mem) R.mem->insert(R.mem->end(), o.b.begin(), o.b.end());
++    else fwrite(o.b.data(), 1, o.b.size(), R.f);
++}
++
++/* Reads a list's keys (so a run does not write what an earlier one did). */
++void read_keys(const std::vector<uint8_t>& file)
++{
++    In in(file.data(), file.size());
++    if (in.u32() != kMagic || in.u32() != kVersion) return;
++    while (in.at < in.n && !in.bad) {
++        const uint32_t type = in.u8(), len = in.u32();
++        const uint8_t* body = in.bytes(len);
++        if (!body || len < 8) break;
++        In b(body, len);
++        (type == 'S' ? R.written_shaders : R.written_pipes).insert(b.u64());
++    }
++}
++
++bool start_locked()
++{
++    if (R.tried) return R.on;
++    R.tried = true;
++    const char* p = getenv("PS3RECOMP_PIPELINE_LIST");
++    if (!p || !*p) return false;
++    R.path = p;
++    std::vector<uint8_t> old;
++    if (FILE* f = fopen(p, "rb")) {
++        uint8_t buf[65536];
++        size_t n;
++        while ((n = fread(buf, 1, sizeof buf, f)) > 0) old.insert(old.end(), buf, buf + n);
++        fclose(f);
++    }
++    bool fresh = old.size() < 8;
++    if (!fresh) {
++        In in(old.data(), old.size());
++        fresh = in.u32() != kMagic || in.u32() != kVersion;
++    }
++    R.f = fopen(p, fresh ? "wb" : "ab");
++    if (!R.f) return false;
++    if (fresh) { Out o; o.u32(kMagic); o.u32(kVersion); fwrite(o.b.data(), 1, o.b.size(), R.f); fflush(R.f); }
++    else read_keys(old);
++    R.on = true;
++    fprintf(stderr, "[pipeline list] recording to %s (%zu pipelines in it)\n", p, R.written_pipes.size());
++    return true;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL rec_create_module(VkDevice d, const VkShaderModuleCreateInfo* ci, const VkAllocationCallbacks* a, VkShaderModule* out)
++{
++    const VkResult r = R.create_module(d, ci, a, out);
++    if (r != VK_SUCCESS) return r;
++    auto s = std::make_shared<Shader>();
++    const uint64_t sh = fnv(ci->pCode, ci->codeSize);
++    std::lock_guard<std::mutex> l(R.m);
++    const auto h = R.hlsl.find(sh);
++    if (h != R.hlsl.end()) {
++        s->kind = 1;
++        s->stage = (uint8_t)h->second.first;
++        s->data.assign(h->second.second.begin(), h->second.second.end());
++    } else {
++        s->kind = 0;
++        s->data.assign((const uint8_t*)ci->pCode, (const uint8_t*)ci->pCode + ci->codeSize);
++    }
++    uint8_t head[2] = { s->kind, s->stage };
++    s->key = fnv(s->data.data(), s->data.size(), fnv(head, 2));
++    R.modules[hk(*out)] = s;
++    return r;
++}
++
++VKAPI_ATTR void VKAPI_CALL rec_destroy_module(VkDevice d, VkShaderModule m, const VkAllocationCallbacks* a)
++{
++    {
++        std::lock_guard<std::mutex> l(R.m);
++        R.modules.erase(hk(m));
++    }
++    R.destroy_module(d, m, a);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL rec_create_dsl(VkDevice d, const VkDescriptorSetLayoutCreateInfo* ci, const VkAllocationCallbacks* a, VkDescriptorSetLayout* out)
++{
++    const VkResult r = R.create_dsl(d, ci, a, out);
++    if (r != VK_SUCCESS) return r;
++    Out o;
++    if (!put_set_layout(o, ci)) o.b.clear();
++    std::lock_guard<std::mutex> l(R.m);
++    R.dsl[hk(*out)] = std::move(o.b);
++    return r;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL rec_create_pl(VkDevice d, const VkPipelineLayoutCreateInfo* ci, const VkAllocationCallbacks* a, VkPipelineLayout* out)
++{
++    const VkResult r = R.create_pl(d, ci, a, out);
++    if (r != VK_SUCCESS) return r;
++    Out o;
++    bool ok = !ci->pNext;
++    {
++        std::lock_guard<std::mutex> l(R.m);
++        o.u32(ci->flags);
++        o.u32(ci->setLayoutCount);
++        for (uint32_t i = 0; ok && i < ci->setLayoutCount; i++) {
++            const auto s = R.dsl.find(hk(ci->pSetLayouts[i]));
++            if (s == R.dsl.end() || s->second.empty()) ok = false;
++            else o.blob(s->second);
++        }
++        o.u32(ci->pushConstantRangeCount);
++        for (uint32_t i = 0; i < ci->pushConstantRangeCount; i++) {
++            const VkPushConstantRange& p = ci->pPushConstantRanges[i];
++            o.u32(p.stageFlags); o.u32(p.offset); o.u32(p.size);
++        }
++        if (!ok) o.b.clear();
++        R.pl[hk(*out)] = std::move(o.b);
++    }
++    return r;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL rec_create_rp(VkDevice d, const VkRenderPassCreateInfo* ci, const VkAllocationCallbacks* a, VkRenderPass* out)
++{
++    const VkResult r = R.create_rp(d, ci, a, out);
++    if (r != VK_SUCCESS) return r;
++    Out o;
++    if (!put_render_pass(o, ci)) o.b.clear();
++    std::lock_guard<std::mutex> l(R.m);
++    R.rp[hk(*out)] = std::move(o.b);
++    return r;
++}
++
++void record_pipeline_locked(const VkGraphicsPipelineCreateInfo* g)
++{
++    Out o;
++    std::vector<std::shared_ptr<Shader>> used;
++    o.u32(g->stageCount);
++    for (uint32_t i = 0; i < g->stageCount; i++) {
++        const VkPipelineShaderStageCreateInfo& s = g->pStages[i];
++        const auto m = R.modules.find(hk(s.module));
++        if (s.pNext || s.flags || s.pSpecializationInfo || m == R.modules.end()) return;
++        o.u32(s.stage); o.u64(m->second->key); o.str(s.pName);
++        used.push_back(m->second);
++    }
++    const auto lay = R.pl.find(hk(g->layout));
++    const auto pass = R.rp.find(hk(g->renderPass));
++    if (lay == R.pl.end() || lay->second.empty() || pass == R.rp.end() || pass->second.empty()) return;
++    o.blob(lay->second);
++    o.blob(pass->second);
++    if (!put_state(o, g)) return;
++    const uint64_t key = fnv(o.b.data(), o.b.size());
++    if (!R.written_pipes.insert(key).second) return;
++    for (const auto& s : used) {
++        if (!R.written_shaders.insert(s->key).second) continue;
++        Out so;
++        so.u64(s->key); so.u8(s->kind); so.u8(s->stage);
++        so.bytes(s->data.data(), s->data.size());
++        record('S', so.b);
++    }
++    Out po;
++    po.u64(key);
++    po.bytes(o.b.data(), o.b.size());
++    record('P', po.b);
++    if (R.f) fflush(R.f);
++    R.recorded++;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL rec_create_gp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* ci,
++                                            const VkAllocationCallbacks* a, VkPipeline* out)
++{
++    const VkResult r = R.create_gp(d, c, n, ci, a, out);
++    if (r == VK_SUCCESS) {
++        std::lock_guard<std::mutex> l(R.m);
++        for (uint32_t i = 0; i < n; i++) record_pipeline_locked(&ci[i]);
++    }
++    return r;
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL rec_gdpa(VkDevice d, const char* name)
++{
++    return rsx_vkpl_device_proc(name, R.gdpa(d, name));
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL rec_gipa(VkInstance inst, const char* name)
++{
++    if (name && strcmp(name, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)rec_gdpa;
++    return R.real_gipa(inst, name);
++}
++
++}  // namespace
++
++namespace {
++
++/* ---- capturing: a stand-in device ---------------------------------------
++ * Its create calls succeed with made-up handles and touch no GPU; the
++ * recorder's wrappers in front of them write each pipeline's description,
++ * as recording does against a real device. A renderer's own code, run
++ * against it, thereby describes the pipelines it would build. */
++std::vector<uint8_t> g_cap_buf;
++uint64_t g_cap_next = 1;
++template <class H> H cap_handle() { H h{}; const uint64_t v = (g_cap_next++) << 4; memcpy(&h, &v, sizeof h); return h; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_module(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* o)
++{ *o = cap_handle<VkShaderModule>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_dsl(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout* o)
++{ *o = cap_handle<VkDescriptorSetLayout>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_pl(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout* o)
++{ *o = cap_handle<VkPipelineLayout>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_rp(VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass* o)
++{ *o = cap_handle<VkRenderPass>(); return VK_SUCCESS; }
++VKAPI_ATTR VkResult VKAPI_CALL cap_create_gp(VkDevice, VkPipelineCache, uint32_t n, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* o)
++{ for (uint32_t i = 0; i < n; i++) o[i] = cap_handle<VkPipeline>(); return VK_SUCCESS; }
++VKAPI_ATTR void VKAPI_CALL cap_destroy_module(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
++VKAPI_ATTR void VKAPI_CALL cap_noop(void) {}   /* everything else: nothing (never drawn with) */
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cap_gdpa(VkDevice, const char* name)
++{
++    if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)cap_create_module;
++    if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)cap_destroy_module;
++    if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)cap_create_dsl;
++    if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkVoidFunction)cap_create_pl;
++    if (!strcmp(name, "vkCreateRenderPass")) return (PFN_vkVoidFunction)cap_create_rp;
++    if (!strcmp(name, "vkCreateGraphicsPipelines")) return (PFN_vkVoidFunction)cap_create_gp;
++    return (PFN_vkVoidFunction)cap_noop;
++}
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cap_gipa(VkInstance, const char* name)
++{
++    if (name && !strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)cap_gdpa;
++    return (PFN_vkVoidFunction)cap_noop;
++}
++
++}  // namespace
++
++extern "C" PFN_vkGetInstanceProcAddr rsx_vkpl_capture_begin(void)
++{
++    g_cap_one.lock();
++    {
++        std::lock_guard<std::mutex> l(R_cap.m);
++        g_cap_buf.clear();
++        Out o; o.u32(kMagic); o.u32(kVersion);
++        g_cap_buf = o.b;
++        R_cap.tried = true; R_cap.on = true; R_cap.mem = &g_cap_buf; R_cap.f = nullptr;
++        R_cap.device = cap_handle<VkDevice>();
++        R_cap.gdpa = cap_gdpa;
++        R_cap.create_module = cap_create_module; R_cap.destroy_module = cap_destroy_module;
++        R_cap.create_dsl = cap_create_dsl; R_cap.create_pl = cap_create_pl;
++        R_cap.create_rp = cap_create_rp; R_cap.create_gp = cap_create_gp;
++        R_cap.real_gipa = cap_gipa;
++        R_cap.modules.clear(); R_cap.dsl.clear(); R_cap.pl.clear(); R_cap.rp.clear(); R_cap.hlsl.clear();
++        R_cap.written_shaders.clear(); R_cap.written_pipes.clear(); R_cap.recorded = 0;
++    }
++    Rp = &R_cap;
++    return rec_gipa;
++}
++
++extern "C" VkDevice rsx_vkpl_capture_device(void) { return R_cap.device; }
++
++extern "C" const void* rsx_vkpl_capture_end(size_t* size, unsigned* pipelines)
++{
++    Rp = &R_file;
++    R_cap.on = false;
++    if (size) *size = g_cap_buf.size();
++    if (pipelines) *pipelines = R_cap.recorded;
++    g_cap_one.unlock();
++    return g_cap_buf.data();
++}
++
++extern "C" int rsx_vkpl_recording(void)
++{
++    std::lock_guard<std::mutex> l(R.m);
++    return start_locked() ? 1 : 0;
++}
++
++extern "C" void rsx_vkpl_attach(VkDevice device, PFN_vkGetDeviceProcAddr gdpa)
++{
++    std::lock_guard<std::mutex> l(R.m);
++    if (!start_locked()) return;
++    R.device = device;
++    R.gdpa = gdpa;
++    R.create_module = (PFN_vkCreateShaderModule)gdpa(device, "vkCreateShaderModule");
++    R.destroy_module = (PFN_vkDestroyShaderModule)gdpa(device, "vkDestroyShaderModule");
++    R.create_dsl = (PFN_vkCreateDescriptorSetLayout)gdpa(device, "vkCreateDescriptorSetLayout");
++    R.create_pl = (PFN_vkCreatePipelineLayout)gdpa(device, "vkCreatePipelineLayout");
++    R.create_rp = (PFN_vkCreateRenderPass)gdpa(device, "vkCreateRenderPass");
++    R.create_gp = (PFN_vkCreateGraphicsPipelines)gdpa(device, "vkCreateGraphicsPipelines");
++    if (!R.create_module || !R.destroy_module || !R.create_dsl || !R.create_pl || !R.create_rp || !R.create_gp) R.on = false;
++}
++
++extern "C" PFN_vkVoidFunction rsx_vkpl_device_proc(const char* name, PFN_vkVoidFunction real)
++{
++    if (!R.on || !name || !real) return real;
++    if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)rec_create_module;
++    if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)rec_destroy_module;
++    if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)rec_create_dsl;
++    if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkVoidFunction)rec_create_pl;
++    if (!strcmp(name, "vkCreateRenderPass")) return (PFN_vkVoidFunction)rec_create_rp;
++    if (!strcmp(name, "vkCreateGraphicsPipelines")) return (PFN_vkVoidFunction)rec_create_gp;
++    return real;
++}
++
++extern "C" PFN_vkGetInstanceProcAddr rsx_vkpl_wrap_gipa(PFN_vkGetInstanceProcAddr real)
++{
++    if (!R.on) return real;
++    R.real_gipa = real;
++    return rec_gipa;
++}
++
++extern "C" void rsx_vkpl_note_hlsl(const char* hlsl, int stage, const uint32_t* spirv, uint32_t words)
++{
++    if (!R.on || !hlsl || !spirv) return;
++    const uint64_t h = fnv(spirv, (size_t)words * 4);
++    std::lock_guard<std::mutex> l(R.m);
++    if (!R.hlsl.count(h)) R.hlsl[h] = { stage, std::string(hlsl) };
++}
++
++/* ---- building ahead of time ------------------------------------------- */
++
++namespace {
++
++struct Pipe { uint64_t key; std::vector<uint8_t> body; };
++
++struct Lists {
++    std::unordered_map<uint64_t, Shader> shaders;
++    std::vector<Pipe> pipes;
++    void read(const void* data, size_t size)
++    {
++        In in(data, size);
++        if (in.u32() != kMagic || in.u32() != kVersion) return;
++        std::unordered_set<uint64_t> have;
++        for (const Pipe& p : pipes) have.insert(p.key);
++        while (in.at < in.n && !in.bad) {
++            const uint32_t type = in.u8(), len = in.u32();
++            const uint8_t* body = in.bytes(len);
++            if (!body || len < 8) break;
++            In b(body, len);
++            const uint64_t key = b.u64();
++            if (type == 'S' && len >= 10) {
++                Shader s;
++                s.key = key;
++                s.kind = (uint8_t)b.u8();
++                s.stage = (uint8_t)b.u8();
++                s.data.assign(body + 10, body + len);
++                shaders.emplace(key, std::move(s));
++            } else if (type == 'P' && have.insert(key).second) {
++                pipes.push_back({ key, std::vector<uint8_t>(body + 8, body + len) });
++            }
++        }
++    }
++};
++
++struct Vk {
++    void* lib = nullptr;
++    PFN_vkGetInstanceProcAddr gipa = nullptr;
++    VkInstance inst = VK_NULL_HANDLE;
++    VkPhysicalDevice phys = VK_NULL_HANDLE;
++    VkDevice dev = VK_NULL_HANDLE;
++    VkFormat depth = VK_FORMAT_UNDEFINED;   /* the backend's depth format here */
++    bool depth_bounds = false;              /* the device has depthBounds */
++    PFN_vkGetDeviceProcAddr gdpa = nullptr;
++#define F(n) PFN_vk##n n = nullptr;
++    F(DestroyInstance) F(DestroyDevice) F(CreateShaderModule) F(DestroyShaderModule) F(CreateDescriptorSetLayout)
++    F(DestroyDescriptorSetLayout) F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateRenderPass) F(DestroyRenderPass)
++    F(CreateGraphicsPipelines) F(DestroyPipeline) F(CreatePipelineCache) F(DestroyPipelineCache) F(GetPipelineCacheData)
++#undef F
++};
++
++bool vk_open(Vk& v)
++{
++#ifdef _WIN32
++    v.lib = (void*)LoadLibraryA("vulkan-1.dll");
++    if (!v.lib) return false;
++    FARPROC e = GetProcAddress((HMODULE)v.lib, "vkGetInstanceProcAddr");
++    memcpy(&v.gipa, &e, sizeof e);
++#else
++    for (const char* n : { "libvulkan.so.1", "libvulkan.so" })
++        if ((v.lib = dlopen(n, RTLD_NOW | RTLD_LOCAL)) != nullptr) break;
++    if (!v.lib) return false;
++    v.gipa = (PFN_vkGetInstanceProcAddr)dlsym(v.lib, "vkGetInstanceProcAddr");
++#endif
++    if (!v.gipa) return false;
++    auto create_instance = (PFN_vkCreateInstance)v.gipa(VK_NULL_HANDLE, "vkCreateInstance");
++    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
++    app.pApplicationName = "ps3recomp pipeline list";
++    app.apiVersion = VK_API_VERSION_1_1;
++    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
++    ici.pApplicationInfo = &app;
++    if (!create_instance || create_instance(&ici, nullptr, &v.inst) != VK_SUCCESS) return false;
++    v.DestroyInstance = (PFN_vkDestroyInstance)v.gipa(v.inst, "vkDestroyInstance");
++    auto enum_phys = (PFN_vkEnumeratePhysicalDevices)v.gipa(v.inst, "vkEnumeratePhysicalDevices");
++    auto props = (PFN_vkGetPhysicalDeviceProperties)v.gipa(v.inst, "vkGetPhysicalDeviceProperties");
++    auto feats = (PFN_vkGetPhysicalDeviceFeatures)v.gipa(v.inst, "vkGetPhysicalDeviceFeatures");
++    auto qprops = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)v.gipa(v.inst, "vkGetPhysicalDeviceQueueFamilyProperties");
++    auto exts = (PFN_vkEnumerateDeviceExtensionProperties)v.gipa(v.inst, "vkEnumerateDeviceExtensionProperties");
++    auto create_device = (PFN_vkCreateDevice)v.gipa(v.inst, "vkCreateDevice");
++    v.gdpa = (PFN_vkGetDeviceProcAddr)v.gipa(v.inst, "vkGetDeviceProcAddr");
++    if (!enum_phys || !props || !feats || !qprops || !exts || !create_device || !v.gdpa) return false;
++
++    /* The backend's choice (vk_pick_device): PS3RECOMP_VK_DEVICE, else the
++     * highest ranked device with a graphics queue. */
++    uint32_t n = 0;
++    enum_phys(v.inst, &n, nullptr);
++    std::vector<VkPhysicalDevice> devs(n);
++    enum_phys(v.inst, &n, devs.data());
++    const char* forced = getenv("PS3RECOMP_VK_DEVICE");
++    int best = -1, best_rank = -1;
++    uint32_t best_family = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        uint32_t nq = 0;
++        qprops(devs[i], &nq, nullptr);
++        std::vector<VkQueueFamilyProperties> q(nq);
++        qprops(devs[i], &nq, q.data());
++        int fam = -1;
++        for (uint32_t k = 0; k < nq; k++) if (q[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) { fam = (int)k; break; }
++        if (fam < 0) continue;
++        if (forced) { if ((uint32_t)atoi(forced) == i) { best = (int)i; best_family = (uint32_t)fam; break; } continue; }
++        VkPhysicalDeviceProperties p;
++        props(devs[i], &p);
++        const int rank = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
++                       : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 2 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 : 1;
++        if (rank > best_rank) { best = (int)i; best_rank = rank; best_family = (uint32_t)fam; }
++    }
++    if (best < 0) return false;
++    v.phys = devs[best];
++
++    /* The backend's extensions and features (rsx_vulkan_backend.c). */
++    uint32_t ne = 0;
++    exts(v.phys, nullptr, &ne, nullptr);
++    std::vector<VkExtensionProperties> ep(ne);
++    exts(v.phys, nullptr, &ne, ep.data());
++    auto has = [&](const char* name) {
++        return std::any_of(ep.begin(), ep.end(), [&](const VkExtensionProperties& e) { return !strcmp(e.extensionName, name); });
++    };
++    std::vector<const char*> want_exts;
++    if (has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) want_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
++    VkPhysicalDeviceProperties dp;
++    props(v.phys, &dp);
++    const char* z = getenv("PS3RECOMP_VK_ZERO_COPY");
++    if (!(z && !strcmp(z, "0")) && dp.apiVersion >= VK_API_VERSION_1_1 && has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
++        want_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
++    VkPhysicalDeviceFeatures have, want;
++    memset(&want, 0, sizeof want);
++    feats(v.phys, &have);
++    rsx_vk_wanted_features(&have, &want);
++    v.depth_bounds = want.depthBounds != VK_FALSE;
++    float prio = 1.0f;
++    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
++    qci.queueFamilyIndex = best_family;
++    qci.queueCount = 1;
++    qci.pQueuePriorities = &prio;
++    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
++    dci.queueCreateInfoCount = 1;
++    dci.pQueueCreateInfos = &qci;
++    dci.enabledExtensionCount = (uint32_t)want_exts.size();
++    dci.ppEnabledExtensionNames = want_exts.empty() ? nullptr : want_exts.data();
++    dci.pEnabledFeatures = &want;
++    if (create_device(v.phys, &dci, nullptr, &v.dev) != VK_SUCCESS) return false;
++    if (auto gpfp = (PFN_vkGetPhysicalDeviceFormatProperties)v.gipa(v.inst, "vkGetPhysicalDeviceFormatProperties"))
++        v.depth = rsx_vk_choose_depth_format(v.phys, gpfp);
++#define F(n) v.n = (PFN_vk##n)v.gdpa(v.dev, "vk" #n); if (!v.n) return false;
++    F(DestroyDevice) F(CreateShaderModule) F(DestroyShaderModule) F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout)
++    F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateRenderPass) F(DestroyRenderPass) F(CreateGraphicsPipelines)
++    F(DestroyPipeline) F(CreatePipelineCache) F(DestroyPipelineCache) F(GetPipelineCacheData)
++#undef F
++    return true;
++}
++
++void vk_close(Vk& v)
++{
++    if (v.dev && v.DestroyDevice) v.DestroyDevice(v.dev, nullptr);
++    if (v.inst && v.DestroyInstance) v.DestroyInstance(v.inst, nullptr);
++#ifdef _WIN32
++    if (v.lib) FreeLibrary((HMODULE)v.lib);
++#else
++    if (v.lib) dlclose(v.lib);
++#endif
++}
++
++/* The objects the pipelines share, made once each (any thread). */
++struct Objects {
++    Vk& v;
++    std::mutex m;
++    std::unordered_map<uint64_t, VkDescriptorSetLayout> dsl;
++    std::unordered_map<uint64_t, VkPipelineLayout> pl;
++    std::unordered_map<uint64_t, VkRenderPass> rp;
++    explicit Objects(Vk& vk) : v(vk) {}
++    ~Objects()
++    {
++        for (auto& [k, o] : pl) v.DestroyPipelineLayout(v.dev, o, nullptr);
++        for (auto& [k, o] : dsl) v.DestroyDescriptorSetLayout(v.dev, o, nullptr);
++        for (auto& [k, o] : rp) v.DestroyRenderPass(v.dev, o, nullptr);
++    }
++
++    VkDescriptorSetLayout set_layout(const std::vector<uint8_t>& b)
++    {
++        const uint64_t k = fnv(b.data(), b.size());
++        if (auto it = dsl.find(k); it != dsl.end()) return it->second;
++        In in(b.data(), b.size());
++        VkDescriptorSetLayoutCreateInfo ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
++        ci.flags = in.u32();
++        std::vector<VkDescriptorSetLayoutBinding> bind(in.u32());
++        for (auto& x : bind) {
++            x.binding = in.u32(); x.descriptorType = (VkDescriptorType)in.u32();
++            x.descriptorCount = in.u32(); x.stageFlags = in.u32(); x.pImmutableSamplers = nullptr;
++        }
++        ci.bindingCount = (uint32_t)bind.size();
++        ci.pBindings = bind.data();
++        VkDescriptorSetLayout o = VK_NULL_HANDLE;
++        if (in.bad || v.CreateDescriptorSetLayout(v.dev, &ci, nullptr, &o) != VK_SUCCESS) o = VK_NULL_HANDLE;
++        dsl[k] = o;
++        return o;
++    }
++
++    VkPipelineLayout layout(const std::vector<uint8_t>& b)
++    {
++        std::lock_guard<std::mutex> l(m);
++        const uint64_t k = fnv(b.data(), b.size());
++        if (auto it = pl.find(k); it != pl.end()) return it->second;
++        In in(b.data(), b.size());
++        VkPipelineLayoutCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
++        ci.flags = in.u32();
++        std::vector<VkDescriptorSetLayout> sets(in.u32());
++        bool ok = true;
++        for (auto& s : sets) { s = set_layout(in.blob()); ok = ok && s; }
++        std::vector<VkPushConstantRange> pc(in.u32());
++        for (auto& p : pc) { p.stageFlags = in.u32(); p.offset = in.u32(); p.size = in.u32(); }
++        ci.setLayoutCount = (uint32_t)sets.size(); ci.pSetLayouts = sets.data();
++        ci.pushConstantRangeCount = (uint32_t)pc.size(); ci.pPushConstantRanges = pc.data();
++        VkPipelineLayout o = VK_NULL_HANDLE;
++        if (!ok || in.bad || v.CreatePipelineLayout(v.dev, &ci, nullptr, &o) != VK_SUCCESS) o = VK_NULL_HANDLE;
++        pl[k] = o;
++        return o;
++    }
++
++    VkRenderPass pass(const std::vector<uint8_t>& b)
++    {
++        std::lock_guard<std::mutex> l(m);
++        const uint64_t k = fnv(b.data(), b.size());
++        if (auto it = rp.find(k); it != rp.end()) return it->second;
++        In in(b.data(), b.size());
++        VkRenderPassCreateInfo ci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
++        ci.flags = in.u32();
++        std::vector<VkAttachmentDescription> att(in.u32());
++        for (auto& a : att) {
++            a.flags = in.u32(); a.format = (VkFormat)in.u32(); a.samples = (VkSampleCountFlagBits)in.u32();
++            a.loadOp = (VkAttachmentLoadOp)in.u32(); a.storeOp = (VkAttachmentStoreOp)in.u32();
++            a.stencilLoadOp = (VkAttachmentLoadOp)in.u32(); a.stencilStoreOp = (VkAttachmentStoreOp)in.u32();
++            a.initialLayout = (VkImageLayout)in.u32(); a.finalLayout = (VkImageLayout)in.u32();
++        }
++        /* a list made with no device (the catalogue) leaves the depth
++         * attachment's format to the device: the backend's own */
++        struct Sub { std::vector<VkAttachmentReference> input, color, resolve, depth; std::vector<uint32_t> preserve; };
++        std::vector<Sub> subs(in.u32());
++        std::vector<VkSubpassDescription> sd(subs.size());
++        auto refs = [&](std::vector<VkAttachmentReference>& r) {
++            r.resize(in.u32());
++            for (auto& x : r) { x.attachment = in.u32(); x.layout = (VkImageLayout)in.u32(); }
++        };
++        for (size_t i = 0; i < subs.size(); i++) {
++            Sub& s = subs[i];
++            sd[i] = {};
++            sd[i].flags = in.u32(); sd[i].pipelineBindPoint = (VkPipelineBindPoint)in.u32();
++            refs(s.input); refs(s.color); refs(s.resolve); refs(s.depth);
++            s.preserve.resize(in.u32());
++            for (auto& p : s.preserve) p = in.u32();
++            sd[i].inputAttachmentCount = (uint32_t)s.input.size(); sd[i].pInputAttachments = s.input.empty() ? nullptr : s.input.data();
++            sd[i].colorAttachmentCount = (uint32_t)s.color.size(); sd[i].pColorAttachments = s.color.empty() ? nullptr : s.color.data();
++            sd[i].pResolveAttachments = s.resolve.empty() ? nullptr : s.resolve.data();
++            sd[i].pDepthStencilAttachment = s.depth.empty() ? nullptr : s.depth.data();
++            sd[i].preserveAttachmentCount = (uint32_t)s.preserve.size(); sd[i].pPreserveAttachments = s.preserve.empty() ? nullptr : s.preserve.data();
++        }
++        std::vector<VkSubpassDependency> dep(in.u32());
++        for (auto& d : dep) {
++            d.srcSubpass = in.u32(); d.dstSubpass = in.u32(); d.srcStageMask = in.u32(); d.dstStageMask = in.u32();
++            d.srcAccessMask = in.u32(); d.dstAccessMask = in.u32(); d.dependencyFlags = in.u32();
++        }
++        for (const auto& s : subs)
++            for (const auto& d : s.depth)
++                if (d.attachment < att.size() && att[d.attachment].format == VK_FORMAT_UNDEFINED) att[d.attachment].format = v.depth;
++        ci.attachmentCount = (uint32_t)att.size(); ci.pAttachments = att.data();
++        ci.subpassCount = (uint32_t)sd.size(); ci.pSubpasses = sd.data();
++        ci.dependencyCount = (uint32_t)dep.size(); ci.pDependencies = dep.empty() ? nullptr : dep.data();
++        VkRenderPass o = VK_NULL_HANDLE;
++        if (in.bad || v.CreateRenderPass(v.dev, &ci, nullptr, &o) != VK_SUCCESS) o = VK_NULL_HANDLE;
++        rp[k] = o;
++        return o;
++    }
++};
++
++/* A shader's SPIR-V: as kept, or its HLSL translated (filling the SPIR-V
++ * cache on the way). Empty when it cannot be had. */
++std::vector<uint32_t> spirv_of(const Shader& s)
++{
++    std::vector<uint32_t> w;
++    if (s.kind == 0) {
++        w.resize(s.data.size() / 4);
++        memcpy(w.data(), s.data.data(), w.size() * 4);
++        return w;
++    }
++    const std::string hlsl(s.data.begin(), s.data.end());
++    w.resize(1u << 18);
++    uint32_t n = 0;
++    char log[256];
++    if (rsx_hlsl_to_spirv(hlsl.c_str(), s.stage, w.data(), (uint32_t)w.size(), &n, log, sizeof log) != 0 || !n) return {};
++    w.resize(n);
++    return w;
++}
++
++/* One pipeline, built and let go: what is wanted is the driver's cache entry. */
++bool build_one(Vk& v, Objects& obj, VkPipelineCache cache, const Lists& lists, const Pipe& p)
++{
++    In in(p.body.data(), p.body.size());
++    const uint32_t ns = in.u32();
++    if (ns == 0 || ns > 4) return false;
++    VkPipelineShaderStageCreateInfo st[4] = {};
++    std::string names[4];
++    VkShaderModule mods[4] = {};
++    bool ok = true;
++    for (uint32_t i = 0; i < ns; i++) {
++        st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++        st[i].stage = (VkShaderStageFlagBits)in.u32();
++        const uint64_t key = in.u64();
++        names[i] = in.str();
++        st[i].pName = names[i].c_str();
++        const auto s = lists.shaders.find(key);
++        if (s == lists.shaders.end()) { ok = false; continue; }
++        const std::vector<uint32_t> w = spirv_of(s->second);
++        VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
++        mi.codeSize = w.size() * 4;
++        mi.pCode = w.data();
++        if (w.empty() || v.CreateShaderModule(v.dev, &mi, nullptr, &mods[i]) != VK_SUCCESS) { ok = false; continue; }
++        st[i].module = mods[i];
++    }
++    const VkPipelineLayout layout = obj.layout(in.blob());
++    const VkRenderPass pass = obj.pass(in.blob());
++
++    std::vector<VkVertexInputBindingDescription> vb(in.u32());
++    for (auto& b : vb) { b.binding = in.u32(); b.stride = in.u32(); b.inputRate = (VkVertexInputRate)in.u32(); }
++    std::vector<VkVertexInputAttributeDescription> va(in.u32());
++    for (auto& a : va) { a.location = in.u32(); a.binding = in.u32(); a.format = (VkFormat)in.u32(); a.offset = in.u32(); }
++    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
++    vi.vertexBindingDescriptionCount = (uint32_t)vb.size(); vi.pVertexBindingDescriptions = vb.data();
++    vi.vertexAttributeDescriptionCount = (uint32_t)va.size(); vi.pVertexAttributeDescriptions = va.data();
++    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
++    ia.topology = (VkPrimitiveTopology)in.u32(); ia.primitiveRestartEnable = in.u32();
++    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
++    std::vector<VkViewport> vps;
++    std::vector<VkRect2D> scs;
++    const bool has_vp = in.u32() != 0;
++    if (has_vp) {
++        vp.viewportCount = in.u32(); vp.scissorCount = in.u32();
++        if (in.u32()) {
++            vps.resize(vp.viewportCount);
++            for (auto& x : vps) { x.x = in.f32(); x.y = in.f32(); x.width = in.f32(); x.height = in.f32(); x.minDepth = in.f32(); x.maxDepth = in.f32(); }
++            vp.pViewports = vps.data();
++        }
++        if (in.u32()) {
++            scs.resize(vp.scissorCount);
++            for (auto& r : scs) { r.offset.x = (int32_t)in.u32(); r.offset.y = (int32_t)in.u32(); r.extent.width = in.u32(); r.extent.height = in.u32(); }
++            vp.pScissors = scs.data();
++        }
++    }
++    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
++    rs.depthClampEnable = in.u32(); rs.rasterizerDiscardEnable = in.u32(); rs.polygonMode = (VkPolygonMode)in.u32();
++    rs.cullMode = in.u32(); rs.frontFace = (VkFrontFace)in.u32(); rs.depthBiasEnable = in.u32();
++    rs.depthBiasConstantFactor = in.f32(); rs.depthBiasClamp = in.f32(); rs.depthBiasSlopeFactor = in.f32(); rs.lineWidth = in.f32();
++    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
++    VkSampleMask mask = 0;
++    const bool has_ms = in.u32() != 0;
++    if (has_ms) {
++        ms.rasterizationSamples = (VkSampleCountFlagBits)in.u32(); ms.sampleShadingEnable = in.u32(); ms.minSampleShading = in.f32();
++        if (in.u32()) { mask = in.u32(); ms.pSampleMask = &mask; }
++        ms.alphaToCoverageEnable = in.u32(); ms.alphaToOneEnable = in.u32();
++    }
++    VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
++    auto stencil = [&](VkStencilOpState& s) {
++        s.failOp = (VkStencilOp)in.u32(); s.passOp = (VkStencilOp)in.u32(); s.depthFailOp = (VkStencilOp)in.u32();
++        s.compareOp = (VkCompareOp)in.u32(); s.compareMask = in.u32(); s.writeMask = in.u32(); s.reference = in.u32();
++    };
++    const bool has_ds = in.u32() != 0;
++    if (has_ds) {
++        ds.depthTestEnable = in.u32(); ds.depthWriteEnable = in.u32(); ds.depthCompareOp = (VkCompareOp)in.u32();
++        ds.depthBoundsTestEnable = in.u32(); ds.stencilTestEnable = in.u32();
++        stencil(ds.front); stencil(ds.back);
++        ds.minDepthBounds = in.f32(); ds.maxDepthBounds = in.f32();
++    }
++    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
++    std::vector<VkPipelineColorBlendAttachmentState> cba;
++    const bool has_cb = in.u32() != 0;
++    if (has_cb) {
++        cb.logicOpEnable = in.u32(); cb.logicOp = (VkLogicOp)in.u32();
++        cba.resize(in.u32());
++        for (auto& a : cba) {
++            a.blendEnable = in.u32(); a.srcColorBlendFactor = (VkBlendFactor)in.u32(); a.dstColorBlendFactor = (VkBlendFactor)in.u32();
++            a.colorBlendOp = (VkBlendOp)in.u32(); a.srcAlphaBlendFactor = (VkBlendFactor)in.u32(); a.dstAlphaBlendFactor = (VkBlendFactor)in.u32();
++            a.alphaBlendOp = (VkBlendOp)in.u32(); a.colorWriteMask = in.u32();
++        }
++        for (int i = 0; i < 4; i++) cb.blendConstants[i] = in.f32();
++        cb.attachmentCount = (uint32_t)cba.size(); cb.pAttachments = cba.data();
++    }
++    std::vector<VkDynamicState> dyn(in.u32());
++    for (auto& d : dyn) d = (VkDynamicState)in.u32();
++    /* a list made assuming depth bounds (the catalogue), on a device
++     * without them: as the backend makes its pipelines there */
++    if (!v.depth_bounds) {
++        dyn.erase(std::remove(dyn.begin(), dyn.end(), VK_DYNAMIC_STATE_DEPTH_BOUNDS), dyn.end());
++        ds.depthBoundsTestEnable = VK_FALSE;
++    }
++    VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
++    dy.dynamicStateCount = (uint32_t)dyn.size(); dy.pDynamicStates = dyn.data();
++    const uint32_t subpass = in.u32();
++
++    VkPipeline pipe = VK_NULL_HANDLE;
++    if (ok && !in.bad && layout && pass) {
++        VkGraphicsPipelineCreateInfo g = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
++        g.stageCount = ns; g.pStages = st;
++        g.pVertexInputState = &vi; g.pInputAssemblyState = &ia;
++        g.pViewportState = has_vp ? &vp : nullptr; g.pRasterizationState = &rs;
++        g.pMultisampleState = has_ms ? &ms : nullptr; g.pDepthStencilState = has_ds ? &ds : nullptr;
++        g.pColorBlendState = has_cb ? &cb : nullptr; g.pDynamicState = dyn.empty() ? nullptr : &dy;
++        g.layout = layout; g.renderPass = pass; g.subpass = subpass;
++        if (v.CreateGraphicsPipelines(v.dev, cache, 1, &g, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
++    }
++    if (pipe) v.DestroyPipeline(v.dev, pipe, nullptr);
++    for (uint32_t i = 0; i < ns; i++) if (mods[i]) v.DestroyShaderModule(v.dev, mods[i], nullptr);
++    return pipe != VK_NULL_HANDLE;
++}
++
++/* Every pipeline of the lists, on worker threads; how many were built. */
++unsigned build_all(Vk& v, const Lists& l, VkPipelineCache cache, rsx_vkpl_progress* progress, unsigned threads)
++{
++    const unsigned total = (unsigned)l.pipes.size();
++    std::atomic<unsigned> next{0}, done{0}, ok{0};
++    Objects obj(v);
++    std::vector<std::thread> pool;
++    for (unsigned t = 0; t < threads; t++)
++        pool.emplace_back([&] {
++            for (;;) {
++                if (progress && progress->cancel && *progress->cancel) return;
++                const unsigned i = next.fetch_add(1);
++                if (i >= total) return;
++                if (build_one(v, obj, cache, l, l.pipes[i])) ok.fetch_add(1);
++                const unsigned d = done.fetch_add(1) + 1;
++                if (progress && progress->report) progress->report(progress->user, d, total);
++            }
++        });
++    for (auto& t : pool) t.join();
++    return ok.load();
++}
++
++std::vector<uint8_t> read_file(const char* path)
++{
++    std::vector<uint8_t> d;
++    if (FILE* f = fopen(path, "rb")) {
++        uint8_t buf[65536];
++        size_t n;
++        while ((n = fread(buf, 1, sizeof buf, f)) > 0) d.insert(d.end(), buf, buf + n);
++        fclose(f);
++    }
++    return d;
++}
++
++}  // namespace
++
++extern "C" unsigned rsx_vkpl_count(const void* const* lists, const size_t* sizes, int n_lists)
++{
++    Lists l;
++    for (int i = 0; i < n_lists; i++) if (lists[i] && sizes[i]) l.read(lists[i], sizes[i]);
++    return (unsigned)l.pipes.size();
++}
++
++extern "C" int rsx_vkpl_build(const void* const* lists, const size_t* sizes, int n_lists,
++                              const char* cache_path, rsx_vkpl_progress* progress, unsigned* built)
++{
++    if (built) *built = 0;
++    Lists l;
++    for (int i = 0; i < n_lists; i++) if (lists[i] && sizes[i]) l.read(lists[i], sizes[i]);
++    Vk v;
++    if (!vk_open(v)) { vk_close(v); return -1; }
++
++    /* The cache as the game left it (a file another driver wrote is not
++     * used: the driver checks, and so does the backend when it reads it). */
++    std::vector<uint8_t> old = cache_path ? read_file(cache_path) : std::vector<uint8_t>();
++    VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++    ci.initialDataSize = old.size();
++    ci.pInitialData = old.empty() ? nullptr : old.data();
++    VkPipelineCache cache = VK_NULL_HANDLE;
++    if (v.CreatePipelineCache(v.dev, &ci, nullptr, &cache) != VK_SUCCESS) {
++        ci.initialDataSize = 0; ci.pInitialData = nullptr;
++        if (v.CreatePipelineCache(v.dev, &ci, nullptr, &cache) != VK_SUCCESS) { vk_close(v); return -1; }
++    }
++
++    unsigned threads = std::thread::hardware_concurrency();
++    threads = threads > 2 ? threads - 1 : 1;
++    if (threads > 8) threads = 8;
++    const unsigned total = (unsigned)l.pipes.size();
++    const unsigned good = build_all(v, l, cache, progress, threads);
++
++    size_t n = 0;
++    if (cache_path && v.GetPipelineCacheData(v.dev, cache, &n, nullptr) == VK_SUCCESS && n) {
++        std::vector<uint8_t> data(n);
++        if (v.GetPipelineCacheData(v.dev, cache, &n, data.data()) == VK_SUCCESS) {
++            const std::string tmp = std::string(cache_path) + ".tmp";
++            if (FILE* f = fopen(tmp.c_str(), "wb")) {
++                bool good = fwrite(data.data(), 1, n, f) == n;
++                good = (fclose(f) == 0) && good;
++#ifdef _WIN32
++                if (good) remove(cache_path);
++#endif
++                if (!good || rename(tmp.c_str(), cache_path) != 0) remove(tmp.c_str());
++            }
++        }
++    }
++    v.DestroyPipelineCache(v.dev, cache, nullptr);
++    vk_close(v);
++    if (built) *built = good;
++    fprintf(stderr, "[pipeline list] built %u of %u pipelines into %s\n", good, total, cache_path ? cache_path : "(no file)");
++    return 0;
++}
++
++extern "C" int rsx_vkpl_build_on(const rsx_vkpl_device* d, const void* const* lists, const size_t* sizes, int n_lists,
++                                 rsx_vkpl_progress* progress, unsigned* built)
++{
++    if (built) *built = 0;
++    if (!d || !d->device || !d->get_instance_proc || !d->pipeline_cache) return -1;
++    Lists l;
++    for (int i = 0; i < n_lists; i++) if (lists[i] && sizes[i]) l.read(lists[i], sizes[i]);
++    if (l.pipes.empty()) return 0;
++    Vk v;
++    v.gipa = d->get_instance_proc;
++    v.inst = d->instance; v.phys = d->physical_device; v.dev = d->device;
++    v.gdpa = (PFN_vkGetDeviceProcAddr)v.gipa(v.inst, "vkGetDeviceProcAddr");
++    if (!v.gdpa) return -1;
++    /* the backend's choices on this device, as vk_open makes them */
++    if (auto gpfp = (PFN_vkGetPhysicalDeviceFormatProperties)v.gipa(v.inst, "vkGetPhysicalDeviceFormatProperties"))
++        v.depth = rsx_vk_choose_depth_format(v.phys, gpfp);
++    if (auto feats = (PFN_vkGetPhysicalDeviceFeatures)v.gipa(v.inst, "vkGetPhysicalDeviceFeatures")) {
++        VkPhysicalDeviceFeatures have{}, want{};
++        feats(v.phys, &have);
++        rsx_vk_wanted_features(&have, &want);
++        v.depth_bounds = want.depthBounds != VK_FALSE;
++    }
++#define F(n) v.n = (PFN_vk##n)v.gdpa(v.dev, "vk" #n); if (!v.n) return -1;
++    F(CreateShaderModule) F(DestroyShaderModule) F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout)
++    F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateRenderPass) F(DestroyRenderPass) F(CreateGraphicsPipelines)
++    F(DestroyPipeline)
++#undef F
++    const unsigned good = build_all(v, l, d->pipeline_cache, progress, d->threads ? d->threads : 1);
++    if (built) *built = good;
++    return 0;
++}

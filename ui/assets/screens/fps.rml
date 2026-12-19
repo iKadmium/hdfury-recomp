@@ -1,0 +1,11 @@
+<rml>
+<head>
+    <title>Frame rate</title>
+    <link type="text/rcss" href="menus.rcss"/>
+</head>
+<!-- Over the game, centred on its top edge, when Settings, Display, Frame rate is on (game_menu.cpp):
+     frames shown per second and their average time, twice a second. -->
+<body class="fps">
+    <div class="fps-card"><span id="fps">--</span> FPS <span class="fps-ms" id="ms"></span></div>
+</body>
+</rml>

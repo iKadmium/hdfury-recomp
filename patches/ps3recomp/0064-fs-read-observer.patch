@@ -1,0 +1,44 @@
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -249,6 +249,16 @@
+  * validated and FIOS rebuilt it for good -- ICO stayed on a black screen.
+  * fs_set_dir() repositions in place (SEEK_CUR 0) when the direction changes. */
+ static uint8_t g_fd_dir[FS_MAX];
++/* An observer of what the guest reads (local patch): the file's guest path,
++ * the offset and the bytes read; any thread. For a port that wants to know
++ * what a title loads (e.g. which models, to prepare their shaders). */
++static void (*g_read_observer)(const char* path, uint64_t offset, uint64_t bytes);
++extern "C" void ppu_fs_set_read_observer(void (*fn)(const char* path, uint64_t offset, uint64_t bytes)) { g_read_observer = fn; }
++static inline void note_read(int fd, int64_t offset, uint64_t bytes)
++{
++    if (g_read_observer && fd >= 0 && fd < FS_MAX && offset >= 0 && bytes) g_read_observer(g_fd_path[fd], (uint64_t)offset, bytes);
++}
++
+ static void fs_set_dir(int fd, FILE* f, uint8_t dir)
+ {
+     if (g_fd_dir[fd] && g_fd_dir[fd] != dir) FS_SEEK64(f, 0, SEEK_CUR);
+@@ -542,6 +552,7 @@
+     vm_note_write(buf, (size_t)nbytes);   /* kernel write into guest memory */
+     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
+     vm_note_write_check(n < (size_t)nbytes && ferror(f) && errno == EFAULT, "cellFsRead");
++    note_read(fd, fpos_before, n);
+     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
+      * The intro cinematic is 28 seconds and this port renders it at a few frames
+      * a second, so it cannot be watched to its end -- truncating the stream makes
+@@ -1154,6 +1165,7 @@
+             n = write ? fwrite(vm_base + buf, 1, (size_t)size, f)
+                       : fread(vm_base + buf, 1, (size_t)size, f);
+             if (!write) vm_note_write_check(n < (size_t)size && ferror(f) && errno == EFAULT, "cellFs aio read");
++            if (!write) note_read(fd, (int64_t)offset, n);
+         }
+         if (write) fflush(f);
+         if (pos >= 0) HOST_FSEEK64(f, pos);
+@@ -1208,6 +1220,7 @@
+                   : fread(vm_base + buf, 1, (size_t)size, f);
+     if (pos >= 0) HOST_FSEEK64(f, pos);
+     HOST_UNLOCKFILE(f);
++    if (!write) note_read(fd, (int64_t)offset, n);
+     if (ps3_env_once("PS3_FSLOG"))
+         fprintf(stderr, "[fs] %s@ fd=%d off=%llu size=%llu -> %zu\n", write ? "write" : "read",
+                 fd, (unsigned long long)offset, (unsigned long long)size, n);

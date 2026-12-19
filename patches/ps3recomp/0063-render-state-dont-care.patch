@@ -1,0 +1,34 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -518,6 +518,30 @@
+         const u32 z = rsx_dsp_reg(rsx, M_ZMIN_MAX_CONTROL);
+         rs->depth_clamp = eng_depth_clamp_on() && ((z & 0xF0u) != 0 || (z & 0x0Fu) == 0);
+     }
++    /* The parameters of a blend or test that is off (local patch): fixed
++     * values, not whatever an earlier draw left in the registers. Nothing
++     * draws differently for them, but they are pipeline identity (the hash,
++     * the host pipeline's own description), so two draws that render alike
++     * shared no pipeline when the leftovers differed -- and the shader
++     * catalogue, which builds pipelines ahead of time, could not know them. */
++    if (!rs->blend_enable) {
++        rs->sf_rgb = rs->sf_a = 1;        /* ONE */
++        rs->df_rgb = rs->df_a = 0;        /* ZERO */
++        rs->eq_rgb = rs->eq_a = 0x8006u;  /* FUNC_ADD */
++    }
++    if (!rs->alpha_test_enable) {
++        rs->alpha_func = 0x0207u;         /* ALWAYS */
++        rs->alpha_ref_raw = 0;
++    }
++    if (!rs->stencil_enable) {
++        rs->stencil_two_sided = 0;
++        rs->s_func = 0x0207u; rs->s_func_mask = 0xFFu; rs->s_write_mask = 0xFFu;
++        rs->s_fail = rs->s_zfail = rs->s_zpass = 0x1E00u;   /* KEEP */
++    }
++    if (!rs->stencil_two_sided) {
++        rs->bs_func = rs->s_func;
++        rs->bs_fail = rs->s_fail; rs->bs_zfail = rs->s_zfail; rs->bs_zpass = rs->s_zpass;
++    }
+ }
+ 
+ u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)

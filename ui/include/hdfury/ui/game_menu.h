@@ -31,6 +31,11 @@ public:
     /* Shown on Settings, Saves. */
     void set_save_dir(const std::string& dir);
 
+    /* Any thread: shaders being built, done of total, shown over the game
+     * ("Building shaders", screens/shaders.rml); quiet: a smaller card, for
+     * work the player is not waiting on; total 0 takes it away. */
+    void set_progress(unsigned done, unsigned total, bool quiet = false);
+
     /* Developer aid: the next frame with the menu on it, saved as a PPM. */
     void save_next_frame(const std::string& path);
 };

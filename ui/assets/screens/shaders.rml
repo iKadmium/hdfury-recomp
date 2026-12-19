@@ -1,0 +1,15 @@
+<rml>
+<head>
+    <title>Building shaders</title>
+    <link type="text/rcss" href="menus.rcss"/>
+</head>
+<!-- Over the game while its shaders are built (game_menu.cpp, set_progress;
+     docs/MENUS.md, "Building shaders"). The game's own screen stays visible. -->
+<body class="notice">
+    <div class="notice-card">
+        <div class="notice-title">Building shaders</div>
+        <div class="notice-count" id="count">0 of 0</div>
+        <div class="pbar"><div class="pfill" id="fill"/></div>
+    </div>
+</body>
+</rml>

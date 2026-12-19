@@ -46,6 +46,7 @@
 #include "rsx_dispatch.h"
 #include "rsx_draw_engine.h"
 #include "rsx_shader_spirv.h"
+#include "rsx_vk_pipeline_list.h"
 #include "rsx_vp_decompiler.h"
 #include "rsx_fp_decompiler.h"
 #include "rsx_vulkan_backend.h"
@@ -202,7 +203,12 @@ struct Vk {
     std::map<VkFormat, VkRenderPass> passes;
     std::map<VkImageView, VkFramebuffer> fbs;
     std::map<uint64_t, VkPipeline> pipes;
-} g_vk;
+} g_vk_live;
+/* The device state code below uses: the live renderer's, except on a thread
+ * describing pipelines for the shader catalogue (hdfury_native_catalogue_*),
+ * which has its own and leaves the live renderer alone. */
+thread_local Vk* t_vk = &g_vk_live;
+#define g_vk (*t_vk)
 
 const char* kShadowVS =
     "struct VSIn { float3 p : ATTR0; };\n"
@@ -588,7 +594,9 @@ struct NVk {
     VkDescriptorSetLayout set_array = VK_NULL_HANDLE, set_split = VK_NULL_HANDLE;
     VkPipelineLayout pl_array = VK_NULL_HANDLE, pl_split = VK_NULL_HANDLE;
     std::map<std::tuple<int, uint32_t, int>, VkRenderPass> passes;   /* colour format, targets, depth format */
-} g_nvk;
+} g_nvk_live;
+thread_local NVk* t_nvk = &g_nvk_live;
+#define g_nvk (*t_nvk)
 unsigned long long g_np_built, g_np_failed;
 
 bool nvk_init(const rsx_vk_native_ctx* c)
@@ -666,7 +674,32 @@ VkRenderPass scene_pass(VkFormat cf, uint32_t n, VkFormat df)
 
 VkShaderModule module_from(const char* hlsl, int stage)
 {
-    static std::vector<uint32_t> spv(1u << 18);
+    /* HDFURY_NATIVE_SHADERS=<file> (diagnostic): the shaders the native
+     * renderer builds, by a hash of their text (FNV-1a 64) */
+    static FILE* shaders_log = [] { const char* e = getenv("HDFURY_NATIVE_SHADERS"); return e && *e ? fopen(e, "w") : nullptr; }();
+    if (shaders_log) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const char* c = hlsl; *c; c++) { h ^= (uint8_t)*c; h *= 0x100000001b3ull; }
+        fprintf(shaders_log, "%d %016llx\n", stage, (unsigned long long)h);
+        fflush(shaders_log);
+    }
+    if (t_vk != &g_vk_live) {
+        /* describing for the shader catalogue: the code is never run, and
+         * the list keeps the HLSL; it is compiled when the list is built (on
+         * its worker threads, through the SPIR-V cache). A stand-in, unique
+         * to the text, that the recorder maps back to it. */
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const char* c = hlsl; *c; c++) { h ^= (uint8_t)*c; h *= 0x100000001b3ull; }
+        const uint32_t code[4] = { 0x07230203u, (uint32_t)h, (uint32_t)(h >> 32), (uint32_t)stage };
+        rsx_vkpl_note_hlsl(hlsl, stage, code, 4);
+        VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        smi.codeSize = sizeof code;
+        smi.pCode = code;
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (g_vk.CreateShaderModule(g_vk.dev, &smi, nullptr, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return m;
+    }
+    static thread_local std::vector<uint32_t> spv(1u << 18);
     uint32_t n = 0;
     char log[256] = "";
     const uint64_t t0 = clk_ns();
@@ -901,6 +934,62 @@ std::map<uint64_t, int> g_mat_engine_keys;
 
 /* The draw's material variant (its native pipeline, built on first use), or
  * nullptr. In materials mode, also the texture and mesh coverage counts. */
+/* HDFURY_PASS_TARGETS=<file> (diagnostic): for each new world variant, the
+ * technique's family and pass words and the pass's targets (colour format,
+ * targets, antialiasing grid, depth format), counted -- the shader
+ * catalogue's pass table (docs/RENDERER.md). Written every 5 s. */
+extern "C" uint32_t hdfury_resolve_technique(uint32_t id);
+void pass_targets_dump(const Record& r, const rsx_dsp_surface& sf, const rsx_engine_translation& t)
+{
+    static FILE* f = [] { const char* e = getenv("HDFURY_PASS_TARGETS"); return e && *e ? fopen(e, "w") : nullptr; }();
+    if (!f) return;
+    const uint32_t T = hdfury_resolve_technique(r.res);
+    const uint32_t fam = T ? rd32(T) : 0, pass = T ? rd32(T + 4) : 0;
+    char key[2048];
+    int n = snprintf(key, sizeof key, "%08x\t%08x\t%u\t%u\t%u\t%ux%u\t%u\t%u\t%u", fam, pass, sf.color_format, sf.color_target,
+                     (unsigned)t.rt_count, sf.aa_sx, sf.aa_sy, sf.depth_format, (unsigned)t.rt_fmt, (unsigned)t.layout.mask);
+    /* the material's own render state words, and the decoded render state */
+    const uint32_t mat = rd32(r.mat_table + 4 * r.mat_index);
+    n += snprintf(key + n, sizeof key - n, "\tmat %08x %08x %08x %08x\t1fec %08x\trs", rd32(mat + 0x10), rd32(mat + 0x14), rd32(mat + 0x18), rd32(mat + 0x1C),
+                  rsx_dsp_reg(st(), 0x1FEC));
+    const uint32_t* w = (const uint32_t*)&t.rs;
+    for (size_t i = 0; i < sizeof t.rs / 4 && n < (int)sizeof key - 40; i++) n += snprintf(key + n, sizeof key - n, " %x", w[i]);
+    /* the pass's own textures: units a binding leaves to the pass (0xFFFF), as they are now */
+    if (T) {
+        const uint32_t list = rd32(T + 0x28), nv = rd32(T + 8), nf = rd32(T + 0xC);
+        n += snprintf(key + n, sizeof key - n, "\tpass");
+        for (uint32_t i = nv; i < nv + nf && i < 64 && n < (int)sizeof key - 80; i++) {
+            const uint32_t a = rd16(list + 4 * i), b = rd16(list + 4 * i + 2);
+            if (!(b & 0x8000u) || (b & 0x7FFFu) >= 16) continue;
+            const uint32_t u = b & 0x7FFFu;
+            n += snprintf(key + n, sizeof key - n, " %04x:%u:%08x:%08x", a, u, rsx_dsp_reg(st(), 0x1A04 + 32 * u),
+                          rsx_dsp_reg(st(), 0x1A08 + 32 * u));
+        }
+    }
+    if (!T) {   /* no technique known (an Edge job's draw): every unit */
+        n += snprintf(key + n, sizeof key - n, "\tunits");
+        for (uint32_t u = 0; u < 8 && n < (int)sizeof key - 80; u++)
+            n += snprintf(key + n, sizeof key - n, " %u:%08x:%08x:%08x:%08x", u, rsx_dsp_reg(st(), 0x1A04 + 32 * u), rsx_dsp_reg(st(), 0x1A08 + 32 * u),
+                          rsx_dsp_reg(st(), 0x1A10 + 32 * u), rsx_dsp_reg(st(), 0x1A14 + 32 * u));
+    }
+    auto text_hash = [](const char* s) { uint64_t h = 0xcbf29ce484222325ull; for (; s && *s; s++) { h ^= (uint8_t)*s; h *= 0x100000001b3ull; } return h; };
+    n += snprintf(key + n, sizeof key - n, "\tvs %016llx ps %016llx", (unsigned long long)text_hash(t.vs_hlsl), (unsigned long long)text_hash(t.ps_hlsl));
+    if (const char* dir = getenv("HDFURY_PASS_HLSL"); dir && *dir) {   /* the fragment program, by its hash */
+        char path[512];
+        snprintf(path, sizeof path, "%s/%016llx.hlsl", dir, (unsigned long long)text_hash(t.ps_hlsl));
+        if (FILE* h = fopen(path, "wb")) { fputs(t.ps_hlsl, h); fclose(h); }
+    }
+    static std::map<std::string, uint64_t> seen;
+    static uint64_t next = 0;
+    seen[key]++;
+    const uint64_t now = clk_ns() / 1000000;
+    if (now < next) return;
+    next = now + 5000;
+    std::rewind(f);
+    for (const auto& [k, n] : seen) fprintf(f, "%s\t%llu\n", k.c_str(), (unsigned long long)n);
+    fflush(f);
+}
+
 const Variant* material(const rsx_engine_native_draw* d, const Record& r)
 {
     const rsx_dsp_surface& sf = *d->sf;
@@ -934,6 +1023,7 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
       g_c_tr.add(clk_ns() - t0);
       if (tr != 0) { g_mat_fail_tr++; return nullptr; } }
     g_mat_engine_keys[t.key]++;
+    pass_targets_dump(r, sf, t);
     Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey };
     if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
@@ -2781,3 +2871,71 @@ extern "C" int hdfury_native_records(void)
 {
     return hdfury_native_on() == 5 && !(getenv("HDFURY_NATIVE_RECORDS") && *getenv("HDFURY_NATIVE_RECORDS") == '0');
 }
+
+/* ---- the shader catalogue (shader_catalogue.cpp) ---------------------------
+ * The native renderer's own pipeline code, run against the pipeline list's
+ * stand-in device (rsx_vk_pipeline_list.h, capturing): it describes the
+ * pipeline a world draw of a translated state would build, exactly as
+ * build_pipeline makes it, without a GPU. Only before the game's renderer
+ * has started (first run, the launcher, HDFURY_PREPARE_SHADERS): _end puts
+ * the native renderer back as it was, unstarted. */
+#include "rsx_vk_pipeline_list.h"
+
+extern "C" int rsx_vk_assume_depth_bounds(int on);   /* patch 0061 */
+static int g_cat_depth_bounds;
+static thread_local bool g_cat_live;
+
+/* live: the game's renderer is running (describe pipelines as its device
+ * would have them); else there is no device yet, and the features the state
+ * depends on are assumed present (the list's builder drops what its device
+ * lacks). */
+extern "C" int hdfury_native_catalogue_begin(int live)
+{
+    const PFN_vkGetInstanceProcAddr gipa = rsx_vkpl_capture_begin();
+    if (!live) g_cat_depth_bounds = rsx_vk_assume_depth_bounds(1);
+    g_cat_live = live != 0;
+    static thread_local Vk cat_vk;
+    static thread_local NVk cat_nvk;
+    cat_vk = Vk{};
+    cat_nvk = NVk{};
+    t_vk = &cat_vk;
+    t_nvk = &cat_nvk;
+    rsx_vk_native_ctx c{};
+    uint64_t fake = 0x1000;
+    memcpy(&c.instance, &fake, sizeof c.instance);
+    memcpy(&c.phys, &fake, sizeof c.phys);
+    c.device = rsx_vkpl_capture_device();
+    c.get_instance_proc = gipa;
+    c.pipeline_cache = VK_NULL_HANDLE;
+    return nvk_init(&c) ? 0 : -1;
+}
+
+extern "C" int hdfury_native_catalogue_pipeline(const rsx_engine_state_translation* s, unsigned term_attr, int gpu)
+{
+    rsx_engine_translation t{};
+    t.vs_hlsl = s->vs_hlsl;
+    t.ps_hlsl = s->ps_hlsl;
+    t.key = s->key;
+    t.fixed = s->fixed;
+    t.fp_nconst = s->fp_nconst;
+    t.tex_used = s->tex_used;
+    t.layout = s->layout;
+    t.rs = s->rs;
+    t.rt_fmt = s->rt_fmt;
+    t.rt_count = 1;
+    const NPipe np = build_pipeline(t, term_attr, gpu != 0);
+    return np.pipe ? 0 : -1;
+}
+
+extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipelines)
+{
+    const void* list = rsx_vkpl_capture_end(size, pipelines);
+    if (!g_cat_live) rsx_vk_assume_depth_bounds(g_cat_depth_bounds);
+    t_vk = &g_vk_live;
+    t_nvk = &g_nvk_live;
+    return list;
+}
+
+/* World draws the native renderer has made so far (diagnostics: has a
+ * race started drawing). */
+extern "C" unsigned long long hdfury_native_world_draws(void) { return g_world_draws; }
