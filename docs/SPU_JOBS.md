@@ -396,3 +396,46 @@ it there (SweepVolume 50-63 ms/s, MaintParticles 0-97, RayMesh 2-29): with
 more and faster cores for the SPU workers, the jobs finish sooner. So native
 gameplay jobs pay off most on the Odin and weaker devices; past ~110-120 fps
 on either, the limit is the recompiled game code itself.
+
+## RayMesh: what goes in and out (2026-12-19, in progress)
+
+Laptop, a Talon's Junction race. `HDFURY_SUBMIT_STATS=<s>` and
+`HDFURY_SUBMIT_DUMP=<wid>` (game/job_submit.cpp, which owns the job queue's
+submit, guest 0x0047A1A4) gave the following.
+
+**The submit** (clean-room notes): r3 a handle it fills in (the queue position
+at +0, the queue at +4), r4 the queue object (workload id at +8, as the
+barrier reads it), r5 the job's descriptor, r6 the worker count it passes to
+the wake-up (0x004794C0). It hands the descriptor to 0x00479F18 with the
+queue's command area (+0x20).
+
+**Who submits.** Every RayMesh job comes from one builder, 0x001EEA74 (it
+returns to 0x001EEF5C). That builder is called from seven sites in 0x00216EBC
+(0x0021710C, 0x002171EC, 0x002172CC, 0x002173AC, 0x00217444, 0x0021748C,
+0x002174C4), and 0x00216EBC is called from 0x0024EE50. Each site runs ~467
+times a second, 3,270 jobs/s in all: at 60 fps, about 8 a frame per site. That
+looks like seven rays per craft per frame, for eight craft (to confirm). The
+other queues' builders, for later: SweepVolume (wid 5) 0x002060B4 from
+0x001A6234; MaintParticles (wid 7) 0x0037A414 and 0x0035ED5C; LightProbes
+(wid 9) 0x0004E404; SingleSpu (wid 1) 0x00081C1C.
+
+**The descriptor** (224 bytes; descriptors are 0xE0 apart). It is a list of
+16-byte entries: an LS address, a word (its high byte varies: 0x10, 0x18,
+0x19, 0x29, 0x2B ...), a size in its high half (in 4-byte words) with a low
+half that varies, and a main-memory address. Then a parameter block at LS
+0x600 (0x00000FFF, 0x00000A00, 0, 0x00000212, ...).
+
+| LS | Words (bytes) | Address | Per job | Probably |
+|---|---|---|---|---|
+| 0x200 | 0x7B0 (7,872) | 0x006B1100 | same | the job's code (module 6a9bbdb29c7f, 7.9 KB) |
+| 0x220 | 0x1C (112) | 0x11C07000 + 0x70 a job | **differs** | the query |
+| 0x240 | 0x1000 (16 K) | 0x1203F600 | same | starts with a table of 28 pointers (0x138xxxxx, 0x142xxxxx): the mesh's pieces? |
+| 0x260, 0x2A0-0x2E0 | 0 | 0 | | unused (or LS scratch) |
+| 0x280 | 0x2C (176) | 0x1202DA80 + 0xB0 a job | **differs** | the 176-byte result |
+| 0x300 | 0x800 (8 K) | 0x11C2F980 | same | |
+| 0x320, 0x340, 0x360 | 0x434 (4,304) each | 0x11C31C00, 0x11C3EF80, 0x11C4C300 | same | |
+
+Next: the query's 112 bytes and the 176-byte result (dumped after the
+barrier), what the game reads from the result, and the job's semantics from
+the lifted module (the oracle): then native ray casts at the builder, checked
+against the job, as with LightProbes.

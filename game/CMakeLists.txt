@@ -322,6 +322,7 @@ set(HDFURY_SOURCES
     shader_job.cpp
     game_screen.cpp
     light_probes.cpp
+    job_submit.cpp
     live_rcs.cpp
     autosave_probe.cpp
     debug_weapons.cpp
@@ -371,6 +372,7 @@ set(HDFURY_PPU_OWNED
     003A6880    # Edge submission builder (edge_submit.cpp)
     0004DF2C    # ship reflection maps from light probes (light_probes.cpp)
     00479C50    # the Wws job queue barrier: a batch returned (light_probes.cpp)
+    0047A1A4    # the Wws job queue submit: who submits what (job_submit.cpp)
     003A8190    # draw list to the SPU (LiveRcsBlackBox) (live_rcs.cpp)
     0051C9E4    # the game's printf (autosave_probe.cpp, diagnostics)
     0051C974    # the game's other printf (autosave_probe.cpp, diagnostics)
