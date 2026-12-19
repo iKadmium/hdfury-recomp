@@ -827,7 +827,12 @@ look side by side with 16:9.
    window is not resizable and opens in the picture's shape (the render
    size, shrunk to 85% of the screen's usable area); fullscreen shows bars
    where the shapes differ. Checked: 1706x720 in a 21:9 window at 60 FPS,
-   and 16:9 fullscreen on a 3440x1440 screen, pillarboxed.
+   and 16:9 fullscreen on a 3440x1440 screen, pillarboxed. F11 in a race
+   (the game script's `f11` step) goes to 3440x1440 and back to 1706x720,
+   the picture right both ways. Each switch stalls about 2 s (presents
+   0.7 a second, 99% of the time inside present) and then recovers, the
+   same with no scaling: not this change, but not checked against an
+   older build either. Worth a look.
 4. **16:10, optional:** "Vert+" (keep the horizontal field of view, show
    more above and below) needs the game's vertical field of view, not found
    yet.

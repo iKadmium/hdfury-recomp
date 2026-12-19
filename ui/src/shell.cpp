@@ -138,7 +138,7 @@ void push_script_input(const std::string& st)
     ev.type = SDL_EVENT_KEY_DOWN;
     ev.key.down = true;
     ev.key.key = st == "up" ? SDLK_UP : st == "down" ? SDLK_DOWN : st == "left" ? SDLK_LEFT : st == "right" ? SDLK_RIGHT
-               : st == "esc" ? SDLK_ESCAPE : SDLK_RETURN;
+               : st == "esc" ? SDLK_ESCAPE : st == "f11" ? SDLK_F11 : SDLK_RETURN;
     SDL_PushEvent(&ev);
 }
 
