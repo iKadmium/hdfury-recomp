@@ -819,8 +819,15 @@ look side by side with 16:9.
    sides. The game's culling may use its own aspect or field of view; none
    was seen in single shots.
 2. **Settings:** done (above).
-3. **Window fit:** a render shape different from the window's is stretched
-   by the present blit (`vk_eng_present`); it should be letterboxed.
+3. **Window fit:** done. The presented frame (`s_vk.color`, the
+   read-back and the present thread's images) is the render size, not the
+   game's display size (patch 0067): 1440p and 2160p were squeezed through
+   1920x1080 on the way to the window, and the shape was lost. The window
+   blit's existing fit then letterboxes or pillarboxes it. The desktop
+   window is not resizable and opens in the picture's shape (the render
+   size, shrunk to 85% of the screen's usable area); fullscreen shows bars
+   where the shapes differ. Checked: 1706x720 in a 21:9 window at 60 FPS,
+   and 16:9 fullscreen on a 3440x1440 screen, pillarboxed.
 4. **16:10, optional:** "Vert+" (keep the horizontal field of view, show
    more above and below) needs the game's vertical field of view, not found
    yet.

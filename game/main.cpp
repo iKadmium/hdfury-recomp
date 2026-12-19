@@ -1024,7 +1024,7 @@ static int run_windowed(std::string eboot)
     hdfury::ui::Shell shell;
     std::string err;
     const char* title = getenv("PS3_TITLE");
-    if (!shell.open(title && *title ? title : "WipEout HD Fury (recomp)", &err)) {
+    if (!shell.open(title && *title ? title : "WipEout HD Fury (recomp)", &err, (int)render_shape().w, (int)render_shape().h)) {
         fprintf(stderr, "[menus] no window (%s): running headless\n", err.c_str());
         if (g_first_run) {
             std::string report;
