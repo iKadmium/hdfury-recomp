@@ -5,9 +5,11 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <vector>
@@ -15,6 +17,7 @@
 #include "render_vk.h"
 #include "rml_host.h"
 #include "settings_screen.h"
+#include "hdfury/ui/settings.h"
 #include "rsx_vk_overlay.h"
 #include "vk.h"
 
@@ -47,6 +50,10 @@ struct State {
     Rml::Context* ctx = nullptr;
     Rml::ElementDocument* doc = nullptr;
     Rml::ElementDocument* notice = nullptr;   /* building shaders */
+    Rml::ElementDocument* fps_doc = nullptr;  /* frame rate */
+    bool fps_shown = false;
+    std::chrono::steady_clock::time_point fps_t0{};
+    unsigned fps_frames = 0;
     std::atomic<unsigned> prog_done{0}, prog_total{0};
     std::atomic<bool> prog_quiet{false};
     int notice_quiet = -1;
@@ -135,6 +142,7 @@ bool start_gpu(State& s, const rsx_vk_overlay_frame& f)
         return false;
     }
     s.notice = s.ctx->LoadDocument("screens/shaders.rml");
+    s.fps_doc = s.ctx->LoadDocument("screens/fps.rml");
     if (!s.notice) std::fprintf(stderr, "[menus] in-game menu: the shaders notice did not load\n");
     return true;
 }
@@ -331,12 +339,37 @@ int draw(const rsx_vk_overlay_frame* fp)
     const bool menu = s.open.load();
     const unsigned total = s.prog_total.load(), done = s.prog_done.load();
     const bool building = total != 0;
+    static const bool fps_env = [] { const char* e = std::getenv("HDFURY_SHOW_FPS"); return e && *e == '1'; }();
+    const bool fps = Settings::get().show_fps || fps_env;   /* HDFURY_SHOW_FPS=1: on regardless (scripted runs) */
+    /* the frame rate: frames shown, counted here (one call per frame) */
+    const auto now = std::chrono::steady_clock::now();
+    if (s.fps_t0 == std::chrono::steady_clock::time_point{}) s.fps_t0 = now;
+    s.fps_frames++;
+    const double fps_dt = std::chrono::duration<double>(now - s.fps_t0).count();
+    const bool fps_tick = fps_dt >= 0.5;
+    char fps_text[16] = "", ms_text[24] = "";
+    if (fps_tick) {
+        std::snprintf(fps_text, sizeof fps_text, "%.0f", s.fps_frames / fps_dt);
+        if (fps_env) {   /* scripted runs: also in the log, every 5 s (average, and the worst half second) */
+            static double sum_f = 0, sum_t = 0, worst = 1e9;
+            const double f = s.fps_frames / fps_dt;
+            sum_f += s.fps_frames; sum_t += fps_dt; worst = std::min(worst, f);
+            if (sum_t >= 5.0) {
+                std::fprintf(stderr, "[fps] %.1f fps over %.0f s, worst half second %.1f\n", sum_f / sum_t, sum_t, worst);
+                sum_f = sum_t = 0; worst = 1e9;
+            }
+        }
+        std::snprintf(ms_text, sizeof ms_text, "%.1f ms", 1000.0 * fps_dt / s.fps_frames);
+        s.fps_frames = 0;
+        s.fps_t0 = now;
+    }
+    if (!fps && s.fps_shown) { s.fps_doc->Hide(); s.fps_shown = false; }
     if (!menu) {
         if (s.settings.is_open()) s.settings.close();
         if (s.shown) { s.nav.detach(); s.doc->Hide(); s.shown = false; }
     }
     if (!building && s.notice_shown) { s.notice->Hide(); s.notice_shown = false; }
-    if (!menu && !building) return 0;
+    if (!menu && !building && !fps) return 0;
     if (s.failed) return 0;
     if (!s.up) {
         if (!start_gpu(s, f)) { s.failed = true; return 0; }
@@ -368,6 +401,13 @@ int draw(const rsx_vk_overlay_frame* fp)
                 c->SetInnerRML(std::to_string(std::min(done, total)) + " of " + std::to_string(total));
             if (Rml::Element* fill = s.notice->GetElementById("fill"))
                 fill->SetProperty("width", std::to_string(total ? 100.0 * std::min(done, total) / total : 0.0) + "%");
+        }
+    }
+    if (fps && s.fps_doc) {
+        if (!s.fps_shown) { s.fps_doc->Show(); s.fps_shown = true; }
+        if (fps_tick) {
+            if (Rml::Element* e = s.fps_doc->GetElementById("fps")) e->SetInnerRML(fps_text);
+            if (Rml::Element* e = s.fps_doc->GetElementById("ms")) e->SetInnerRML(ms_text);
         }
     }
     if (menu) apply_input(s);

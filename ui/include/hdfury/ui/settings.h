@@ -22,6 +22,7 @@ struct Settings {
     bool fullscreen = false;   /* display mode (desktop) */
     bool edge_smoothing = true;   /* next start */
     bool vibration = true;
+    bool show_fps = false;     /* frame rate in a corner over the game */
     int prompts = 0;           /* 0 automatic, 1 Xbox, 2 PlayStation, 3 Nintendo */
     bool swap_confirm = false; /* the menus: east confirms, south goes back */
     int volume = 100;          /* 0-100 */

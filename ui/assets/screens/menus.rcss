@@ -262,3 +262,21 @@ body.notice.quiet .notice-card { width: 240dp; margin: 0 28dp 28dp 0; padding: 1
 body.notice.quiet .notice-title { font-size: 18dp; }
 body.notice.quiet .notice-count { font-size: 15dp; margin: 2dp 0 6dp 0; }
 body.notice.quiet .pbar, body.notice.quiet .pfill { height: 6dp; border-radius: 3dp; }
+
+/* Frame rate (fps.rml): a small readout in the top-left corner over the game */
+body.fps { background-color: transparent; }
+.fps-card {
+    display: block;
+    position: absolute;
+    left: 16dp;
+    top: 14dp;
+    padding: 4dp 10dp 5dp 10dp;
+    border-radius: 6dp;
+    background-color: #0b1017b0;
+    font-family: "Chakra Petch";
+    font-weight: 600;
+    font-size: 18dp;
+    line-height: 1.1;
+    color: #e9eef5;
+}
+.fps-ms { color: #a3b0c2; font-weight: 500; }
