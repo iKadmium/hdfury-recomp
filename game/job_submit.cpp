@@ -2,7 +2,8 @@
 /*
  * job_submit.cpp -- the Wws job queue's submit (guest 0x0047A1A4), owned to
  * see who submits what: the start of doing a queue's jobs natively
- * (docs/SPU_JOBS.md). Behaviour is the game's own (func_0047A1A4_lifted).
+ * (docs/SPU_JOBS.md). RayMesh jobs are done natively instead
+ * (raymesh.cpp); everything else is the game's own submit.
  *
  * HDFURY_SUBMIT_STATS=<s> (diagnostics): every <s> seconds, submits per
  * second by the queue's workload id (+8 of the queue object, as the barrier
@@ -35,6 +36,7 @@
 
 extern uint8_t* vm_base;
 void func_0047A1A4_lifted(ppu_context* ctx);
+bool hdfury_raymesh_submit(uint32_t queue, uint32_t desc);   /* raymesh.cpp */
 
 namespace {
 uint32_t be32(uint32_t ea) { const uint8_t* p = vm_base + ea; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -118,6 +120,10 @@ void (func_0047A1A4)(ppu_context* ctx)
             }
         }
     }
+    /* Jobs the port does itself (raymesh.cpp): done here, never submitted.
+     * The builder does not use the handle the submit fills in (r3); the
+     * submit returns it, so r3 is left as it came. */
+    if (hdfury_raymesh_submit((uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5])) return;
     func_0047A1A4_lifted(ctx);
 }
 

@@ -37,6 +37,8 @@ void func_0004DF2C_lifted(ppu_context* ctx);
 void func_00479C50_lifted(ppu_context* ctx);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 void hdfury_job_barrier_passed(uint32_t queue);   /* job_submit.cpp */
+void hdfury_raymesh_barrier(uint32_t queue);      /* raymesh.cpp */
+void hdfury_raymesh_wait(uint32_t queue);         /* raymesh.cpp */
 extern "C" int hdfury_probe_request(uint32_t out, uint32_t w, uint32_t h, const uint32_t* in, const uint16_t* wt);   /* native_render.cpp */
 
 namespace {
@@ -206,6 +208,25 @@ void barrier_report()
     }
     fprintf(stderr, "[barrier] time waiting, by workload:%s\n", line.c_str());
 }
+/* Queues the port did jobs for natively (raymesh.cpp), with no job
+ * submitted since their last barrier: the barrier wakes their workers
+ * itself, as for LightProbes, or they never reach the queue's sync. */
+std::mutex g_nq_mu;
+std::vector<uint32_t> g_native_queues;
+void hdfury_barrier_native_note(uint32_t queue)
+{
+    std::lock_guard<std::mutex> lk(g_nq_mu);
+    for (uint32_t q : g_native_queues) if (q == queue) return;
+    g_native_queues.push_back(queue);
+}
+bool native_pending(uint32_t queue)
+{
+    std::lock_guard<std::mutex> lk(g_nq_mu);
+    for (size_t i = 0; i < g_native_queues.size(); i++)
+        if (g_native_queues[i] == queue) { g_native_queues.erase(g_native_queues.begin() + i); return true; }
+    return false;
+}
+
 void (func_00479C50)(ppu_context* ctx)
 {
     static const bool stats = getenv("HDFURY_BARRIER_STATS") != nullptr;
@@ -221,7 +242,9 @@ void (func_00479C50)(ppu_context* ctx)
         }
     } done{ stats, stats && ctx->gpr[3] ? rd32((uint32_t)ctx->gpr[3] + 8) : 31u, bt0 };
     const uint32_t q = (uint32_t)ctx->gpr[3];
-    if (q && q == g_lp_queue.load() && g_lp_pending.exchange(false)) {
+    hdfury_raymesh_wait(q);   /* native casts are this queue's jobs: done before its barrier */
+    const bool lp = q && q == g_lp_queue.load() && g_lp_pending.exchange(false);
+    if (q && (native_pending(q) | lp)) {
         const uint64_t r3 = ctx->gpr[3], r4 = ctx->gpr[4], lr = ctx->lr;
         ctx->gpr[4] = 1;            /* one worker, as the builder's submit asks */
         ctx->lr = 0x00479C50;       /* (a return address inside the library) */
@@ -232,5 +255,6 @@ void (func_00479C50)(ppu_context* ctx)
     }
     func_00479C50_lifted(ctx);
     hdfury_job_barrier_passed(q);   /* job_submit.cpp (diagnostics) */
+    hdfury_raymesh_barrier(q);      /* raymesh.cpp: check mode */
     g_need_token.store(true);
 }

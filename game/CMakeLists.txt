@@ -323,6 +323,7 @@ set(HDFURY_SOURCES
     game_screen.cpp
     light_probes.cpp
     job_submit.cpp
+    raymesh.cpp
     live_rcs.cpp
     autosave_probe.cpp
     debug_weapons.cpp
