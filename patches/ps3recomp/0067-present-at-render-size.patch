@@ -1,0 +1,172 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -183,6 +183,12 @@
+     VkPhysicalDeviceMemoryProperties memprops;
+ 
+     u32              width, height;
++    /* The presented frame's size (local patch): the title's display size,
++     * or its display-sized targets' host size when they are drawn at another
++     * (rsx_render_scale.h) -- `color` (the frame the window shows, letterboxed
++     * to its shape), the read-back and the present thread's images. The
++     * fixed-function path keeps drawing width x height into its corner. */
++    u32              out_w, out_h;
+     vk_image         color;           /* R8G8B8A8_UNORM                 */
+     vk_image         depth;           /* D32_SFLOAT or fallback         */
+     VkFormat         depth_format;
+@@ -2348,12 +2354,12 @@
+ {
+     const u32 dw = s_vk.sc_extent.width, dh = s_vk.sc_extent.height;
+     vk_rect r = { 0, 0, dw, dh };
+-    if (!s_vk.width || !s_vk.height) return r;
+-    if ((u64)dw * s_vk.height > (u64)dh * s_vk.width) {
+-        r.w = (u32)(((u64)dh * s_vk.width + s_vk.height / 2) / s_vk.height);
++    if (!s_vk.out_w || !s_vk.out_h) return r;
++    if ((u64)dw * s_vk.out_h > (u64)dh * s_vk.out_w) {
++        r.w = (u32)(((u64)dh * s_vk.out_w + s_vk.out_h / 2) / s_vk.out_h);
+         r.x = (dw - r.w) / 2;
+     } else {
+-        r.h = (u32)(((u64)dw * s_vk.height + s_vk.width / 2) / s_vk.width);
++        r.h = (u32)(((u64)dw * s_vk.out_h + s_vk.out_w / 2) / s_vk.out_w);
+         r.y = (dh - r.h) / 2;
+     }
+     return r;
+@@ -2383,7 +2389,7 @@
+     }
+     VkImageBlit blit = {
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-        .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
++        .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.out_w, (int32_t)s_vk.out_h, 1 } },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .dstOffsets = { { (int32_t)fit.x, (int32_t)fit.y, 0 },
+                         { (int32_t)(fit.x + fit.w), (int32_t)(fit.y + fit.h), 1 } },
+@@ -2565,8 +2571,8 @@
+ {
+     FILE* f = fopen(s_vk.dump_path, "wb");
+     if (!f) { VK_LOG("cannot open %s for the frame dump\n", s_vk.dump_path); return; }
+-    fprintf(f, "P6\n%u %u\n255\n", s_vk.width, s_vk.height);
+-    for (size_t i = 0; i < (size_t)s_vk.width * s_vk.height; i++)
++    fprintf(f, "P6\n%u %u\n255\n", s_vk.out_w, s_vk.out_h);
++    for (size_t i = 0; i < (size_t)s_vk.out_w * s_vk.out_h; i++)
+         fwrite(rgba + i * 4, 1, 3, f);
+     fclose(f);
+ }
+@@ -2632,7 +2638,7 @@
+ 
+     vk_invalidate(&s_vk.readback);
+     const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
+-    size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
++    size_t c = ((size_t)(s_vk.out_h / 2) * s_vk.out_w + s_vk.out_w / 2) * 4;
+     s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+     s_vk.presented++;
+     s_vk.present_readback_count++;
+@@ -2739,7 +2745,7 @@
+     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkBufferImageCopy region = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-        .imageExtent = { s_vk.width, s_vk.height, 1 },
++        .imageExtent = { s_vk.out_w, s_vk.out_h, 1 },
+     };
+     pvkCmdCopyImageToBuffer(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
+                             s_vk.readback.buf, 1, &region);
+@@ -3312,13 +3318,13 @@
+      * blit reads. vk_create_image makes a view, so it needs a viewable usage
+      * besides the transfers. */
+     if (!s_vpt.img[slot].img) {
+-        if (vk_create_image(&s_vpt.img[slot], VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
++        if (vk_create_image(&s_vpt.img[slot], VK_FORMAT_R8G8B8A8_UNORM, s_vk.out_w, s_vk.out_h,
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                             VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+             VK_LOG("present thread: staging image could not be created\n");
+             return 0;
+         }
+-        s_vpt.img_w[slot] = s_vk.width; s_vpt.img_h[slot] = s_vk.height;
++        s_vpt.img_w[slot] = s_vk.out_w; s_vpt.img_h[slot] = s_vk.out_h;
+         s_vpt.img_fresh[slot] = 1;
+     }
+     const u32 c = s_vpt.stage_next;
+@@ -3344,11 +3350,11 @@
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .srcOffsets = { { 0, 0, 0 }, { (int32_t)o->w, (int32_t)o->h, 1 } },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-        .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
++        .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.out_w, (int32_t)s_vk.out_h, 1 } },
+     };
+     pvkCmdBlitImage(cb, o->im.img, VK_IMAGE_LAYOUT_GENERAL,
+                     s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+-                    (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
++                    (o->w == s_vk.out_w && o->h == s_vk.out_h) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+     /* PS3RECOMP_VK_DUMP: every dump_every-th staged frame is also copied from
+      * its staging image into `readback` (which only a read-back present uses,
+      * and there is none in this mode) and written out once the stage has run,
+@@ -3358,7 +3364,7 @@
+         vk_barrier_image_on(cb, s_vpt.img[slot].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+         VkBufferImageCopy region = {
+             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-            .imageExtent = { s_vk.width, s_vk.height, 1 },
++            .imageExtent = { s_vk.out_w, s_vk.out_h, 1 },
+         };
+         pvkCmdCopyImageToBuffer(cb, s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL,
+                                 s_vk.readback.buf, 1, &region);
+@@ -3390,7 +3396,7 @@
+         pvkWaitForFences(s_vk.device, 1, &s_vpt.stage_fences[c], VK_TRUE, UINT64_MAX);
+         vk_invalidate(&s_vk.readback);
+         const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
+-        const size_t centre = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
++        const size_t centre = ((size_t)(s_vk.out_h / 2) * s_vk.out_w + s_vk.out_w / 2) * 4;
+         s_vk.last_center = ((u32)px[centre] << 16) | ((u32)px[centre + 1] << 8) | (u32)px[centre + 2];
+         s_vk.present_readback_count++;
+         vk_dump_ppm(px);
+@@ -3448,11 +3454,11 @@
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .srcOffsets = { { 0, 0, 0 }, { (int32_t)s_vpt.img_w[slot], (int32_t)s_vpt.img_h[slot], 1 } },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-        .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
++        .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.out_w, (int32_t)s_vk.out_h, 1 } },
+     };
+     pvkCmdBlitImage(cb, s_vpt.img[slot].img, VK_IMAGE_LAYOUT_GENERAL,
+                     s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+-                    (s_vpt.img_w[slot] == s_vk.width && s_vpt.img_h[slot] == s_vk.height)
++                    (s_vpt.img_w[slot] == s_vk.out_w && s_vpt.img_h[slot] == s_vk.out_h)
+                         ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+     if (window) vk_record_window_blit(cb, idx);
+     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+@@ -3574,11 +3580,11 @@
+                 .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                 .srcOffsets = { { 0, 0, 0 }, { (int32_t)o->w, (int32_t)o->h, 1 } },
+                 .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-                .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.width, (int32_t)s_vk.height, 1 } },
++                .dstOffsets = { { 0, 0, 0 }, { (int32_t)s_vk.out_w, (int32_t)s_vk.out_h, 1 } },
+             };
+             pvkCmdBlitImage(cb, o->im.img, VK_IMAGE_LAYOUT_GENERAL,
+                             s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+-                            (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST
++                            (o->w == s_vk.out_w && o->h == s_vk.out_h) ? VK_FILTER_NEAREST
+                                                                         : VK_FILTER_LINEAR);
+         }
+         vk_present_record_end(cb);
+@@ -6536,6 +6542,8 @@
+     pthread_mutex_init(&s_vk.present_mu, NULL);
+     s_vk.width  = width  ? width  : 1280;
+     s_vk.height = height ? height : 720;
++    s_vk.out_w = rsx_render_scale_w(s_vk.width, s_vk.height);   /* local patch */
++    s_vk.out_h = rsx_render_scale_h(s_vk.width, s_vk.height);
+     s_vk.dump_path = getenv("PS3RECOMP_VK_DUMP");
+     /* Writing a full frame to disk on every present costs more than the
+      * present itself and slows a title enough to change what it does; a
+@@ -6674,13 +6682,13 @@
+     VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_vk.window_fence), "vkCreateFence");
+ 
+     if (vk_pick_depth_format()) return -1;
+-    if (vk_create_image(&s_vk.color, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
++    if (vk_create_image(&s_vk.color, VK_FORMAT_R8G8B8A8_UNORM, s_vk.out_w, s_vk.out_h,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
+     if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s_vk.depth_aspect)) return -1;
+-    if (vk_create_host_buffer(&s_vk.readback, (VkDeviceSize)s_vk.width * s_vk.height * 4u,
++    if (vk_create_host_buffer(&s_vk.readback, (VkDeviceSize)s_vk.out_w * s_vk.out_h * 4u,
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return -1;
+     if (vk_create_render_pass()) return -1;
+     if (vk_create_pipeline_objects()) return -1;

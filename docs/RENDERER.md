@@ -276,7 +276,7 @@ methods that need it (patch 0043; uploads set a flag). Odin, 720p, A-B-B-A
 without / with both: RSX work p50 9.9 / 8.5 / 8.5 / 9.7 ms, GPU ~338 / 247 /
 251 / 306 Mcycles a second.
 
-## 1080p (the default; `HDFURY_RESOLUTION=720`)
+## 1080p (the default; `HDFURY_RESOLUTION=720` for 720p)
 
 A plain launch is now 1080p, full width, drawn natively with edges smoothed.
 `HDFURY_NATIVE=0` is the engine (on the laptop at 1080p: 39 fps against 52).
@@ -725,3 +725,130 @@ draw into one A8R8G8B8 target (colour format 8) with a Z24S8 depth (format
 bits): 0x3870 for the sun occlusion passes, 0x38F8 for the rest
 (`HDFURY_PASS_DUMP=<file>`). `ZAlphaOnly` and `AmbientShadow` were not drawn
 natively in that race.
+
+## Resolution and aspect ratio (2026-12-19, in progress)
+
+Goal: 16:9, 16:10 and 21:9 at 720, 1080, 1440 and 2160 lines, built so
+dynamic resolution scaling can follow. Branch `render/resolution`.
+
+**How it works.** The game keeps rendering for its display mode (1920x1080,
+or 1280x720 for 720 lines or fewer). Its display-shaped targets are
+drawn at another size on the host: the scene, the post chain and the display
+buffer (patch 0066, `rsx_render_scale.{h,c}`). A target is scaled when it is
+16:9 (or 32:9, the 720p 2x sample grid) and at least a quarter of the
+display's height. Shadow maps (square), reflection maps (2:1) and the small
+targets the CPU reads back (exposure 240x135, the 32x32 depth test) keep
+their size. The horizontal and vertical scales can differ: that is how
+16:10 and 21:9 are drawn.
+
+Everything that talks to the engine stays in the game's pixels; the backend
+converts where it touches a host image. `vk_eng_obj` keeps `w`/`h` as the
+host size plus `sx`/`sy` (0 means 1):
+
+- target creation (host-sized images; a scaled target starts cleared, the
+  game's seed bytes are not uploaded);
+- viewport and scissor per draw (the engine's `vk_eng_draw_impl`, the native
+  renderer's `record_draw` and shadow-map draws, via
+  `rsx_vk_native_ctx::scale_x/y`);
+- views, feedback snapshots and crops carry the source's scale; crop
+  rectangles and depth conversions are converted;
+- read-backs (colour and depth: the host rectangle copied out, the nearest
+  host pixel per game pixel) and writes (the game's rows spread over the
+  host rectangle);
+- WPOS: `fp_alpha.w` = 1/sx for a draw into a scaled target (set by the
+  engine per draw, `eng_note_wpos_scale`); the y/x scale ratio is built into
+  the program text by the translator. With no scale the program text is
+  byte-identical, so caches still match.
+- `game/scene_aa.inc` (edge smoothing) had 1920x1080 hard-coded: it now uses
+  its target's size and the source's dimensions.
+
+**Shape.** The race camera's aspect ratio is the float at `0x732878` (16/9,
+right after 4/3 at `0x732874`; build 02.51). Found by bisecting the nine
+16/9 constants in the executable with `HDFURY_POKE_F32`: only this one
+changes the picture. Setting it to the output's aspect keeps the vertical
+field of view and widens (21:9) or narrows (16:10) the horizontal one.
+
+**HUD.** A draw into one of the game's display buffers that samples no scaled
+target is the HUD (the scene's composite samples the scene). The engine
+marks it in `sink_bind_textures` (`rsx_render_scale_set_hud`). Matching only
+the last presented surface missed it, because the game draws the next frame
+into the other buffer. HUD draws use the smaller of the two scales on both
+axes, centred (`rsx_render_scale_map`): a 16:9 band at the sides on 21:9,
+above and below on 16:10. The scene fills the target.
+
+**Checked on the laptop** (screenshots in a race): 2560x1440 and 3840x2160
+at 16:9; 2560x1080 with aspect 64/27; 1920x1200 with aspect 1.6. Scene,
+HUD, shadows, reflections and exposure all correct. The laptop manages
+about 29 FPS at 1440p and about 32 FPS at 2160p.
+
+**Settings** (Display tab, at the next start): Resolution (720p, 1080p,
+1440p, 2160p, Display) is the line count; Aspect ratio (16:9, 16:10, 21:9,
+Display) sets the width. 21:9 is 64:27 (2560x1080, 5120x2160); Display is
+the primary screen's desktop size, read once at start. They reach the game
+as `HDFURY_RESOLUTION` (720, 1080, 1440, 2160, any line count, `display`,
+or `<w>x<h>` outright) and `HDFURY_ASPECT` (`16:9`, `16:10`, `21:9`, any
+`<a>:<b>` or number, `display`); the environment wins over the file.
+`render_shape()` in `game/main.cpp` turns them into the game's display mode
+(720p for 720 lines or fewer, else 1080p), the render size
+(`rsx_render_scale_set`) and the camera aspect, written at `0x732878` after
+the load only if 16/9 is there (another build is left alone). The log says
+`[boot] render: <w>x<h> (aspect <a>), the game at <mode>`.
+
+Checked on the laptop, in a race, from settings.ini: 720 lines at 21:9
+(1706x720, the game's 720p mode with a horizontal scale: new) and 1080
+lines at Display (this screen is 3440x1440: 2580x1080 at 43:18). In the
+720/21:9 shot the weapon name under LAP read "achine Gun", cut at its left:
+maybe its slide-in, maybe a clip rectangle the HUD mapping misses. Worth a
+look side by side with 16:9.
+
+**Developer switches:**
+
+- `HDFURY_POKE_F32=<addr>=<float>[,...]`: floats written after the ELF
+  loads (after the camera aspect, so it can override it).
+- `HDFURY_SCALE_LOG=1`: each new draw size, target and scale, from the
+  engine and native paths.
+- `HDFURY_GAME_SCRIPT="until=InGame,wait=30,shot=<file>.ppm"` takes a
+  screenshot in a race. The overlay must be drawing something for the shot
+  to be saved, so add `HDFURY_SHOW_FPS=1`. Shots are the window's size,
+  scaled down from the render size. `tools/drive-to-race.sh` gets there
+  (with `PS3RECOMP_VK_WINDOW=1`, and 60 s after InGame for the shot).
+
+**Next.**
+
+1. **Culling:** a longer 21:9 run watching for objects popping in at the
+   sides. The game's culling may use its own aspect or field of view; none
+   was seen in single shots.
+2. **Settings:** done (above).
+3. **Window fit:** done. The presented frame (`s_vk.color`, the
+   read-back and the present thread's images) is the render size, not the
+   game's display size (patch 0067): 1440p and 2160p were squeezed through
+   1920x1080 on the way to the window, and the shape was lost. The window
+   blit's existing fit then letterboxes or pillarboxes it. The desktop
+   window is not resizable and opens in the picture's shape (the render
+   size, shrunk to 85% of the screen's usable area); fullscreen shows bars
+   where the shapes differ. Checked: 1706x720 in a 21:9 window at 60 FPS,
+   and 16:9 fullscreen on a 3440x1440 screen, pillarboxed. F11 in a race
+   (the game script's `f11` step) goes to 3440x1440 and back to 1706x720,
+   the picture right both ways. Each switch stalls about 2 s (presents
+   0.7 a second, 99% of the time inside present) and then recovers, the
+   same with no scaling: not this change, but not checked against an
+   older build either. Worth a look.
+4. **16:10, optional:** "Vert+" (keep the horizontal field of view, show
+   more above and below) needs the game's vertical field of view, not found
+   yet.
+5. **Width drift:** at higher render sizes the game's own horizontal
+   dynamic resolution narrows the scene (1900 down to 1700 at 1440p on the
+   laptop); `dynres.cpp`'s hold does not keep up with slower frames. Worth
+   pinning harder, or replacing.
+6. **Dynamic resolution scaling, later:** allocate targets at the maximum
+   scale, draw at the current one (viewport and scissor as now). Passes that
+   sample an earlier target then scale their coordinates by current/maximum
+   and clamp at the drawn edge, which goes in the same shader patching as
+   WPOS. A GPU-time controller and an upscaler (bilinear, then a sharper
+   one) present the drawn rectangle. Our scaling would replace the game's
+   horizontal-only dynamic resolution.
+
+Also seen: the laptop's frame rate varies between runs of the same build
+(58-60 FPS in one race, 30-44 in the next). Moonlight, closed mid-session,
+was not the whole cause. It hasn't been measured properly yet: it needs an
+A-B-B-A set with clocks logged.

@@ -40,8 +40,11 @@ public:
     ~Shell();
 
     /* SDL (video, gamepads; audio off Windows) and the window. false with
-     * *error when there is no display or no window. */
-    bool open(const std::string& title, std::string* error);
+     * *error when there is no display or no window. The window has the
+     * picture's shape (frame_w x frame_h, the render size): that size, made
+     * smaller to fit the screen. On the desktop it is not resizable; the
+     * Display mode setting (or F11) makes it fullscreen. */
+    bool open(const std::string& title, std::string* error, int frame_w = 1280, int frame_h = 720);
     SDL_Window* window() const { return window_; }
 
     /* Shows the launcher until the player chooses. */

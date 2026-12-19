@@ -126,7 +126,8 @@ needs a restart.
 
 | Tab | Setting | Values (default first) |
 |---|---|---|
-| Display | Resolution | 1080p, 720p, Native screen (the game's own UI scaled) |
+| Display | Resolution | 1080p, 720p, 1440p, 2160p, Display (lines; shown 720p first) |
+| | Aspect ratio | 16:9, 16:10, 21:9, Display (the HUD keeps its 16:9 shape) |
 | | Display mode | Fullscreen, Borderless window, Window (desktop only) |
 | | Frame rate | 60 fps, 30 fps (battery saver) |
 | | Edge smoothing | On, Off |

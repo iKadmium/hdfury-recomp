@@ -21,10 +21,20 @@ void SettingsScreen::build()
     tabs_.clear();
 
     Tab display{"Display", {}};
+    /* Shown 720 first; stored 1080, 720, 1440, 2160, display (settings.h).
+     * The same swap of the first two both ways. */
+    static const int res_order[] = {1, 0, 2, 3, 4};
     display.rows.push_back({"res", "Resolution",
-                            "How sharp the race is drawn. 1080p suits every screen the game runs on; 720p asks less of the device.",
-                            {"1080p", "720p"}, false, false, false, true,
-                            [&s] { return s.resolution; }, [&s](int v) { s.resolution = v; }});
+                            "How many lines the race is drawn with; the width follows the aspect ratio. Higher is sharper and asks more "
+                            "of the GPU. 720p suits a handheld, 1080p most screens. Display matches your screen.",
+                            {"720p", "1080p", "1440p", "2160p", "Display"}, false, false, false, true,
+                            [&s] { return res_order[s.resolution >= 0 && s.resolution <= 4 ? s.resolution : 0]; },
+                            [&s](int v) { s.resolution = res_order[v]; }});
+    display.rows.push_back({"aspect", "Aspect ratio",
+                            "The shape of the picture. Wider shows more of the track at the sides; 16:10 a little less. The HUD keeps "
+                            "its shape. Display matches your screen.",
+                            {"16:9", "16:10", "21:9", "Display"}, false, false, false, true,
+                            [&s] { return s.aspect; }, [&s](int v) { s.aspect = v; }});
     if (sc_.desktop)
         display.rows.push_back({"mode", "Display mode",
                                 "Fullscreen or a window. If the new mode leaves the screen unusable, it switches back by itself after 10 seconds.",

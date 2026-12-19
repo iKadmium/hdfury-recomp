@@ -1,0 +1,609 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -57,6 +57,8 @@
+ #include "rsx_fp_decompiler.h"
+ #include "rsx_shader_spirv.h"
+ #include "rsx_vk_pipeline_list.h"   /* the pipeline list (local patch) */
++#include "rsx_render_scale.h"
++#include <math.h>        /* display-sized targets at another size (local patch) */
+ #include "rsx_draw_engine.h"
+ #include "metal_frame_rate.h"   /* portable bounded present-rate statistics */
+ #include "rsx_present_thread.h"
+@@ -2810,7 +2812,11 @@
+                                         never a target (hdfury-recomp local patch) */
+     u32      conv;                   /* DEPTH: its last depth_as_color object (owned by
+                                         the engine; checked before reuse) */
++    float    sx, sy;                 /* host pixels per title pixel (rsx_render_scale.h,
++                                        local patch); 0 for 1: w and h are the host's */
+ } vk_eng_obj;
++#define VK_OSX(o) ((o)->sx > 0.0f ? (o)->sx : 1.0f)
++#define VK_OSY(o) ((o)->sy > 0.0f ? (o)->sy : 1.0f)
+ 
+ static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
+ 
+@@ -3122,13 +3128,17 @@
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
+     vk_eng_obj* o = &s_eobj[hd];
+-    if (vk_create_image(&o->im, vf, w, h,
++    /* a display-sized target is drawn at the render scale (local patch) */
++    const int scaled = rsx_render_scale_applies(w, h);
++    const u32 hw = rsx_render_scale_w(w, h), hh = rsx_render_scale_h(w, h);
++    if (vk_create_image(&o->im, vf, hw, hh,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im); return 0;
+     }
+-    o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = w; o->h = h;
++    o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = hw; o->h = hh;
++    o->sx = (float)hw / (float)w; o->sy = (float)hh / (float)h;
+     /* UNDEFINED -> GENERAL, then the guest's own bytes when the engine could
+      * resolve them, else transparent black so the contents are defined. */
+     int batched;
+@@ -3138,7 +3148,7 @@
+     VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+     pvkCmdClearColorImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
+     if (vk_create_cmds_end(batched)) { vk_eng_release(user, hd); return 0; }
+-    if (seed && seed_row_bytes)
++    if (seed && seed_row_bytes && !scaled)   /* a scaled target starts cleared */
+         vk_eng_upload(o->im.img, 0, 0, w, h, bpp, seed, seed_row_bytes);
+     return hd;
+ }
+@@ -3151,13 +3161,15 @@
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
+     vk_eng_obj* o = &s_eobj[hd];
+-    if (vk_create_image(&o->im, s_vk.depth_format, w, h,
++    const u32 hw = rsx_render_scale_w(w, h), hh = rsx_render_scale_h(w, h);   /* local patch */
++    if (vk_create_image(&o->im, s_vk.depth_format, hw, hh,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                         s_vk.depth_aspect)) {
+         vk_destroy_image(&o->im); return 0;
+     }
+-    o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = w; o->h = h;
++    o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = hw; o->h = hh;
++    o->sx = (float)hw / (float)w; o->sy = (float)hh / (float)h;
+     /* Far plane, for the reason the display depth starts there. */
+     int batched;
+     if (vk_create_cmds_begin(&batched)) { vk_eng_release(user, hd); return 0; }
+@@ -3584,7 +3596,30 @@
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o || o->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;   /* rows are R,G,B,A */
+-    if (!rows || !w || !h || x + w > o->w || y + h > o->h) return;
++    if (!rows || !w || !h) return;
++    const float rsx_ = VK_OSX(o), rsy_ = VK_OSY(o);
++    if (rsx_ != 1.0f || rsy_ != 1.0f) {   /* a scaled target (local patch): the rows spread over its pixels */
++        const u32 hx0 = (u32)lrintf(x * rsx_), hy0 = (u32)lrintf(y * rsy_);
++        u32 hw = (u32)lrintf(w * rsx_), hh = (u32)lrintf(h * rsy_);
++        if (hx0 + hw > o->w) hw = o->w > hx0 ? o->w - hx0 : 0;
++        if (hy0 + hh > o->h) hh = o->h > hy0 ? o->h - hy0 : 0;
++        if (!hw || !hh) return;
++        u8* big = (u8*)malloc((size_t)hw * hh * 4u);
++        if (!big) return;
++        for (u32 row = 0; row < hh; row++) {
++            u32 gy = (u32)((row + 0.5f) / rsy_); if (gy >= h) gy = h - 1;
++            const u8* src = (const u8*)rows + (size_t)gy * row_bytes;
++            u32* dst = (u32*)(big + (size_t)row * hw * 4u);
++            for (u32 col = 0; col < hw; col++) {
++                u32 gx = (u32)((col + 0.5f) / rsx_); if (gx >= w) gx = w - 1;
++                memcpy(&dst[col], src + (size_t)gx * 4u, 4u);
++            }
++        }
++        vk_eng_upload_region(o->im.img, 0, 0, hx0, hy0, hw, hh, (size_t)hw * 4u, hh, big, hw * 4u);
++        free(big);
++        return;
++    }
++    if (x + w > o->w || y + h > o->h) return;
+     vk_eng_upload_region(o->im.img, 0, 0, x, y, w, h, (size_t)w * o->bpp, h, rows, row_bytes);
+ }
+ 
+@@ -3594,7 +3629,14 @@
+     VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!o || !out || !out_pitch || !w || !h || x + w > o->w || y + h > o->h) return;
++    if (!o || !out || !out_pitch || !w || !h) return;
++    /* A scaled target (local patch): its host rectangle, each title pixel
++     * then the nearest host one. */
++    const float rsx_ = VK_OSX(o), rsy_ = VK_OSY(o);
++    const u32 gw = w, gh = h, gx = x, gy = y;
++    x = (u32)lrintf(gx * rsx_); y = (u32)lrintf(gy * rsy_);
++    w = (u32)lrintf(gw * rsx_); h = (u32)lrintf(gh * rsy_);
++    if (!w || !h || x + w > o->w || y + h > o->h) return;
+     const size_t tight = (size_t)w * o->bpp;
+     vk_buffer* const st = vk_stage_get(&s_rb_stage, (VkDeviceSize)tight * h, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+     if (!st) return;
+@@ -3615,8 +3657,19 @@
+                               0, 0, NULL, 1, &hb, 0, NULL);
+         if (!vk_submit_and_wait()) {
+             vk_invalidate(st);
+-            for (u32 row = 0; row < h; row++)
+-                memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)row * tight, tight);
++            if (w == gw && h == gh) {
++                for (u32 row = 0; row < h; row++)
++                    memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)row * tight, tight);
++            } else {
++                for (u32 row = 0; row < gh; row++) {
++                    u32 hy = (u32)((row + 0.5f) * rsy_); if (hy >= h) hy = h - 1;
++                    for (u32 col = 0; col < gw; col++) {
++                        u32 hx = (u32)((col + 0.5f) * rsx_); if (hx >= w) hx = w - 1;
++                        memcpy((u8*)out + (size_t)row * out_pitch + (size_t)col * o->bpp,
++                               (const u8*)st->ptr + (size_t)hy * tight + (size_t)hx * o->bpp, o->bpp);
++                    }
++                }
++            }
+         }
+     }
+ }
+@@ -3743,6 +3796,7 @@
+         memset(o, 0, sizeof *o); return 0;
+     }
+     o->kind = VK_ENG_VIEW; o->fmt = t->fmt; o->w = t->w; o->h = t->h;
++    o->sx = t->sx; o->sy = t->sy;
+     o->surface = surface; o->remap = remap; o->rsx_fmt = rsx_format;
+     return hd;
+ }
+@@ -3821,6 +3875,7 @@
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+     o->fmt = t->fmt; o->bpp = t->bpp; o->w = t->w; o->h = t->h;
++    o->sx = t->sx; o->sy = t->sy;
+     /* In the open batch (local patch): a GPU copy needs no CPU wait. The
+      * barrier orders it after every earlier draw that wrote the target and
+      * every earlier read of a pooled image it overwrites, submitted or not. */
+@@ -3849,7 +3904,12 @@
+ {
+     VK_NATIVE_CLOSE();   /* a port's open native pass ends first */
+     const vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!t || t->snapshot || !w || !h || w > t->w || h > t->h) return 0;
++    if (!t || t->snapshot || !w || !h) return 0;
++    /* w x h in the title's pixels: the target's own (local patch) */
++    w = (u32)lrintf((float)w * VK_OSX(t)); h = (u32)lrintf((float)h * VK_OSY(t));
++    if (w > t->w) w = t->w;
++    if (h > t->h) h = t->h;
++    if (!w || !h) return 0;
+     vk_eng_obj* o = into ? vk_eng_get(into, VK_ENG_COLOR) : NULL;
+     const int refill = o && o->snapshot && o->fmt == t->fmt && o->w == w && o->h == h;
+     u32 hd = refill ? into : vk_eng_alloc();
+@@ -3874,6 +3934,7 @@
+         }
+         o->kind = VK_ENG_COLOR; o->snapshot = 1;
+         o->fmt = t->fmt; o->bpp = t->bpp; o->w = w; o->h = h;
++        o->sx = t->sx; o->sy = t->sy;
+     }
+     const int batch = vk_eb_active();
+     if (batch ? (!s_eb_pending && vk_begin()) : vk_begin()) { if (!refill) vk_eng_release(user, hd); return 0; }
+@@ -3912,6 +3973,7 @@
+                                   (int)s_vk.depth_format); warned_fmt = 1; }
+         return 0;
+     }
++    w = (u32)lrintf((float)w * VK_OSX(z)); h = (u32)lrintf((float)h * VK_OSY(z));   /* the title's pixels: the target's (local patch) */
+     if (w > z->w) w = z->w;
+     if (h > z->h) h = z->h;
+     if (!w || !h) return 0;
+@@ -3929,7 +3991,7 @@
+                             VK_IMAGE_ASPECT_COLOR_BIT)) {
+             vk_destroy_image(&t->im); memset(t, 0, sizeof *t); return 0;
+         }
+-        t->kind = VK_ENG_TEXTURE; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h;
++        t->kind = VK_ENG_TEXTURE; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h; t->sx = z->sx; t->sy = z->sy;
+         z = vk_eng_get(depth, VK_ENG_DEPTH);          /* same slot; reload for clarity */
+         z->surface = snap;
+         if (vk_begin()) return 0;
+@@ -3987,9 +4049,14 @@
+     VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     (void)user;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+-    if (!z || !out || !w || !h || x + w > z->w || y + h > z->h ||
+-        out_pitch < w * 4u || (s_vk.depth_format != VK_FORMAT_D32_SFLOAT &&
+-                                  s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT))
++    if (!z || !out || !w || !h || out_pitch < w * 4u) return -1;
++    /* a scaled target (local patch): as vk_eng_readback */
++    const float rsx_ = VK_OSX(z), rsy_ = VK_OSY(z);
++    const u32 gw = w, gh = h, gx = x, gy = y;
++    x = (u32)lrintf(gx * rsx_); y = (u32)lrintf(gy * rsy_);
++    w = (u32)lrintf(gw * rsx_); h = (u32)lrintf(gh * rsy_);
++    if (!w || !h || x + w > z->w || y + h > z->h ||
++        (s_vk.depth_format != VK_FORMAT_D32_SFLOAT && s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT))
+         return -1;
+     vk_buffer* const st = vk_stage_get(&s_rb_stage, (VkDeviceSize)w * h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+     if (!st) return -1;
+@@ -4012,9 +4079,19 @@
+         rc = vk_submit_and_wait();
+         if (!rc) {
+             vk_invalidate(st);
+-            for (u32 row = 0; row < h; row++)
+-                memcpy((u8*)out + (size_t)row * out_pitch,
+-                       (const u8*)st->ptr + (size_t)row * w * 4u, (size_t)w * 4u);
++            for (u32 row = 0; row < gh; row++) {
++                if (w == gw && h == gh) {
++                    memcpy((u8*)out + (size_t)row * out_pitch,
++                           (const u8*)st->ptr + (size_t)row * w * 4u, (size_t)w * 4u);
++                    continue;
++                }
++                u32 hy = (u32)((row + 0.5f) * rsy_); if (hy >= h) hy = h - 1;
++                for (u32 col = 0; col < gw; col++) {
++                    u32 hx = (u32)((col + 0.5f) * rsx_); if (hx >= w) hx = w - 1;
++                    memcpy((u8*)out + (size_t)row * out_pitch + (size_t)col * 4u,
++                           (const u8*)st->ptr + ((size_t)hy * w + hx) * 4u, 4u);
++                }
++            }
+         }
+     }
+     return rc ? -1 : 0;
+@@ -4105,6 +4182,7 @@
+     if (!vk_eb_active() || !vk_d2c_ready()) return 0;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+     if (!z) return 0;
++    w = (u32)lrintf((float)w * VK_OSX(z)); h = (u32)lrintf((float)h * VK_OSY(z));   /* the title's pixels: the target's (local patch) */
+     if (w > z->w) w = z->w;
+     if (h > z->h) h = z->h;
+     if (!w || !h) return 0;
+@@ -4122,7 +4200,7 @@
+                             VK_IMAGE_ASPECT_COLOR_BIT)) {
+             vk_destroy_image(&t->im); memset(t, 0, sizeof *t); return 0;
+         }
+-        t->kind = VK_ENG_COLOR; t->fmt = VK_FORMAT_R8G8B8A8_UNORM; t->bpp = 4; t->w = w; t->h = h;
++        t->kind = VK_ENG_COLOR; t->fmt = VK_FORMAT_R8G8B8A8_UNORM; t->bpp = 4; t->w = w; t->h = h; t->sx = z->sx; t->sy = z->sy;
+         t->depth_conv = 1; t->surface = depth;
+         z = vk_eng_get(depth, VK_ENG_DEPTH);
+         z->conv = cv;
+@@ -4188,6 +4266,7 @@
+     if (!on || !z || rsx_fmt != 0x92u /* DEPTH16 */ ||
+         (s_vk.depth_format != VK_FORMAT_D32_SFLOAT && s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT))
+         return 0;
++    w = (u32)lrintf((float)w * VK_OSX(z)); h = (u32)lrintf((float)h * VK_OSY(z));   /* the title's pixels: the target's (local patch) */
+     if (w > z->w) w = z->w;
+     if (h > z->h) h = z->h;
+     if (!w || !h) return 0;
+@@ -4205,7 +4284,7 @@
+                             VK_IMAGE_ASPECT_COLOR_BIT)) {
+             vk_destroy_image(&t->im); memset(t, 0, sizeof *t); return 0;
+         }
+-        t->kind = VK_ENG_COLOR; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h;
++        t->kind = VK_ENG_COLOR; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h; t->sx = z->sx; t->sy = z->sy;
+         t->depth_conv = 1; t->surface = depth;
+         z = vk_eng_get(depth, VK_ENG_DEPTH);
+         z->conv = cv;
+@@ -6107,6 +6186,7 @@
+     c->cmd = s_vk.cmd;
+     c->depth_image = zo->im.img; c->depth_view = zo->im.view; c->depth_format = s_vk.depth_format;
+     c->depth_w = zo->w; c->depth_h = zo->h;
++    c->scale_x = VK_OSX(zo); c->scale_y = VK_OSY(zo);
+     return 0;
+ }
+ 
+@@ -6123,6 +6203,7 @@
+     for (u32 i = 0; i < n_color; i++) { c->color_view[i] = co[i]->im.view; c->color_image[i] = co[i]->im.img; }
+     c->color_format = co[0]->fmt;
+     c->w = co[0]->w; c->h = co[0]->h;
++    c->scale_x = VK_OSX(co[0]); c->scale_y = VK_OSY(co[0]);
+     return 0;
+ }
+ 
+@@ -6140,6 +6221,7 @@
+     c->cmd = s_vk.cmd;
+     c->n_color = 1; c->color_view[0] = o->im.view; c->color_image[0] = o->im.img;
+     c->color_format = o->fmt; c->w = o->w; c->h = o->h;
++    c->scale_x = VK_OSX(o); c->scale_y = VK_OSY(o);
+     return 0;
+ }
+ 
+@@ -6287,19 +6369,33 @@
+     pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+     if (zq >= 0) pvkCmdBeginQuery(s_vk.cmd, s_zp.pool, (u32)zq, VK_QUERY_CONTROL_PRECISE_BIT);
+     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
++    /* The title's viewport and scissor, in its pixels: the target's (local
++     * patch, rsx_render_scale.h). */
++    const float rsx_ = VK_OSX(rt0), rsy_ = VK_OSY(rt0);
++    float kx_, ox_, ky_, oy_;   /* the scales, or the HUD's (its own shape, centred) */
++    rsx_render_scale_map(w, h, rsx_, rsy_, &kx_, &ox_, &ky_, &oy_);
+     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+     if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
+-        vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
++        vp.x = ox_ + s_e2.vp[0] * kx_; vp.y = oy_ + s_e2.vp[1] * ky_; vp.width = s_e2.vp[2] * kx_; vp.height = s_e2.vp[3] * ky_;
++    } else if (ox_ != 0.0f || oy_ != 0.0f) {
++        vp.x = ox_; vp.width = (float)w - 2.0f * ox_; vp.y = oy_; vp.height = (float)h - 2.0f * oy_;
+     }
+     VkRect2D sc = { { 0, 0 }, { w, h } };
+     if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
+-        u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
+-        u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
++        const u32 sc0 = (u32)lrintf(ox_ + s_e2.sc[0] * kx_), sc1 = (u32)lrintf(oy_ + s_e2.sc[1] * ky_);
++        const u32 sc2 = (u32)lrintf(s_e2.sc[2] * kx_), sc3 = (u32)lrintf(s_e2.sc[3] * ky_);
++        u32 x0 = sc0 < w ? sc0 : w, y0 = sc1 < h ? sc1 : h;
++        u32 x1 = sc0 + sc2, y1 = sc1 + sc3;
+         if (x1 > w) x1 = w;
+         if (y1 > h) y1 = h;
+         sc.offset.x = (int32_t)x0; sc.offset.y = (int32_t)y0;
+         sc.extent.width = x1 > x0 ? x1 - x0 : 0; sc.extent.height = y1 > y0 ? y1 - y0 : 0;
+     }
++    { static int on = -1; if (on < 0) on = getenv("HDFURY_SCALE_LOG") != NULL;   /* diagnostic */
++      static u64 seen[64]; static u32 nseen;
++      const u64 k = (u64)w << 48 ^ (u64)h << 32 ^ (u64)(u32)vp.width << 16 ^ (u32)vp.height ^ (u64)s_e2.have_vp << 63;
++      int found = 0; for (u32 q = 0; q < nseen; q++) found |= seen[q] == k;
++      if (on && !found && nseen < 64) { seen[nseen++] = k; VK_LOG("[render scale] engine draw: target %ux%u (scale %.3f), viewport %.0f,%.0f %.0fx%.0f (have %d)\n", w, h, rsx_, vp.x, vp.y, vp.width, vp.height, s_e2.have_vp); } }
+     pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+     pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+     pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -166,6 +166,9 @@
+     VkImage color_image[4];
+     VkFormat color_format;
+     u32 w, h;                    /* colour target A's size */
++    /* host pixels per title pixel of the targets (rsx_render_scale.h, local
++     * patch): the title's viewports and scissors times these */
++    float scale_x, scale_y;
+ } rsx_vk_native_ctx;
+ /* rsx_vk_native_begin with colour targets too (engine surface handles). */
+ int rsx_vk_native_begin_targets(const u32* colors, u32 n_color, u32 depth_handle, rsx_vk_native_ctx* c);
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -10,6 +10,7 @@
+  * needs: the shader disk cache, movie mode and its compositor, the a010
+  * probe, and every YZ_PERF_PROFILE block.
+  */
++#include "rsx_render_scale.h"   /* display-sized targets at another size (local patch) */
+ #include "rsx_draw_engine.h"
+ 
+ #include "rsx_fp_decompiler.h"
+@@ -2125,6 +2126,18 @@
+     z->used_h = sf->clip_h ? sf->clip_h : g.height;
+ }
+ 
++/* WPOS on a scaled target (local patch, rsx_render_scale.h): the program
++ * sees the host's pixel position; fp_alpha.w carries the title's pixels per
++ * host pixel across (0 when the target is not scaled), and the y ratio is
++ * built into the program (rsx_fp_decompiler.c, _rsx_wpos). Noted at each
++ * draw, for its constants and a port's. */
++static float s_wpos_inv_x;
++static void eng_note_wpos_scale(u32 slot)
++{
++    const eng_surface* t = slot < g.n_surfaces ? &g.surfaces[slot] : NULL;
++    s_wpos_inv_x = (t && rsx_render_scale_applies(t->w, t->h)) ? 1.0f / rsx_render_scale_x() : 0.0f;
++}
++
+ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
+ {
+     const u64 serial = ++g.write_serial;
+@@ -3627,6 +3640,29 @@
+     u32 mask = 0;
+     u32 feedback[RSX_BE_MAX_COLOR_TARGETS] = {0};
+     eng_pass_note(target_slots, n_targets);
++    /* The HUD (local patch, rsx_render_scale.h): a draw into the display
++     * buffer that samples no scaled target. The scene's composite samples
++     * the scene and keeps filling the target. */
++    if (rsx_render_scale_x() != rsx_render_scale_y()) {
++        /* into one of the title's display buffers (it draws the next frame
++         * into the one not on screen) */
++        int hud = 0;
++        if (n_targets && target_slots[0] < g.n_surfaces) {
++            const eng_surface* ts = &g.surfaces[target_slots[0]];
++            for (u32 b = 0; b < 8; b++)
++                if (g.display_buffers[b].valid && g.display_buffers[b].location == ts->location &&
++                    g.display_buffers[b].offset == ts->offset) hud = 1;
++        }
++        for (u32 u = 0; hud && u < RSX_BE_MAX_TEXTURES; u++) {
++            rsx_dsp_texture t;
++            eng_get_texture(u, &t);
++            if (!t.enabled || !((tex_used >> u) & 1u)) continue;
++            for (u32 i = 0; i < g.n_surfaces; i++)
++                if (g.surfaces[i].handle && g.surfaces[i].location == t.location && g.surfaces[i].offset == t.offset &&
++                    rsx_render_scale_applies(g.surfaces[i].w, g.surfaces[i].h)) { hud = 0; break; }
++        }
++        rsx_render_scale_set_hud(hud);
++    }
+     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+         rsx_dsp_texture t;
+         eng_get_texture(u, &t);
+@@ -4318,6 +4354,7 @@
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+     const u32 n_targets = eng_current_target_set(targets);
+     if (!n_targets) return 1;
++    eng_note_wpos_scale(targets[0]);
+     rsx_dsp_surface sf;
+     rsx_dsp_get_surface(&g.rsx, &sf);
+     { extern void (*volatile g_rsx_draw_observer)(const rsx_dsp_surface* sf);
+@@ -4376,6 +4413,7 @@
+     const u32 n_targets = eng_current_target_set(targets);
+     if (!n_targets) return;
+     const u32 target = targets[0];
++    eng_note_wpos_scale(target);
+     rsx_dsp_surface sf;
+     rsx_dsp_get_surface(&g.rsx, &sf);
+ 
+@@ -4527,7 +4565,7 @@
+       const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
+       alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
+       alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
+-      alpha[3] = 0.0f;
++      alpha[3] = s_wpos_inv_x;
+       if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; } }
+ 
+     pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
+@@ -5165,7 +5203,7 @@
+     const u32 win = rsx_dsp_reg(st, 0x1D88);
+     alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
+     alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
+-    alpha[3] = 0.0f;
++    alpha[3] = s_wpos_inv_x;
+     *fp_bytes = bytes;
+     return 0;
+ }
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -9,6 +9,7 @@
+  * below so this file is self-documenting.
+  */
+ 
++#include "rsx_render_scale.h"   /* local patch */
+ #include <stdlib.h>
+ #include "rsx_fp_decompiler.h"
+ #include <stdio.h>
+@@ -1409,11 +1410,27 @@
+      * The draw engine passes the window height in fp_alpha.y when the origin is
+      * BOTTOM (0 otherwise) and a pixel-center bias in fp_alpha.z (-0.5 for INTEGER
+      * centers, 0 for HALF). A backend that leaves both 0 gets the host position. */
+-    if (strstr(o.p, "_rsx_wpos("))
+-        out_puts(&p, buffered
+-            ? "#define _rsx_wpos(p) float4((p).x + fp_alpha.z, "
+-              "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y : (p).y) + fp_alpha.z, (p).z, (p).w)\n"
+-            : "#define _rsx_wpos(p) (p)\n");
++    /* On a target drawn at a render scale (local patch, rsx_render_scale.h)
++     * the host position is in its pixels: fp_alpha.w is the title's pixels
++     * per host pixel across (0: not scaled), and y's is that times the
++     * scales' ratio, which is fixed for the run and so built in here. With no
++     * scale the text is as it was. */
++    if (strstr(o.p, "_rsx_wpos(")) {
++        if (buffered && (rsx_render_scale_x() != 1.0f || rsx_render_scale_y() != 1.0f)) {
++            char def[400];
++            snprintf(def, sizeof def,
++                     "#define _rsx_wsx (fp_alpha.w != 0.0 ? fp_alpha.w : 1.0)\n"
++                     "#define _rsx_wsy (fp_alpha.w != 0.0 ? fp_alpha.w * %.9g : 1.0)\n"
++                     "#define _rsx_wpos(p) float4((p).x * _rsx_wsx + fp_alpha.z, "
++                     "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y * _rsx_wsy : (p).y * _rsx_wsy) + fp_alpha.z, (p).z, (p).w)\n",
++                     (double)(rsx_render_scale_x() / rsx_render_scale_y()));
++            out_puts(&p, def);
++        } else
++            out_puts(&p, buffered
++                ? "#define _rsx_wpos(p) float4((p).x + fp_alpha.z, "
++                  "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y : (p).y) + fp_alpha.z, (p).z, (p).w)\n"
++                : "#define _rsx_wpos(p) (p)\n");
++    }
+     /* Texture bank. With no cube units (the default) emit the exact legacy
+      * array declaration so 2D-only programs are byte-identical. When any unit
+      * is a cubemap, declare each unit individually at its t-register so the
+diff --git a/libs/video/rsx_render_scale.h b/libs/video/rsx_render_scale.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_render_scale.h
+@@ -0,0 +1,56 @@
++/*
++ * rsx_render_scale.h -- drawing the title's display-sized targets at another
++ * size than the title gave them (local patch, hdfury-recomp).
++ *
++ * The title keeps rendering for its display mode (e.g. 1920x1080); the host
++ * images of its display-shaped targets -- the scene, the post chain, the
++ * display buffer -- are made scale_x by scale_y times that, so 1440p, 2160p
++ * or a 16:10 or 21:9 window are drawn at full detail. Everything that talks
++ * to the engine stays in the title's pixels (surface sizes, viewports,
++ * scissors, copy and read-back rectangles); the backend converts at the
++ * point it touches a host image. Shadow maps, reflection maps and the small
++ * targets the CPU reads back keep their own size.
++ *
++ * Which targets: display-shaped (16:9, or 32:9 for a 2x antialiased sample
++ * grid) and at least a quarter of the display's height. One rule here, used
++ * by the backend, the draw engine and a port's own renderer alike.
++ */
++#ifndef RSX_RENDER_SCALE_H
++#define RSX_RENDER_SCALE_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Once, before the first target is made: the scales (1, 1: off) and the
++ * title's display mode. */
++void rsx_render_scale_set(float scale_x, float scale_y, uint32_t display_w, uint32_t display_h);
++/* The scales; 1, 1 when off. */
++float rsx_render_scale_x(void);
++float rsx_render_scale_y(void);
++/* A target of this size (the title's pixels) is drawn scaled. */
++int rsx_render_scale_applies(uint32_t w, uint32_t h);
++/* The HUD on a wider (or narrower) target than 16:9 (the title's display):
++ * set by the draw engine for each draw -- 1 for a draw into the display
++ * buffer that reads no scaled target (the HUD; the scene's composite reads
++ * the scene) -- so the HUD keeps its shape, at the vertical scale, centred,
++ * while the scene fills the target. */
++void rsx_render_scale_set_hud(int hud);
++int rsx_render_scale_hud(void);
++/* A target of host size host_w x host_h drawn at scale_x, scale_y: the
++ * current draw's mapping, host x = *ox + title x * *kx, host y = *oy + title
++ * y * *ky. The HUD's keeps its shape: the smaller scale on both axes,
++ * centred on the other (a band at the sides of a wider target, above and
++ * below a taller one). */
++void rsx_render_scale_map(uint32_t host_w, uint32_t host_h, float scale_x, float scale_y,
++                          float* kx, float* ox, float* ky, float* oy);
++/* Its host size. */
++uint32_t rsx_render_scale_w(uint32_t w, uint32_t h);
++uint32_t rsx_render_scale_h(uint32_t w, uint32_t h);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/libs/video/rsx_render_scale.c b/libs/video/rsx_render_scale.c
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_render_scale.c
+@@ -0,0 +1,60 @@
++/*
++ * rsx_render_scale.c -- see rsx_render_scale.h (local patch, hdfury-recomp).
++ */
++#include "rsx_render_scale.h"
++
++#include <math.h>
++#include <stdio.h>
++
++static float s_sx = 1.0f, s_sy = 1.0f;
++static uint32_t s_dw = 0, s_dh = 0;
++
++void rsx_render_scale_set(float scale_x, float scale_y, uint32_t display_w, uint32_t display_h)
++{
++    if (!(scale_x > 0.0f) || !(scale_y > 0.0f)) scale_x = scale_y = 1.0f;
++    s_sx = scale_x;
++    s_sy = scale_y;
++    s_dw = display_w;
++    s_dh = display_h;
++    if (s_sx != 1.0f || s_sy != 1.0f)
++        fprintf(stderr, "[render scale] display-sized targets drawn at %.3f x %.3f (display %ux%u)\n",
++                s_sx, s_sy, display_w, display_h);
++}
++
++static int s_hud;
++void rsx_render_scale_set_hud(int hud) { s_hud = hud; }
++int rsx_render_scale_hud(void) { return s_hud; }
++
++void rsx_render_scale_map(uint32_t host_w, uint32_t host_h, float scale_x, float scale_y,
++                          float* kx, float* ox, float* ky, float* oy)
++{
++    *kx = scale_x; *ky = scale_y;
++    *ox = *oy = 0.0f;
++    if (s_hud && scale_x > 0.0f && scale_y > 0.0f && fabsf(scale_x - scale_y) > 1e-3f) {
++        const float k = scale_x < scale_y ? scale_x : scale_y;
++        *kx = *ky = k;
++        *ox = 0.5f * ((float)host_w - ((float)host_w / scale_x) * k);
++        *oy = 0.5f * ((float)host_h - ((float)host_h / scale_y) * k);
++    }
++}
++
++float rsx_render_scale_x(void) { return s_sx; }
++float rsx_render_scale_y(void) { return s_sy; }
++
++int rsx_render_scale_applies(uint32_t w, uint32_t h)
++{
++    if ((s_sx == 1.0f && s_sy == 1.0f) || !s_dh || !w || !h) return 0;
++    if (h * 4u < s_dh) return 0;                                  /* small: kept */
++    const double r = (double)w / (double)h;
++    return fabs(r - 16.0 / 9.0) < 0.02 || fabs(r - 32.0 / 9.0) < 0.04;   /* display-shaped, or its 2x sample grid */
++}
++
++uint32_t rsx_render_scale_w(uint32_t w, uint32_t h)
++{
++    return rsx_render_scale_applies(w, h) ? (uint32_t)lrintf((float)w * s_sx) : w;
++}
++
++uint32_t rsx_render_scale_h(uint32_t w, uint32_t h)
++{
++    return rsx_render_scale_applies(w, h) ? (uint32_t)lrintf((float)h * s_sy) : h;
++}

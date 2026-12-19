@@ -6,8 +6,8 @@
  * elsewhere. Saved as they change; a file that cannot be read is set aside
  * (settings.ini.bad) and the defaults are used.
  *
- * Every setting here does something. Those read at start (resolution, edge
- * smoothing, skip intro, start in) reach the game through the environment
+ * Every setting here does something. Those read at start (resolution, aspect,
+ * edge smoothing, skip intro, start in) reach the game through the environment
  * (apply_at_start); the rest take effect at once (the caller polls
  * generation()).
  */
@@ -18,7 +18,11 @@
 namespace hdfury::ui {
 
 struct Settings {
-    int resolution = 0;        /* 0: 1080p, 1: 720p (next start) */
+    /* The lines the race is drawn at (next start): 0 1080, 1 720, 2 1440,
+     * 3 2160, 4 the display's. Stored in that order (0 and 1 were the first
+     * two choices); the menu shows them 720 first. */
+    int resolution = 0;
+    int aspect = 0;            /* 0 16:9, 1 16:10, 2 21:9, 3 the display's (next start) */
     bool fullscreen = false;   /* display mode (desktop) */
     bool edge_smoothing = true;   /* next start */
     bool vibration = true;

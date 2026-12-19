@@ -61,7 +61,7 @@ Shell::~Shell()
     if (window_) SDL_DestroyWindow(window_);
 }
 
-bool Shell::open(const std::string& title, std::string* error)
+bool Shell::open(const std::string& title, std::string* error, int frame_w, int frame_h)
 {
     SDL_InitFlags flags = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
 #ifndef _WIN32
@@ -78,10 +78,23 @@ bool Shell::open(const std::string& title, std::string* error)
         if (error) *error = std::string("SDL_Init: ") + SDL_GetError();
         return false;
     }
-    SDL_WindowFlags wf = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    SDL_WindowFlags wf = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef __ANDROID__
+    wf |= SDL_WINDOW_RESIZABLE;   /* the activity's surface, whatever it is */
+#endif
     const char* fs = getenv("PS3RECOMP_FULLSCREEN");
     if (fs && *fs && *fs != '0') wf |= SDL_WINDOW_FULLSCREEN;
-    window_ = SDL_CreateWindow(title.c_str(), 1280, 720, wf);
+    /* The picture's shape, at most its size, within 85% of the screen's
+     * usable area (no window is bigger than the frame it shows). */
+    if (frame_w < 320 || frame_h < 180) { frame_w = 1280; frame_h = 720; }
+    int ww = frame_w, wh = frame_h;
+    SDL_Rect usable{};
+    if (const SDL_DisplayID d = SDL_GetPrimaryDisplay(); d && SDL_GetDisplayUsableBounds(d, &usable) && usable.w > 0 && usable.h > 0) {
+        const double k = std::min({1.0, 0.85 * usable.w / frame_w, 0.85 * usable.h / frame_h});
+        ww = (int)(frame_w * k + 0.5);
+        wh = (int)(frame_h * k + 0.5);
+    }
+    window_ = SDL_CreateWindow(title.c_str(), ww, wh, wf);
     if (!window_) {
         if (error) *error = std::string("SDL_CreateWindow: ") + SDL_GetError();
         return false;
@@ -125,7 +138,7 @@ void push_script_input(const std::string& st)
     ev.type = SDL_EVENT_KEY_DOWN;
     ev.key.down = true;
     ev.key.key = st == "up" ? SDLK_UP : st == "down" ? SDLK_DOWN : st == "left" ? SDLK_LEFT : st == "right" ? SDLK_RIGHT
-               : st == "esc" ? SDLK_ESCAPE : SDLK_RETURN;
+               : st == "esc" ? SDLK_ESCAPE : st == "f11" ? SDLK_F11 : SDLK_RETURN;
     SDL_PushEvent(&ev);
 }
 
