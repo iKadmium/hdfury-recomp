@@ -1838,7 +1838,10 @@ int record_draw(const rsx_engine_native_draw* d, const NPipe& np, VkDescriptorSe
     rsx_render_scale_map(fw, fh, rsx, rsy, &kx, &ox, &ky, &oy);
     const VkViewport vpt{ ox, oy, d->W * kx, d->H * ky, 0.0f, 1.0f };
     g_vk.CmdSetViewport(cb, 0, 1, &vpt);
-    if (getenv("HDFURY_SCALE_LOG")) {   /* diagnostic: each new draw size and target */
+    /* diagnostic: each new draw size and target. Read once: getenv on every
+     * draw cost the RSX thread a fifth of its time (it scans the environment). */
+    static const bool scale_log = getenv("HDFURY_SCALE_LOG") != nullptr;
+    if (scale_log) {
         static std::set<uint64_t> seen;
         const uint64_t k = (uint64_t)d->W << 48 ^ (uint64_t)d->H << 32 ^ (uint64_t)fw << 16 ^ fh ^ (uint64_t)(rsx * 1000) << 20;
         if (seen.insert(k).second) fprintf(stderr, "[render scale] native world draw: W %.0f H %.0f scale %.3f fw %u fh %u\n", d->W, d->H, rsx, fw, fh);
@@ -2868,7 +2871,8 @@ extern "C" int hdfury_native_gpu_term(void) { return hdfury_native_on() == 5 && 
  * the map at guest address out. 0: not taken (no native world draws). */
 extern "C" int hdfury_probe_request(uint32_t out, uint32_t w, uint32_t h, const uint32_t* in, const uint16_t* wt)
 {
-    if (hdfury_native_on() != 5 || (getenv("HDFURY_PROBES_GPU") && *getenv("HDFURY_PROBES_GPU") == '0')) return 0;
+    static const bool probes_gpu = !(getenv("HDFURY_PROBES_GPU") && *getenv("HDFURY_PROBES_GPU") == '0');
+    if (hdfury_native_on() != 5 || !probes_gpu) return 0;
     const uint32_t io = cellGcm_ea_to_io(out);
     if (io == 0xFFFFFFFFu) return 0;
     std::lock_guard<std::mutex> lk(g_pr_mu);
