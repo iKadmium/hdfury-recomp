@@ -7,8 +7,9 @@ no clone, no SSH, nothing to keep in step with the source.
 
 - **The image** (`ghcr.io/ikadmium/hdfury-runner`) is the Dockerfile's
   `runner` stage, published by `.github/workflows/runner-image.yml` whenever
-  what goes into it changes on `main`. Watchtower on the machine moves the
-  runner to it, never during a build.
+  what goes into it changes on `main` (the toolchain, not the game: every
+  job checks the release's source out fresh). To take up a new image:
+  `docker compose pull && docker compose up -d`.
 - **What the image may not contain** -- the MSVC CRT and Windows SDK (xwin)
   and the Android SDK/NDK, whose licences do not allow redistribution -- is
   installed on the machine at the runner's first start, into a volume
@@ -41,13 +42,20 @@ with its tag.
    `.env.example` to `.env` there and fill it in.
 5. `docker compose up -d`
 
+Over SSH on Windows, Docker's credential helper fails ("A specified logon
+session does not exist"), even for public images: Docker picks Windows'
+credential manager by default. Give the session a config of its own with
+any `auths` entry, which keeps Docker from choosing a helper:
+`{"auths": {"placeholder.invalid": {}}}` in a folder, then
+`DOCKER_CONFIG=<that folder, as a Windows path> docker compose pull`.
+
 `docker compose logs -f runner` shows the first start install the licensed
 parts, then register ("Listening for Jobs"); the repository's Settings ->
 Actions -> Runners lists it as `hdfury-release`.
 
 The image package is public (it holds nothing we may not redistribute). If
 it is ever made private, the machine needs `docker login ghcr.io` with a
-classic token that has `read:packages`, for the runner and for Watchtower.
+classic token that has `read:packages`.
 
 ## How it is locked down
 
@@ -60,8 +68,7 @@ classic token that has `read:packages`, for the runner and for Watchtower.
   (Settings -> Actions -> General). Never approve one that changes
   `.github/workflows`.
 - It is ephemeral (one job, then it registers again), runs jobs as an
-  unprivileged user, and has no Docker socket (Watchtower, a separate
-  container, has it).
+  unprivileged user, and has no Docker socket.
 - The registration token is used once at start, as root, and is not in the
   environment of anything that runs a job. The Android key is mounted
   read-only and never leaves the machine (not in GitHub secrets).
