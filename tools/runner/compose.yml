@@ -14,6 +14,10 @@ services:
       GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-iKadmium/hdfury-recomp}
       RUNNER_NAME: ${RUNNER_NAME:-hdfury-release}
       RUNNER_PAT: ${RUNNER_PAT:?set RUNNER_PAT in .env (see README.md)}
+      # Parallel compile jobs for a release build (tools/build-release.sh);
+      # empty: one per CPU thread. Fewer keeps a small, hot machine stable
+      # through a full rebuild; later releases only rebuild what changed.
+      HDFURY_RELEASE_JOBS: ${HDFURY_RELEASE_JOBS:-}
     volumes:
       # The MSVC CRT/Windows SDK and Android SDK/NDK, which the published image
       # may not contain: installed here at first start (15-30 min).
