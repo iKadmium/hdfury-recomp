@@ -2,3 +2,5 @@
 *
 !cmake/toolchains/
 !.devcontainer/requirements.txt
+!tools/runner/entrypoint.sh
+!tools/toolchain/install-licensed.sh

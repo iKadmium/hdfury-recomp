@@ -7,6 +7,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export MSYS_NO_PATHCONV=1
 HOST_ROOT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))"
+# Already inside the toolchain image (the release runner, the devcontainer):
+# run the command here, from the repository root, as the container would.
+if [ "${HDFURY_IN_CONTAINER:-}" = 1 ]; then
+    cd "$ROOT"
+    exec "${@:-bash}"
+fi
 # WSL's bash (Windows' plain `bash`) gives Docker Desktop paths it cannot
 # find (/mnt/c/...): this wants Git Bash there.
 if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && [ "${ROOT#/mnt/}" != "$ROOT" ]; then

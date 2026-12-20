@@ -1,5 +1,11 @@
 # Releasing
 
+**New way (being tried, 2026-12):** publish the release on GitHub as a
+pre-release; a self-hosted runner on the build machine builds the packages,
+attaches them and clears the flag. Setting it up and how it is locked down:
+`tools/runner/README.md`. Until it has made a release, the SSH way below
+stays.
+
 A release is built on a machine of our own (the build machine), not on
 GitHub's runners: `tools/release.sh` connects to it over SSH, has it build
 exactly one pushed commit in the dev container, copies the packages back,

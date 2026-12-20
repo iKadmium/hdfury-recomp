@@ -1,0 +1,45 @@
+# The release runner, on the build machine (tools/runner/README.md):
+#   docker compose up -d        (in the folder with this file and its .env)
+# It waits for a release job (.github/workflows/release.yml), builds the
+# packages, attaches them to the release, and registers again for the next.
+# Watchtower keeps the runner on the latest published image, never mid-build.
+name: hdfury-runner
+services:
+  runner:
+    image: ghcr.io/ikadmium/hdfury-runner:latest
+    restart: unless-stopped
+    environment:
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-iKadmium/hdfury-recomp}
+      RUNNER_NAME: ${RUNNER_NAME:-hdfury-release}
+      RUNNER_PAT: ${RUNNER_PAT:?set RUNNER_PAT in .env (see README.md)}
+    volumes:
+      # The MSVC CRT/Windows SDK and Android SDK/NDK, which the published image
+      # may not contain: installed here at first start (15-30 min).
+      - licensed:/opt/licensed
+      # The checkout and its build trees (build/<preset>), and the 02.51 update
+      # (data/), kept between releases: a release rebuilds what changed.
+      - work:/work
+      - ccache:/ccache
+      # The Android release key (tools/android/make-release-key.sh), read-only:
+      # android-release.jks and android-release.env, where build-release.sh
+      # looks for them ($HOME/.hdfury). Never in GitHub secrets.
+      - ${HDFURY_ANDROID_KEY_DIR:?set HDFURY_ANDROID_KEY_DIR in .env}:/home/runner/.hdfury:ro
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+      # Not while a job runs: 75 tells Watchtower to skip and try again later.
+      com.centurylinklabs.watchtower.lifecycle.pre-update: >-
+        /bin/sh -c 'if grep -qs Runner.Worker /proc/[0-9]*/cmdline; then exit 75; fi'
+
+  # The maintained fork of Watchtower (containrrr/watchtower is archived).
+  # Only containers labelled for it (the runner), hourly, old images removed.
+  watchtower:
+    image: nickfedor/watchtower:v1.24.3
+    restart: unless-stopped
+    command: --label-enable --enable-lifecycle-hooks --cleanup --interval 3600
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  licensed:
+  work:
+  ccache:

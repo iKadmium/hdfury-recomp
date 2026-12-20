@@ -79,6 +79,7 @@ mkdir -p "$OUT"
 tools/dev.sh bash -c '
 set -euo pipefail
 name=$1; out=$2; sha=$3; shift 3
+root=$PWD   # the repository: /workspace in the dev container, the checkout on the runner
 for p in "$@"; do
     stage=$(mktemp -d)
     cp LICENSE README.md "$stage/"
@@ -87,7 +88,7 @@ for p in "$@"; do
     case $p in
         windows-*)
             cp build/$p/game/hdfury.exe build/$p/setup/hdfury-setup.exe "$stage/"
-            (cd "$stage" && python3 -m zipfile -c "/workspace/$out/$pkg.zip" *) ;;
+            (cd "$stage" && python3 -m zipfile -c "$root/$out/$pkg.zip" *) ;;
         linux-x64-*)
             tools/make-appimage.sh build/$p x86_64 "$out/$pkg.AppImage" "$stage"/* ;;
         linux-arm64-*)

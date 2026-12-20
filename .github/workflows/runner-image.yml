@@ -1,0 +1,57 @@
+# The release runner's image (the Dockerfile's runner stage), published to
+# ghcr.io/ikadmium/hdfury-runner when what goes into it changes on main. The
+# build machine pulls it (Watchtower: tools/runner/compose.yml). It holds no
+# licensed parts (tools/toolchain/install-licensed.sh installs those on the
+# machine), so it can be public.
+name: runner-image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .devcontainer/Dockerfile
+      - .devcontainer/requirements.txt
+      - .dockerignore
+      - cmake/toolchains/**
+      - tools/runner/entrypoint.sh
+      - tools/toolchain/**
+      - .github/workflows/runner-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: runner-image
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.actor_id == 11450259
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .devcontainer/Dockerfile
+          target: runner
+          push: true
+          tags: |
+            ghcr.io/ikadmium/hdfury-runner:latest
+            ghcr.io/ikadmium/hdfury-runner:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=hdfury-recomp release runner (no licensed SDKs: installed on the build machine)
+          cache-from: type=gha,scope=runner-image
+          cache-to: type=gha,scope=runner-image,mode=max

@@ -2,3 +2,6 @@ data/
 build/
 out/
 __pycache__/
+
+# The release runner's settings (tools/runner/.env.example): holds a token
+tools/runner/.env
