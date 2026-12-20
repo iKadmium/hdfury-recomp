@@ -33,7 +33,7 @@ services:
   # The maintained fork of Watchtower (containrrr/watchtower is archived).
   # Only containers labelled for it (the runner), hourly, old images removed.
   watchtower:
-    image: nickfedor/watchtower:v1.24.3
+    image: nickfedor/watchtower:1.24.3
     restart: unless-stopped
     command: --label-enable --enable-lifecycle-hooks --cleanup --interval 3600
     volumes:

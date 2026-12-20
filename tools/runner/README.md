@@ -41,6 +41,13 @@ with its tag.
    `.env.example` to `.env` there and fill it in.
 5. `docker compose up -d`
 
+Over SSH on Windows, Docker's credential helper fails ("A specified logon
+session does not exist"), even for public images: Docker picks Windows'
+credential manager by default. Give the session a config of its own with
+any `auths` entry, which keeps Docker from choosing a helper:
+`{"auths": {"placeholder.invalid": {}}}` in a folder, then
+`DOCKER_CONFIG=<that folder, as a Windows path> docker compose pull`.
+
 `docker compose logs -f runner` shows the first start install the licensed
 parts, then register ("Listening for Jobs"); the repository's Settings ->
 Actions -> Runners lists it as `hdfury-release`.
