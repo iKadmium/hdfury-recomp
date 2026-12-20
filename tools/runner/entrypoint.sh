@@ -27,6 +27,10 @@ RUNNER_HOME=/opt/actions-runner
 
 if [ "$(id -u)" = 0 ]; then
     : "${RUNNER_PAT:?set RUNNER_PAT (tools/runner/README.md)}"
+    # The MSVC CRT/Windows SDK and the Android SDK/NDK, which the published
+    # image may not contain: into the licensed volume, the first time and
+    # whenever the pins change (15-30 min; otherwise a moment).
+    hdfury-install-licensed /opt/licensed
     token=$(GH_TOKEN="$RUNNER_PAT" gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runners/registration-token" --jq .token)
     [ -n "$token" ] || { echo "[runner] GitHub gave no registration token" >&2; exit 1; }
     # The volumes Docker created belong to root the first time: the builds write them.
