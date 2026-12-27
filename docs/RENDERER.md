@@ -638,10 +638,10 @@ memory, with offsets for pointers** (the layout native_resolve.cpp reads at
   0x41/0x42, ambientShadowTex 0x4B. Checked against a race (Talon's
   Junction): every in-memory binding the file has open is what this gives.
 - What those entries hold, as races bind them: shadowMapTex,
-  directionalLight0ShadowTex and textureSpotNTex the Z24S8 layout (format
-  0xB2; sampled with a depth compare); directionalLight0LightmapTex and
-  textureSpotNShadowTex a one-channel target (format 0xA1, remap 0xA9FF, no
-  gamma); the paraboloid maps one of three A8R8G8B8 layouts (0x85 and 0x86
+  directionalLight0ShadowTex the Z24S8 layout (format 0xB2; sampled with a
+  depth compare), textureSpotNShadowTex a depth one too (0xB0);
+  textureSpotNTex a colour, gamma-decoded; directionalLight0LightmapTex a
+  one-channel target (format 0xA1, remap 0xA9FF, no gamma); the paraboloid maps one of three A8R8G8B8 layouts (0x85 and 0x86
   on the track, 0xA5 on ships). A pass's SpotN is the number of spot lights
   (Spot0: none): Spot1 binds textureSpot0Tex/ShadowTex, Spot2 those of
   spots 0 and 1.
@@ -752,6 +752,37 @@ pipeline's models, family and pass.
   first, about 50 pipelines a race: the trails (family StaticUncompressed)
   and the reflection maps (RigidBody, into R5G6B5, no gamma), both of the
   materials' files; and the draws of the executable's own effects.
+
+**What decides a draw's pass (2026-12-28).** A material has a technique for
+every pass; its mesh decides which few it is drawn in. Checked on every
+world draw of a race whose technique is known (1,041), none against:
+- how it is lit, by its vertex format: an attribute 0x26A7B665 (lightmap
+  coordinates) is IleLightmap, 0x1AAF7631 (baked light) IleVertex, neither
+  Ambient. Sun occlusion likewise (SunOcclusionLightmap / Vertex);
+- SVC1 is the pass with the light term, SVC0 without: SVC1 draws are always
+  the form with the term in the shader (but for the fallback of a long
+  session);
+- the family is the model's: a track Static, and StaticQuake under a quake;
+  its moving parts, ships and everything else RigidBody;
+- IBL and the ShadowMap passes are the ships';
+- a Zone event draws Ambient whatever the mesh has.
+
+In `.rcsmodel`: +0x1C mesh count, +0x20 their list; a mesh's +0x10 (u16)
+submesh count, +0x18 their list; a submesh's +0 material, +0x30/+0x34 its
+parts, +0x38 its vertex format (u8 count, then an attribute id every 8 bytes
+from +4).
+
+So the catalogue has 7,900 pipelines, not 26,900 (`tier_of`,
+shader_catalogue.cpp): 2,500 for every ordinary race, 2,100 for Zone, and a
+rare tier (a track's spot lights and shadow map, the fallback form). They hold
+all that the laptop's play so far drew of the old catalogue. From cold, on the
+laptop: straight into a race, about 45 s of loading before, 10-15 s now,
+9 pipelines of 270 missed either way; "Everything" 17 min before, 4 now.
+
+Still missed: a few draws of mirrored meshes (front faces culled); and now
+and then a pipeline whose vertex program is in no file and looks like parts of
+two, each drawn once: probably a program read while it is replaced. Not
+looked into.
 
 **The executable's effects.** EBOOT.elf's data holds 139 `SHO` records
 (0x5FF280, 0x74C880-0x75CB80), laid out as the materials' E and F: the word

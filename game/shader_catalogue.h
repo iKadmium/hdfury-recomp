@@ -23,16 +23,19 @@ struct ShaderCatalogueStats {
  * race (the front end, HUD, weapons, effects, ship damage...). */
 /* Changes whenever the pipelines the catalogue describes would: what was
  * built with an older one is built again (shader_job.cpp). */
-constexpr unsigned kCatalogueVersion = 5;
+constexpr unsigned kCatalogueVersion = 6;
 
 enum class CatalogueGroup { Shared, Track, Ship };
 CatalogueGroup hdfury_catalogue_group(const std::string& model);
 
-/* Which of a material's passes. Zone events have their own (ZoneMode,
- * ZoneTrans: over half of all pipelines), and no other event draws them.
- * They are lit simply, so of those Zone is the ones seen drawn (Ambient, no
- * spot lights, no shadow map: about a quarter), ZoneRest the others. */
-enum class CataloguePasses { All, Race, Zone, ZoneRest };
+/* Which of the pipelines a model's materials could have. A material has a
+ * technique for every pass, but its mesh and what the model is decide the few
+ * it is drawn in (tier_of in the .cpp; docs/RENDERER.md, "What decides a
+ * draw's pass"): Race, those any event draws; Zone, those a Zone event draws
+ * instead; Rare, a draw's fallback forms and a track's spot lights and shadow
+ * map, seen now and then. All: these three. The rest were never seen drawn
+ * and are in none (HDFURY_CATALOGUE_LOG has All include them, to check). */
+enum class CataloguePasses { All, Race, Zone, Rare, Never };
 
 /* usrdir: the disc's PS3_GAME/USRDIR (the data00.psarc...). want: which
  * models (archive names, e.g. "data/hud/hud.rcsmodel"; empty: all). *list:

@@ -940,7 +940,7 @@ std::map<uint64_t, int> g_mat_engine_keys;
  * targets, antialiasing grid, depth format), counted -- the shader
  * catalogue's pass table (docs/RENDERER.md). Written every 5 s. */
 extern "C" uint32_t hdfury_resolve_technique(uint32_t id);
-void pass_targets_dump(const Record& r, const rsx_dsp_surface& sf, const rsx_engine_translation& t)
+void pass_targets_dump(const Record& r, const rsx_dsp_surface& sf, const rsx_engine_translation& t, bool gpu)
 {
     static FILE* f = [] { const char* e = getenv("HDFURY_PASS_TARGETS"); return e && *e ? fopen(e, "w") : nullptr; }();
     if (!f) return;
@@ -980,6 +980,9 @@ void pass_targets_dump(const Record& r, const rsx_dsp_surface& sf, const rsx_eng
         snprintf(path, sizeof path, "%s/%016llx.hlsl", dir, (unsigned long long)text_hash(t.ps_hlsl));
         if (FILE* h = fopen(path, "wb")) { fputs(t.ps_hlsl, h); fclose(h); }
     }
+    /* which material: its file, the model's material table and its place in it */
+    const uint32_t path = rd32(mat + 4);
+    n += snprintf(key + n, sizeof key - n, "\tmaterial %.120s %08x %u %d", path && path < 0xF0000000u ? (const char*)vm_base + path : "?", r.mat_table, r.mat_index, gpu ? 1 : 0);
     static std::map<std::string, uint64_t> seen;
     static uint64_t next = 0;
     seen[key]++;
@@ -1024,7 +1027,7 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
       g_c_tr.add(clk_ns() - t0);
       if (tr != 0) { g_mat_fail_tr++; return nullptr; } }
     g_mat_engine_keys[t.key]++;
-    pass_targets_dump(r, sf, t);
+    pass_targets_dump(r, sf, t, gpu);
     Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey };
     if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;

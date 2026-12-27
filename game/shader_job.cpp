@@ -3,8 +3,8 @@
  * shader_job.cpp -- the game's shaders, built ahead of their first use
  * (shader_job.h).
  *
- * Pipelines come in two tiers: those any race draws, and those only Zone
- * events do (over half; CataloguePasses). One worker, two kinds of work,
+ * Pipelines come in tiers (CataloguePasses): those any race draws, those
+ * Zone events do, and those seldom drawn. One worker, two kinds of work,
  * never during a race:
  *  - A model a race is loading (its Zone tier too, once the race turns out
  *    to be a Zone event: it loads that mode's own models). Every model a race uses is read before its
@@ -14,7 +14,7 @@
  *  - In the menus, the rest, a batch of models at a time, the likeliest to
  *    be wanted first (rank_of): what every race shares; with Settings'
  *    "Everything" the ships and the tracks; the front end; the other modes'
- *    models; and last the Zone tiers. A race starting stops it mid-batch; it carries
+ *    models; then the Zone tier, and the rare one. A race starting stops it mid-batch; it carries
  *    on, from the last batch, the next time the menus are up.
  * Models share most of their pipelines (each is in seven models' lists, on
  * average), so a pipeline built once this run is not built again.
@@ -75,17 +75,17 @@ void report(unsigned done, unsigned total, bool quiet)
     if (g_progress) g_progress(done, total, quiet);
 }
 
-/* A model's Zone tiers (CataloguePasses), as the record and the queues name
+/* A model's other tiers (CataloguePasses), as the record and the queues name
  * them: the model's name and the tier's. */
-const char kZoneTag[] = " zone", kZoneRestTag[] = " zone rest";
+const char kZoneTag[] = " zone", kRareTag[] = " rare";
 std::string zone_tier(const std::string& m) { return m + kZoneTag; }
 CataloguePasses tier_of(const std::string& m)
 {
     auto ends = [&](const char* t) { const size_t n = strlen(t); return m.size() > n && m.compare(m.size() - n, n, t) == 0; };
-    return ends(kZoneRestTag) ? CataloguePasses::ZoneRest : ends(kZoneTag) ? CataloguePasses::Zone : CataloguePasses::Race;
+    return ends(kRareTag) ? CataloguePasses::Rare : ends(kZoneTag) ? CataloguePasses::Zone : CataloguePasses::Race;
 }
-const char* tag_of(CataloguePasses t) { return t == CataloguePasses::ZoneRest ? kZoneRestTag : t == CataloguePasses::Zone ? kZoneTag : ""; }
-bool is_zone_tier(const std::string& m) { return tier_of(m) != CataloguePasses::Race; }
+const char* tag_of(CataloguePasses t) { return t == CataloguePasses::Rare ? kRareTag : t == CataloguePasses::Zone ? kZoneTag : ""; }
+bool is_other_tier(const std::string& m) { return tier_of(m) != CataloguePasses::Race; }
 std::string model_of(const std::string& m) { return m.substr(0, m.size() - strlen(tag_of(tier_of(m)))); }
 
 bool is_done_locked(const std::string& m)
@@ -229,11 +229,11 @@ Build build(const std::set<std::string>& models, unsigned threads, unsigned base
 
 /* ---- the plan for the menus ---------------------------------------------- */
 /* What is likeliest to be wanted first. */
-enum Rank { kEveryDraw, kEveryRace, kShips, kTracks, kFrontEnd, kOtherModes, kZoneTier, kZoneRest };
+enum Rank { kEveryDraw, kEveryRace, kShips, kTracks, kFrontEnd, kOtherModes, kZoneTier, kRare };
 Rank rank_of(const std::string& m)
 {
     if (m == kCatalogueBuiltin) return kEveryDraw;
-    if (is_zone_tier(m)) return tier_of(m) == CataloguePasses::Zone ? kZoneTier : kZoneRest;
+    if (is_other_tier(m)) return tier_of(m) == CataloguePasses::Zone ? kZoneTier : kRare;
     if (m.find("zone") != std::string::npos || m.find("/detonator/") != std::string::npos) return kOtherModes;   /* Zone, Zone Battle, Detonator */
     if (m.compare(0, 8, "data/fe/") == 0 || (m.find("/fe/") != std::string::npos)) return kFrontEnd;             /* flyers, trophies, the track previews */
     switch (hdfury_catalogue_group(m)) {
@@ -249,7 +249,7 @@ std::vector<std::string> plan(const std::vector<std::string>& all, bool everythi
     std::vector<std::string> out{ kCatalogueBuiltin };
     for (const std::string& m : all)
         if (everything || hdfury_catalogue_group(m) == CatalogueGroup::Shared) out.push_back(m);
-    if (everything) for (const std::string& m : all) { out.push_back(zone_tier(m)); out.push_back(m + kZoneRestTag); }
+    if (everything) for (const std::string& m : all) { out.push_back(zone_tier(m)); out.push_back(m + kRareTag); }
     std::stable_sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) { return rank_of(a) < rank_of(b); });
     return out;
 }
@@ -286,11 +286,11 @@ void run()
         if (!hold.empty()) {
             /* one tier at a time: the race's own first */
             std::set<std::string> want;
-            for (const std::string& m : hold) if (!is_zone_tier(m)) want.insert(m);
+            for (const std::string& m : hold) if (!is_other_tier(m)) want.insert(m);
             if (want.empty()) want.insert(hold.begin(), hold.end());
             else {
                 std::lock_guard<std::mutex> lk(g_mu);
-                for (const std::string& m : hold) if (is_zone_tier(m)) g_hold.push_back(m);
+                for (const std::string& m : hold) if (is_other_tier(m)) g_hold.push_back(m);
             }
             const Build b = build(want, hw > 2 ? hw - 1 : 1, hold_done, &hold_total, false, [] { return false; });
             hold_done += b.described;
