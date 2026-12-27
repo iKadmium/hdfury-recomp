@@ -38,7 +38,10 @@
 #include <vector>
 
 extern "C" int hdfury_native_catalogue_begin(int live);
+extern "C" void hdfury_native_catalogue_own(void);
+extern "C" uint8_t* vm_base;
 extern "C" int hdfury_native_catalogue_pipeline(const rsx_engine_state_translation* t, unsigned term_attr, int gpu);
+extern "C" uint64_t rsx_vkpl_capture_last(void);   /* patch 0068 */
 extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipelines);
 
 namespace {
@@ -296,10 +299,14 @@ Gtf parse_gtf(const std::vector<uint8_t>& b)
 }
 
 /* ---- passes (docs/RENDERER.md, "Pass keys") -------------------------------- */
-enum class Kind { None, Lit, ShadowToAlpha, SunOcclusion };
-std::unordered_map<uint32_t, Kind> pass_kinds()
+/* Plain: the pass "Ambient" by itself. The trails (family StaticUncompressed)
+ * are drawn with it into the scene, everything reflected (RigidBody) into the
+ * reflection maps. */
+enum class Kind { None, Lit, ShadowToAlpha, SunOcclusion, Plain, Reflection };
+struct Pass { Kind kind = Kind::None; CataloguePasses tier = CataloguePasses::Race; };
+std::unordered_map<uint32_t, Pass> pass_kinds()
 {
-    std::unordered_map<uint32_t, Kind> m;
+    std::unordered_map<uint32_t, Pass> m;
     const char* A[] = { "", "ShadowToAlpha", "HalfBright" };
     const char* B[] = { "", "ZoneMode", "ZoneTrans" };
     const char* C[] = { "", "Ambient", "IBL", "IleLightmap", "IleVertex" };
@@ -307,14 +314,17 @@ std::unordered_map<uint32_t, Kind> pass_kinds()
     const char* M[] = { "", "ShadowMap" };
     const char* SP[] = { "", "Spot0", "Spot1", "Spot2", "Spot3" };
     const char* SV[] = { "", "SVC0", "SVC1" };
-    for (const char* a : A) for (const char* b : B) for (const char* c : C) for (const char* s : S)
+    for (const char* a : A) for (const char* b : B) for (const char* cc : C) for (const char* s : S)
         for (const char* mm : M) for (const char* sp : SP) for (const char* sv : SV) {
-            const std::string n = std::string(a) + b + c + s + mm + sp + sv;
+            const std::string n = std::string(a) + b + cc + s + mm + sp + sv;
             if (n.empty()) continue;
-            m[crc_key(n)] = !strcmp(a, "HalfBright") ? Kind::Lit : !strcmp(a, "ShadowToAlpha") ? Kind::ShadowToAlpha : Kind::None;
+            m[crc_key(n)] = { !strcmp(a, "HalfBright") ? Kind::Lit : !strcmp(a, "ShadowToAlpha") ? Kind::ShadowToAlpha : Kind::None,
+                                 !*b ? CataloguePasses::Race
+                                 : !strcmp(cc, "Ambient") && !*mm && !strcmp(sp, "Spot0") ? CataloguePasses::Zone : CataloguePasses::ZoneRest };
         }
-    m[crc_key("SunOcclusionLightmap")] = Kind::SunOcclusion;
-    m[crc_key("SunOcclusionVertex")] = Kind::SunOcclusion;
+    m[crc_key("Ambient")] = { Kind::Plain, CataloguePasses::Race };
+    m[crc_key("SunOcclusionLightmap")] = { Kind::SunOcclusion, CataloguePasses::Race };
+    m[crc_key("SunOcclusionVertex")] = { Kind::SunOcclusion, CataloguePasses::Race };
     return m;
 }
 
@@ -324,8 +334,11 @@ std::unordered_map<uint32_t, Kind> pass_kinds()
 /* What the game binds there, as races bind them (HDFURY_PASS_TARGETS):
  * Depth the Z24S8 shadow-map layout; OneChannel a one-channel target, no
  * gamma; Paraboloid one of the reflection maps (three layouts); Colour an
- * A8R8G8B8 target, gamma-decoded (also the guess for entries not seen yet). */
-enum class PalKind { Depth, OneChannel, Paraboloid, Colour };
+ * A8R8G8B8 target, gamma-decoded; Linear a colour that is not: the Zone
+ * events' (DXT5), the refraction's copy of the scene (R5G6B5). Not seen
+ * bound yet, so guesses: screenSpaceReflectionTex, the zoneAnisoPalettes,
+ * ambientShadowTex. */
+enum class PalKind { Depth, OneChannel, Paraboloid, Colour, Linear };
 struct PaletteTex { const char* name; uint32_t index; PalKind kind; };
 const PaletteTex kPaletteTex[] = {
     { "paraboloidReflectionTex", 0x08, PalKind::Paraboloid }, { "paraboloidIblTex", 0x09, PalKind::Paraboloid },
@@ -334,11 +347,11 @@ const PaletteTex kPaletteTex[] = {
     { "textureSpot1Tex", 0x1E, PalKind::Depth }, { "textureSpot1ShadowTex", 0x1F, PalKind::OneChannel },
     { "textureSpot2Tex", 0x24, PalKind::Depth }, { "textureSpot2ShadowTex", 0x25, PalKind::OneChannel },
     { "shadowMapTex", 0x29, PalKind::Depth },
-    { "screenSpaceRefractionTex", 0x32, PalKind::Colour }, { "screenSpaceReflectionTex", 0x33, PalKind::Colour },
-    { "zoneTexInner", 0x3C, PalKind::Colour }, { "zoneTexOuter", 0x3D, PalKind::Colour },
-    { "zoneTexInnerNearest", 0x3E, PalKind::Colour }, { "zoneTexOuterNearest", 0x3F, PalKind::Colour },
+    { "screenSpaceRefractionTex", 0x32, PalKind::Linear }, { "screenSpaceReflectionTex", 0x33, PalKind::Linear },
+    { "zoneTexInner", 0x3C, PalKind::Linear }, { "zoneTexOuter", 0x3D, PalKind::Linear },
+    { "zoneTexInnerNearest", 0x3E, PalKind::Linear }, { "zoneTexOuterNearest", 0x3F, PalKind::Linear },
     { "zoneTexVis", 0x40, PalKind::Colour },
-    { "zoneAnisoPalette", 0x41, PalKind::Colour }, { "zoneAnisoPaletteOuter", 0x42, PalKind::Colour },
+    { "zoneAnisoPalette", 0x41, PalKind::Linear }, { "zoneAnisoPaletteOuter", 0x42, PalKind::Linear },
     { "ambientShadowTex", 0x4B, PalKind::Depth },
 };
 
@@ -352,6 +365,8 @@ void put(rsx_dispatch* st, uint32_t method, uint32_t v) { st->regs[method >> 2] 
 void put_surface(rsx_dispatch* st, Kind k)
 {
     const uint32_t color = k == Kind::SunOcclusion ? 9u : 8u;
+    if (k == Kind::Reflection) put(st, 0x0208, 0x0123u);   /* R5G6B5, Z16 */
+    else
     put(st, 0x0208, color | 2u << 5 | 1u << 8 | 11u << 16 | 11u << 24);
     put(st, 0x0220, 1);
 }
@@ -414,6 +429,7 @@ struct TexWords { uint32_t w[8]; uint32_t c3; };
 const TexWords kPalDepth = { { 0x00100000u, 0x0001B229u, 0x60030303u, 0x80078000u, 0x0000A900u, 0x02022000u, 512u << 16 | 512u, 0 }, 0x00100400u };
 const TexWords kPalOneChannel = { { 0x00100000u, 0x0001A129u, 0x60030303u, 0x80078000u, 0x0000A9FFu, 0x02022000u, 512u << 16 | 512u, 0 }, 0x00100200u };
 const TexWords kPalColour = { { 0x00100000u, 0x00018529u, 0x60730303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
+const TexWords kPalLinear = { { 0x00100000u, 0x00018529u, 0x60030303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
 const TexWords kPalParaboloid[3] = {
     kPalColour,
     { { 0x00100000u, 0x000A8629u, 0x60710101u, 0x80078000u, 0x0000AAE4u, 0x02063E80u, 512u << 16 | 256u, 0 }, 0x00100000u },
@@ -448,7 +464,33 @@ void put_texture(rsx_dispatch* st, uint32_t u, const TexWords& t)
     put(st, 0x1D00 + 4 * u, 0);
 }
 
+/* ---- the executable's own effects -------------------------------------------
+ * `SHO` records in its data, a vertex or a fragment program each, laid out as
+ * the materials' (docs/RENDERER.md). Its code pairs them and sets their
+ * state: the table has the pairs' addresses and registers. */
+struct Builtin { uint32_t vertex, fragment; std::vector<std::pair<uint16_t, uint32_t>> regs; };
+#include "shader_builtin.inc"
+
+struct BuiltinPrograms { std::vector<uint8_t> vp, fp; uint32_t vp_n = 0; };
+bool builtin_programs(const Builtin& b, BuiltinPrograms* out)
+{
+    const uint8_t* E = vm_base + b.vertex, *F = vm_base + b.fragment;
+    if (memcmp(E, "SHO", 3) != 0 || memcmp(F, "SHO", 3) != 0) return false;   /* another build of the game */
+    const uint8_t* V = E + be16(E + 0x16), *H = F + be16(F + 0x16);
+    out->vp_n = be16(V);
+    const uint32_t size = be32(H);
+    if (!out->vp_n || out->vp_n > 512 || !size || size > 0x8000) return false;
+    const uint8_t* code = V + be16(V + 0x12);
+    out->vp.resize(16 * out->vp_n);
+    for (uint32_t w = 0; w < 4 * out->vp_n; w++) { const uint32_t v = be32(code + 4 * w); memcpy(&out->vp[4 * w], &v, 4); }
+    const uint8_t* f = H + be32(H + 0x10);
+    out->fp.assign(f, f + size);
+    return true;
+}
+
 }  // namespace
+
+const char* const kCatalogueBuiltin = "(built in)";
 
 CatalogueGroup hdfury_catalogue_group(const std::string& model)
 {
@@ -459,8 +501,19 @@ CatalogueGroup hdfury_catalogue_group(const std::string& model)
     return CatalogueGroup::Shared;
 }
 
+bool hdfury_catalogue_zone_file(const std::string& name)
+{
+    /* its ship and arena models only: other events borrow an arena's
+     * textures and the Zone ship's effect models */
+    if (name.size() < 9 || name.compare(name.size() - 9, 9, ".rcsmodel") != 0) return false;
+    for (const char* d : { "data/ships/zone/ship", "data/environments/zone_" })
+        if (name.compare(0, strlen(d), d) == 0) return true;
+    return false;
+}
+
 bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool(const std::string&)>& want,
-                             std::vector<uint8_t>* list, ShaderCatalogueStats* stats, bool live)
+                             std::vector<uint8_t>* list, ShaderCatalogueStats* stats, bool live, CataloguePasses passes,
+                             const std::function<bool()>& cancel)
 {
     ShaderCatalogueStats st_{};
     ShaderCatalogueStats& S = stats ? *stats : st_;
@@ -472,27 +525,47 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
     auto read = [&](const std::string& n, uint64_t max = ~0ull) { return ar.read(n, max); };
 
     const auto kinds = pass_kinds();
+    const uint32_t family_trail = crc_key("StaticUncompressed"), family_rigid = crc_key("RigidBody");
     std::unordered_map<uint32_t, uint32_t> palette;   /* name key -> palette entry */
     for (const PaletteTex& p : kPaletteTex) palette[crc_key(p.name)] = p.index;
     auto pal_kind = [](uint32_t idx) { for (const PaletteTex& p : kPaletteTex) if (p.index == idx) return p.kind; return PalKind::Colour; };
     std::unordered_map<std::string, std::vector<Technique>> mats;
     std::unordered_map<std::string, Gtf> gtfs;
     std::unordered_set<uint64_t> done;
+    std::unordered_map<uint64_t, uint64_t> made;   /* for the log: a state's pipeline */
+    std::unordered_set<uint64_t> logged;
     std::unique_ptr<rsx_dispatch> st(new rsx_dispatch);
     static thread_local char vs[256 * 1024], ps[256 * 1024];
 
     FILE* log = nullptr;
     if (const char* e = std::getenv("HDFURY_CATALOGUE_LOG"); e && *e) log = std::fopen(e, "w");
     if (hdfury_native_catalogue_begin(live ? 1 : 0) != 0) { if (log) std::fclose(log); return false; }
+    if (live && vm_base && (passes == CataloguePasses::All || passes == CataloguePasses::Race) && (!want || want(kCatalogueBuiltin))) {
+        hdfury_native_catalogue_own();
+        for (const Builtin& b : kBuiltins) {
+            BuiltinPrograms p;
+            if (!builtin_programs(b, &p)) { S.bad_files++; continue; }
+            rsx_dispatch_init(st.get(), nullptr);
+            for (const auto& [r, v] : kBuiltinCommon) put(st.get(), r, v);
+            for (const auto& [r, v] : b.regs) put(st.get(), r, v);
+            rsx_engine_state_translation tr{};
+            tr.vs_hlsl = vs; tr.vs_size = sizeof vs; tr.ps_hlsl = ps; tr.ps_size = sizeof ps;
+            if (rsx_engine_translate_state(st.get(), p.vp.data(), p.vp_n, p.fp.data(), (uint32_t)p.fp.size(), 1, 1, &tr) != 0) { S.untranslated++; continue; }
+            S.translated++;
+            if (hdfury_native_catalogue_pipeline(&tr, 0xFFu, 0) != 0) S.failed++;
+        }
+    }
     std::vector<std::string> models;
     for (const auto& [n, at] : files)
         if (n.size() > 9 && n.compare(n.size() - 9, 9, ".rcsmodel") == 0 && (!want || want(n))) models.push_back(n);
     std::sort(models.begin(), models.end());
     for (const std::string& mn : models) {
+        if (cancel && cancel()) break;
         std::vector<Instance> insts;
         if (!parse_model(read(mn), &insts)) { S.bad_files++; continue; }
         S.models++;
         for (const Instance& in : insts) {
+            if (cancel && cancel()) break;
             S.instances++;
             auto mit = mats.find(in.material);
             if (mit == mats.end()) {
@@ -502,8 +575,10 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
             }
             for (const Technique& t : mit->second) {
                 const auto kit = kinds.find(t.pass);
-                const Kind k = kit == kinds.end() ? Kind::None : kit->second;
+                Kind k = kit == kinds.end() ? Kind::None : kit->second.kind;
+                if (k == Kind::Plain) k = t.family == family_trail ? Kind::Lit : t.family == family_rigid ? Kind::Reflection : Kind::None;
                 if (k == Kind::None) { S.skipped++; continue; }
+                if (passes != CataloguePasses::All && kit->second.tier != passes) continue;
                 /* the light term's slot, if the effect has the attribute it arrives in */
                 uint32_t term = 0xFFu;
                 for (const auto& [attr, slot] : t.inputs) if (attr == kTermAttr && slot < 16) term = slot;
@@ -526,7 +601,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                     rsx_dispatch_init(st.get(), nullptr);
                     put_surface(st.get(), k);
                     put_render_state(st.get(), k, in);
-                    put(st.get(), 0x1FEC, 1);   /* as every world draw has it */
+                    put(st.get(), 0x1FEC, k == Kind::Reflection ? 0 : 1);   /* as every draw into the scene has it */
                     put(st.get(), 0x1D60, t.fp_ctrl);
                     for (uint32_t i = 0; i < 10; i++) put(st.get(), 0x0B40 + 4 * i, (t.tc6 >> i & 1u) | (t.tc4 >> i & 1u) << 4);
                     put(st.get(), 0x1EA0, t.vp_start); put(st.get(), 0x1FF0, t.vp_in); put(st.get(), 0x1FF4, t.vp_out); put(st.get(), 0x1EF8, t.vp_1ef8);
@@ -542,6 +617,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                             case PalKind::Depth: tw = kPalDepth; break;
                             case PalKind::OneChannel: tw = kPalOneChannel; break;
                             case PalKind::Paraboloid: tw = kPalParaboloid[pv]; break;
+                            case PalKind::Linear: tw = kPalLinear; break;
                             default: tw = kPalColour; break;
                             }
                         } else {
@@ -576,11 +652,23 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                                                st->regs[0x0370 >> 2], st->regs[0x0A70 >> 2], st->regs[0x0A74 >> 2], st->regs[0x183C >> 2],
                                                st->regs[0x0328 >> 2], t.fp_ctrl, t.tc4, t.tc6, t.vp_in, t.vp_out, t.vp_1ef8, t.vp_start, (uint32_t)k, 0, 0, 0 };
                     key = fnv(rsw, sizeof rsw, key ^ texkey);
+                    /* two forms: the light term computed in the shader (the
+                     * native world draws), and one vertex buffer (the draws
+                     * the engine decodes, late_draw). The third, the term
+                     * from the CPU in a buffer of its own, is only for
+                     * HDFURY_NATIVE_GPU_TERM=0: not worth building ahead. */
                     for (int variant = 0; variant < 2; variant++) {
                         const bool gpu = variant == 1;
                         if (gpu && term == 0xFFu) continue;
                         const uint64_t vkey = key * 31u + (gpu ? 2u : 1u);
-                        if (!done.insert(vkey).second) { S.duplicates++; continue; }
+                        /* HDFURY_CATALOGUE_LOG: each pipeline with every model and pass it is for */
+                        auto note = [&](uint64_t pipe) {
+                            uint64_t h = fnv(mn.data(), mn.size(), pipe);
+                            h = fnv(&t.family, 4, h); h = fnv(&t.pass, 4, h);
+                            if (logged.insert(h).second)
+                                fprintf(log, "%016llx\t%s\t%08x\t%08x\t%d\t%s\n", (unsigned long long)pipe, mn.c_str(), t.family, t.pass, gpu ? 1 : 0, in.material.c_str());
+                        };
+                        if (!done.insert(vkey).second) { S.duplicates++; if (log) note(made[vkey]); continue; }
                         rsx_engine_state_translation tr{};
                         tr.vs_hlsl = vs; tr.vs_size = sizeof vs; tr.ps_hlsl = ps; tr.ps_size = sizeof ps;
                         const auto c0 = std::chrono::steady_clock::now();
@@ -591,18 +679,9 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                             continue;
                         }
                         S.translated++;
-                        if (log) {   /* diagnostic: what each translation was made from */
-                            auto text_hash = [](const char* s) { uint64_t h = 0xcbf29ce484222325ull; for (; s && *s; s++) { h ^= (uint8_t)*s; h *= 0x100000001b3ull; } return h; };
-                            fprintf(log, "%s\t%08x\t%08x\t%d\tvs %016llx ps %016llx\n", in.material.c_str(), t.family, t.pass, gpu ? 1 : 0,
-                                    (unsigned long long)text_hash(tr.vs_hlsl), (unsigned long long)text_hash(tr.ps_hlsl));
-                            if (const char* dir = std::getenv("HDFURY_PASS_HLSL"); dir && *dir) {
-                                char path[512];
-                                snprintf(path, sizeof path, "%s/c%016llx.hlsl", dir, (unsigned long long)text_hash(tr.ps_hlsl));
-                                if (FILE* h = std::fopen(path, "wb")) { std::fputs(tr.ps_hlsl, h); std::fclose(h); }
-                            }
-                        }
                         const auto c1 = std::chrono::steady_clock::now();
-                        if (hdfury_native_catalogue_pipeline(&tr, term, gpu ? 1 : 0) != 0) S.failed++;
+                        if (hdfury_native_catalogue_pipeline(&tr, gpu ? term : 0xFFu, gpu ? 1 : 0) != 0) S.failed++;
+                        if (log) note(made[vkey] = rsx_vkpl_capture_last());
                         S.describe_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - c1).count();
                     }
                 }
@@ -642,13 +721,13 @@ void on_read(const char* path, uint64_t offset, uint64_t bytes)
     if (!g_watch_ar) return;
     const std::string* f = g_watch_ar->file_at((d[4] - '0') * 10 + (d[5] - '0'), offset);
     if (!f || f->size() < 9 || f->compare(f->size() - 9, 9, ".rcsmodel") != 0) return;
-    if (!g_watch_seen.insert(*f).second) return;
-    g_watch_models.push_back(*f);
     const std::string model = *f;
+    const bool first = g_watch_seen.insert(model).second;
+    if (first) g_watch_models.push_back(model);
     auto hook = g_watch_hook;
     static const bool log = [] { const char* e = std::getenv("HDFURY_MODEL_LOG"); return e && *e == '1'; }();
     lk.unlock();
-    if (log) fprintf(stderr, "[shaders] the game loads %s (world draws so far %llu)\n", model.c_str(), hdfury_native_world_draws());
+    if (log && first) fprintf(stderr, "[shaders] the game loads %s (world draws so far %llu)\n", model.c_str(), hdfury_native_world_draws());
     if (hook) hook(model);   /* on the reading thread: it may hold the read (shader_job.cpp) */
 }
 }  // namespace

@@ -12,3 +12,7 @@ game's and stays on your machine.
 | `rcsmaterial.py` | materials: techniques, effects, vertex and fragment programs |
 | `rcsmodel.py` | models: material instances (render state, textures) |
 | `gtf.py` | texture headers: format, dimension, cube |
+
+`builtin_table.py` makes `game/shader_builtin.inc`, the draws of the
+executable's own effects, from `HDFURY_LATE_LOG` logs (docs/RENDERER.md, "The
+executable's effects").

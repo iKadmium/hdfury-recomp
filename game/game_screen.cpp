@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 
+#include "rsx_vk_pipeline_list.h"
 
 namespace {
 std::mutex g_mu;
@@ -38,6 +39,7 @@ void hdfury_screen_switch(const char* name)
     g_racing = is_race(to);
     static const bool log = [] { const char* e = std::getenv("HDFURY_SCREENS"); return e && *e == '1'; }();
     if (log) std::fprintf(stderr, "[screen] %s%s\n", to.c_str(), g_racing ? " (racing)" : "");
+    rsx_vkpl_trace_mark(("screen " + to + (g_racing ? " (racing)" : "")).c_str());   /* PS3RECOMP_PIPELINE_TRACE */
 }
 
 std::string hdfury_screen()

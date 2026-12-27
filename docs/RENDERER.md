@@ -726,6 +726,47 @@ bits): 0x3870 for the sun occlusion passes, 0x38F8 for the rest
 (`HDFURY_PASS_DUMP=<file>`). `ZAlphaOnly` and `AmbientShadow` were not drawn
 natively in that race.
 
+**What a race draws of the catalogue (2026-12-27, laptop).** Cold caches,
+everything prepared, then a race; what the game built itself against what
+had been prepared. `PS3RECOMP_PIPELINE_TRACE=<file>` (patch 0068) logs each
+pipeline the renderer builds and the screens; `HDFURY_SHADER_JOB_DUMP=<dir>`
+keeps the job's lists; `HDFURY_CATALOGUE_LOG=<file>` gives each catalogued
+pipeline's models, family and pass.
+- The ZoneMode and ZoneTrans passes are 14,447 of the 26,687 pipelines and
+  no ordinary race drew one. They are built last in the menus, or while a
+  Zone event loads (it reads the Zone ship's model or an arena's). Zone
+  events are lit simply: only Ambient, no spot light, no shadow map was
+  drawn (Vineta K, Syncopia), a quarter of a track's Zone pipelines, so a
+  loading event waits for those only.
+- The Zone palette textures, as those events bind them: zoneTexInner, Outer
+  and their Nearest DXT5 without gamma, zoneTexVis A8R8G8B8 with it;
+  screenSpaceRefractionTex R5G6B5 without. The catalogue had guessed gamma
+  for them all, so none of its Zone shaders were the ones drawn.
+- Each pipeline is in seven models' lists on average: the job builds it once.
+- The form with the light term in a CPU buffer was never drawn. The one with
+  a single vertex buffer was, by materials that have the term, in a race
+  after several others (the world pass then left millions of draws to the
+  engine: textures, no variant). The catalogue has the second in place of
+  the first.
+- Drawn by no model, or in the pass "Ambient" by itself, and so missed at
+  first, about 50 pipelines a race: the trails (family StaticUncompressed)
+  and the reflection maps (RigidBody, into R5G6B5, no gamma), both of the
+  materials' files; and the draws of the executable's own effects.
+
+**The executable's effects.** EBOOT.elf's data holds 139 `SHO` records
+(0x5FF280, 0x74C880-0x75CB80), laid out as the materials' E and F: the word
+at +4 is 0 for a vertex program, 1 for a fragment program. The HUD, front
+end, particles, sky and post chain draw with them; the code pairs them and
+sets their state, so the pairs are tabled: `HDFURY_LATE_LOG=<file>` logs each
+with its registers, and `tools/gamefiles/builtin_table.py` makes
+`game/shader_builtin.inc` (addresses and registers only) of the logs. To add
+draws of a mode not logged yet, log it and give the tool the table and the log.
+
+With these a race from cold misses 8 pipelines of 267 (0.16 s of the
+driver's time; 50 and 1.2 s before): materials drawn without culling, the
+reflection maps' blend. A Zone event from cold: 6 of 222 on Vineta K, 5 of
+84 on Syncopia.
+
 ## Resolution and aspect ratio (2026-12-19, in progress)
 
 Goal: 16:9, 16:10 and 21:9 at 720, 1080, 1440 and 2160 lines, built so

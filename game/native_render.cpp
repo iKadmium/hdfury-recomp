@@ -2380,6 +2380,61 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
  * decodes (g_rsx_engine_late, patch 0046), drawn with a pipeline of ours for
  * the engine's program pair, in the same render passes as the world.
  * HDFURY_NATIVE_LATE=0 leaves them to the engine. */
+/* HDFURY_LATE_LOG=<file> (diagnostic): each such pipeline with the effects of
+ * the executable its programs are (guest addresses; 0: not one of them, a
+ * material's) and the registers a translation reads: what shader_builtin.cpp
+ * tables. One line each: V F, the HLSL's hashes, register=value... */
+extern "C" uint32_t rsx_fp_program_size(const uint8_t* ucode, uint32_t max_bytes);
+extern "C" uint64_t rsx_fp_structure_key(const uint8_t* ucode, uint32_t max_bytes, uint64_t seed);
+void late_log(const rsx_engine_translation& t, const char* how)
+{
+    static FILE* f = [] { const char* e = getenv("HDFURY_LATE_LOG"); return e && *e ? fopen(e, "w") : nullptr; }();
+    if (!f) return;
+    static std::unordered_map<uint64_t, uint32_t> vs, fs;   /* program -> effect */
+    auto vkey = [](const uint32_t* w, uint32_t n) { uint64_t h = 1469598103934665603ull; for (uint32_t i = 0; i < 4 * n; i++) h = (h ^ w[i]) * 1099511628211ull; return h; };
+    if (vs.empty())
+        for (uint32_t a = 0x5F0000u; a < 0x75CC80u; a += 16) {
+            if (rd32(a) != 0x53484F08u) continue;
+            const uint32_t q = a + rd16(a + 0x16);
+            if (rd32(a + 4) == 0) {
+                const uint32_t cnt = rd16(q), code = q + rd16(q + 0x12);
+                if (!cnt || cnt > 512) continue;
+                std::vector<uint32_t> w(4 * cnt);
+                for (uint32_t i = 0; i < 4 * cnt; i++) w[i] = rd32(code + 4 * i);
+                vs.emplace(vkey(w.data(), cnt), a);
+            } else fs.emplace(rsx_fp_structure_key(vm_base + q + rd32(q + 0x10), rd32(q), 0), a);
+        }
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    const uint32_t start = rsx_dsp_vp_start(w);
+    const uint32_t nv = start < RSX_DSP_VP_INSTR ? rsx_vp_program_size_instrs((const uint8_t*)(w->vp + start * 4), (RSX_DSP_VP_INSTR - start) * 16u) : 0;
+    const uint32_t pr = rsx_dsp_reg(w, 0x08E4), ea = cellGcmResolveLocated((pr & 3u) == 1u, pr & ~3u);
+    uint64_t fk = 0;
+    if (ea && ea < 0xF0000000u) if (const uint32_t n = rsx_fp_program_size(vm_base + ea, 0x8000)) fk = rsx_fp_structure_key(vm_base + ea, n, 0);
+    const auto v = vs.find(vkey(w->vp + start * 4, nv));
+    const auto p = fs.find(fk);
+    auto text = [](const char* s) { uint64_t h = 0xcbf29ce484222325ull; for (; s && *s; s++) { h ^= (uint8_t)*s; h *= 0x100000001b3ull; } return h; };
+    fprintf(f, "%s %08x %08x %016llx %016llx", how, v == vs.end() ? 0 : v->second, p == fs.end() ? 0 : p->second,
+            (unsigned long long)text(t.vs_hlsl), (unsigned long long)text(t.ps_hlsl));
+    if (v == vs.end() || p == fs.end()) {   /* a material's: the programs, to find it by */
+        fprintf(f, " vp=");
+        for (uint32_t i = 0; i < 4 * nv; i++) fprintf(f, "%08x", w->vp[start * 4 + i]);
+        fprintf(f, " fp=");
+        if (fk) for (uint32_t i = 0, n = rsx_fp_program_size(vm_base + ea, 0x8000); i < n; i++) fprintf(f, "%02x", vm_base[ea + i]);
+    }
+    static const uint16_t regs[] = { 0x0208, 0x0220, 0x0304, 0x0308, 0x030C, 0x0310, 0x0314, 0x0318, 0x031C, 0x0320, 0x0324, 0x0328, 0x032C, 0x0330, 0x0334, 0x0338, 0x033C,
+                                     0x0340, 0x0344, 0x0348, 0x034C, 0x0350, 0x0354, 0x0358, 0x035C, 0x0360, 0x0364, 0x0370, 0x0374, 0x0A6C, 0x0A70, 0x0A74, 0x0A78,
+                                     0x1478, 0x1830, 0x1834, 0x183C, 0x1D60, 0x1D7C, 0x1E98, 0x1EA0, 0x1EF8, 0x1FEC, 0x1FF0, 0x1FF4, 0x1FF8 };
+    for (uint16_t r : regs) if (const uint32_t x = rsx_dsp_reg(w, r)) fprintf(f, " %04x=%08x", r, x);
+    for (uint32_t i = 0; i < 10; i++) if (const uint32_t x = rsx_dsp_reg(w, 0x0B40 + 4 * i)) fprintf(f, " %04x=%08x", 0x0B40 + 4 * i, x);
+    for (uint32_t u = 0; u < 16; u++) {
+        if (!(t.tex_used >> u & 1u)) continue;
+        for (uint32_t k = 0; k < 8; k++) fprintf(f, " %04x=%08x", 0x1A00 + 32 * u + 4 * k, rsx_dsp_reg(w, 0x1A00 + 32 * u + 4 * k));
+        fprintf(f, " %04x=%08x %04x=%08x %04x=%08x", 0x1840 + 4 * u, rsx_dsp_reg(w, 0x1840 + 4 * u), 0x0B00 + 4 * u, rsx_dsp_reg(w, 0x0B00 + 4 * u),
+                0x1D00 + 4 * u, rsx_dsp_reg(w, 0x1D00 + 4 * u));
+    }
+    fprintf(f, "\n");
+    fflush(f);
+}
 struct LPipe { NPipe np; uint32_t tex_used = 0; };
 std::unordered_map<uint64_t, LPipe> g_lpipes;
 unsigned long long g_late_draws, g_late_pipe, g_late_other;
@@ -2406,6 +2461,7 @@ int late_draw(const rsx_engine_late_draw* l)
         rsx_engine_translation t;
         if (rsx_draw_engine_translate(&t) == 0 && t.key == l->key && t.layout.stride == l->stride) {
             it->second.np = build_pipeline(t, 0xFFu, false);
+            late_log(t, "late");
             it->second.tex_used = t.tex_used;
         }
     }
@@ -2904,6 +2960,7 @@ extern "C" int hdfury_native_records(void)
 extern "C" int rsx_vk_assume_depth_bounds(int on);   /* patch 0061 */
 static int g_cat_depth_bounds;
 static thread_local bool g_cat_live;
+static thread_local rsx_vk_native_ctx g_cat_ctx;
 
 /* live: the game's renderer is running (describe pipelines as its device
  * would have them); else there is no device yet, and the features the state
@@ -2927,6 +2984,7 @@ extern "C" int hdfury_native_catalogue_begin(int live)
     c.device = rsx_vkpl_capture_device();
     c.get_instance_proc = gipa;
     c.pipeline_cache = VK_NULL_HANDLE;
+    g_cat_ctx = c;
     return nvk_init(&c) ? 0 : -1;
 }
 
@@ -2954,6 +3012,29 @@ extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipel
     t_vk = &g_vk_live;
     t_nvk = &g_nvk_live;
     return list;
+}
+
+/* The port's own pipelines: the shadow maps' (as the game draws them: depth
+ * LESS or equal, front faces culled, with and without depth writes) and the
+ * edge smoothing's. (The reflection maps' blend makes images and buffers as
+ * it starts, so it is left to its first use.) */
+extern "C" void hdfury_native_catalogue_own(void)
+{
+    rsx_be_render_state rs{};
+    rs.cull_enable = 1; rs.cull_face = 0x0404u; rs.front_face = 0x0901u;
+    rs.depth_test = 1; rs.depth_func = 0x0203u;
+    rsx_vk_native_pstate S;
+    if (rsx_vk_native_pipeline_state(&rs, RSX_BE_FMT_R8G8B8A8, 1, &S) != 0) return;
+    if (VkRenderPass rp = depth_pass(S.depth_format))
+        for (int write = 0; write < 2; write++) { rs.depth_write = write; pipeline(rp, rs); }
+    /* edge smoothing: its setup, into a state of this thread's own */
+    static thread_local Aa cat_aa;
+    cat_aa = Aa{};
+    t_aa = &cat_aa;
+    rsx_vk_native_ctx c = g_cat_ctx;
+    c.color_format = S.color_format;
+    aa_init(&c);
+    t_aa = &g_aa_live;
 }
 
 /* World draws the native renderer has made so far (diagnostics: has a

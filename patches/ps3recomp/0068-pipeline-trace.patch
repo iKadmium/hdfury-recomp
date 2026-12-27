@@ -1,0 +1,195 @@
+Pipeline trace (diagnostic): PS3RECOMP_PIPELINE_TRACE=<file> writes a line per
+pipeline the renderer builds through the recorder (time, list key, driver
+time, new to the list or not, shader keys) and marks a port writes
+(rsx_vkpl_trace_mark), so builds can be placed in the game.
+
+--- a/libs/video/rsx_vk_pipeline_list.cpp
++++ b/libs/video/rsx_vk_pipeline_list.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -230,6 +231,7 @@
+     std::unordered_map<uint64_t, std::pair<int, std::string>> hlsl;      /* SPIR-V's FNV -> stage, HLSL */
+     std::unordered_set<uint64_t> written_shaders, written_pipes;
+     unsigned recorded = 0;
++    uint64_t last = 0;                     /* the last pipeline's key */
+     std::vector<uint8_t>* mem = nullptr;   /* capturing: the list goes here, not to a file */
+ };
+ /* The recorder writing $PS3RECOMP_PIPELINE_LIST, and the one capturing a
+@@ -373,26 +375,37 @@
+     return r;
+ }
+ 
+-void record_pipeline_locked(const VkGraphicsPipelineCreateInfo* g)
++/* Records a pipeline; its key (0: not one the list can hold), whether it
++ * was new to the list and its shaders' keys (trace below). */
++uint64_t record_pipeline_locked(const VkGraphicsPipelineCreateInfo* g, bool* fresh = nullptr, std::string* shaders = nullptr)
+ {
++    if (fresh) *fresh = false;
+     Out o;
+     std::vector<std::shared_ptr<Shader>> used;
+     o.u32(g->stageCount);
+     for (uint32_t i = 0; i < g->stageCount; i++) {
+         const VkPipelineShaderStageCreateInfo& s = g->pStages[i];
+         const auto m = R.modules.find(hk(s.module));
+-        if (s.pNext || s.flags || s.pSpecializationInfo || m == R.modules.end()) return;
++        if (s.pNext || s.flags || s.pSpecializationInfo || m == R.modules.end()) return 0;
+         o.u32(s.stage); o.u64(m->second->key); o.str(s.pName);
++        if (shaders) {
++            char k[40];
++            snprintf(k, sizeof k, "%s%c%016llx", shaders->empty() ? "" : ",", s.stage == VK_SHADER_STAGE_VERTEX_BIT ? 'v' : 'f',
++                     (unsigned long long)m->second->key);
++            *shaders += k;
++        }
+         used.push_back(m->second);
+     }
+     const auto lay = R.pl.find(hk(g->layout));
+     const auto pass = R.rp.find(hk(g->renderPass));
+-    if (lay == R.pl.end() || lay->second.empty() || pass == R.rp.end() || pass->second.empty()) return;
++    if (lay == R.pl.end() || lay->second.empty() || pass == R.rp.end() || pass->second.empty()) return 0;
+     o.blob(lay->second);
+     o.blob(pass->second);
+-    if (!put_state(o, g)) return;
++    if (!put_state(o, g)) return 0;
+     const uint64_t key = fnv(o.b.data(), o.b.size());
+-    if (!R.written_pipes.insert(key).second) return;
++    R.last = key;
++    if (!R.written_pipes.insert(key).second) return key;
++    if (fresh) *fresh = true;
+     for (const auto& s : used) {
+         if (!R.written_shaders.insert(s->key).second) continue;
+         Out so;
+@@ -406,15 +419,54 @@
+     record('P', po.b);
+     if (R.f) fflush(R.f);
+     R.recorded++;
++    return key;
++}
++
++/* PS3RECOMP_PIPELINE_TRACE=<file> (diagnostic, with recording on): a line
++ * per pipeline the renderer builds -- ms since the trace began, its key in
++ * the list, how long the driver took (us), whether it was new to the list,
++ * its shaders' keys -- and the marks a port writes (rsx_vkpl_trace_mark),
++ * so a run's builds can be told apart by where in the game they happened.
++ * Builds ahead of time (rsx_vkpl_build_on) and captures are not in it. */
++std::mutex g_trace_mu;
++FILE* g_trace;
++std::chrono::steady_clock::time_point g_trace_t0;
++
++FILE* trace_locked()
++{
++    static int tried;
++    if (!tried) {
++        tried = 1;
++        const char* p = getenv("PS3RECOMP_PIPELINE_TRACE");
++        if (p && *p) g_trace = fopen(p, "w");
++        g_trace_t0 = std::chrono::steady_clock::now();
++    }
++    return g_trace;
++}
++
++double trace_ms()
++{
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_trace_t0).count();
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL rec_create_gp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* ci,
+                                             const VkAllocationCallbacks* a, VkPipeline* out)
+ {
++    const auto t0 = std::chrono::steady_clock::now();
+     const VkResult r = R.create_gp(d, c, n, ci, a, out);
++    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+     if (r == VK_SUCCESS) {
+         std::lock_guard<std::mutex> l(R.m);
+-        for (uint32_t i = 0; i < n; i++) record_pipeline_locked(&ci[i]);
++        std::lock_guard<std::mutex> tl(g_trace_mu);
++        FILE* t = Rp == &R_file ? trace_locked() : nullptr;   /* not what a capture describes */
++        for (uint32_t i = 0; i < n; i++) {
++            bool fresh = false;
++            std::string sh;
++            const uint64_t key = record_pipeline_locked(&ci[i], &fresh, t ? &sh : nullptr);
++            if (t) fprintf(t, "P %.1f %016llx %.0f %s %s %s\n", trace_ms(), (unsigned long long)key, us / n, fresh ? "new" : "seen",
++                           c ? "cache" : "nocache", sh.empty() ? "-" : sh.c_str());
++        }
++        if (t) fflush(t);
+     }
+     return r;
+ }
+@@ -453,7 +505,7 @@
+ VKAPI_ATTR VkResult VKAPI_CALL cap_create_gp(VkDevice, VkPipelineCache, uint32_t n, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* o)
+ { for (uint32_t i = 0; i < n; i++) o[i] = cap_handle<VkPipeline>(); return VK_SUCCESS; }
+ VKAPI_ATTR void VKAPI_CALL cap_destroy_module(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
+-VKAPI_ATTR void VKAPI_CALL cap_noop(void) {}   /* everything else: nothing (never drawn with) */
++VKAPI_ATTR VkResult VKAPI_CALL cap_noop(void) { return VK_SUCCESS; }   /* everything else: nothing (never drawn with) */
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cap_gdpa(VkDevice, const char* name)
+ {
+     if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)cap_create_module;
+@@ -495,6 +547,7 @@
+ }
+ 
+ extern "C" VkDevice rsx_vkpl_capture_device(void) { return R_cap.device; }
++extern "C" uint64_t rsx_vkpl_capture_last(void) { return R_cap.last; }
+ 
+ extern "C" const void* rsx_vkpl_capture_end(size_t* size, unsigned* pipelines)
+ {
+@@ -506,6 +559,12 @@
+     return g_cap_buf.data();
+ }
+ 
++extern "C" void rsx_vkpl_trace_mark(const char* text)
++{
++    std::lock_guard<std::mutex> tl(g_trace_mu);
++    if (FILE* t = trace_locked()) { fprintf(t, "M %.1f %s\n", trace_ms(), text); fflush(t); }
++}
++
+ extern "C" int rsx_vkpl_recording(void)
+ {
+     std::lock_guard<std::mutex> l(R.m);
+@@ -1065,6 +1124,9 @@
+     if (!d || !d->device || !d->get_instance_proc || !d->pipeline_cache) return -1;
+     Lists l;
+     for (int i = 0; i < n_lists; i++) if (lists[i] && sizes[i]) l.read(lists[i], sizes[i]);
++    if (d->wanted)
++        l.pipes.erase(std::remove_if(l.pipes.begin(), l.pipes.end(), [&](const Pipe& p) { return !d->wanted(d->wanted_user, p.key); }),
++                      l.pipes.end());
+     if (l.pipes.empty()) return 0;
+     Vk v;
+     v.gipa = d->get_instance_proc;
+--- a/libs/video/rsx_vk_pipeline_list.h
++++ b/libs/video/rsx_vk_pipeline_list.h
+@@ -46,6 +46,10 @@
+ /* The translator: this SPIR-V is that HLSL's (stage: RSX_SHADER_STAGE_*). */
+ void rsx_vkpl_note_hlsl(const char* hlsl, int stage, const uint32_t* spirv, uint32_t words);
+ 
++/* PS3RECOMP_PIPELINE_TRACE (diagnostic): a line in the trace, where the
++ * game is (a screen, say); nothing when there is no trace. */
++void rsx_vkpl_trace_mark(const char* text);
++
+ /* ---- capturing: describing pipelines with no GPU ------------------------ */
+ 
+ /* A stand-in device whose create calls succeed with made-up handles: a
+@@ -56,6 +60,8 @@
+  * capture) and how many pipelines are in it. */
+ PFN_vkGetInstanceProcAddr rsx_vkpl_capture_begin(void);
+ VkDevice rsx_vkpl_capture_device(void);
++/* The key of the pipeline described last (new to the list or not). */
++uint64_t rsx_vkpl_capture_last(void);
+ const void* rsx_vkpl_capture_end(size_t* size, unsigned* pipelines);
+ 
+ /* ---- building ahead of time --------------------------------------------- */
+@@ -84,6 +90,10 @@
+     PFN_vkGetInstanceProcAddr get_instance_proc;
+     VkPipelineCache pipeline_cache;
+     unsigned threads;
++    /* when set: asked for each pipeline's key before building starts; 0
++     * leaves it out (one the caller has built already) */
++    int (*wanted)(void* user, uint64_t key);
++    void* wanted_user;
+ } rsx_vkpl_device;
+ int rsx_vkpl_build_on(const rsx_vkpl_device* device, const void* const* lists, const size_t* sizes, int n_lists,
+                       rsx_vkpl_progress* progress, unsigned* built);
