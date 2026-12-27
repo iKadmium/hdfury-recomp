@@ -120,6 +120,15 @@ time, new to the list or not, shader keys) and marks a port writes
      }
      return r;
  }
+@@ -453,7 +505,7 @@
+ VKAPI_ATTR VkResult VKAPI_CALL cap_create_gp(VkDevice, VkPipelineCache, uint32_t n, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* o)
+ { for (uint32_t i = 0; i < n; i++) o[i] = cap_handle<VkPipeline>(); return VK_SUCCESS; }
+ VKAPI_ATTR void VKAPI_CALL cap_destroy_module(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
+-VKAPI_ATTR void VKAPI_CALL cap_noop(void) {}   /* everything else: nothing (never drawn with) */
++VKAPI_ATTR VkResult VKAPI_CALL cap_noop(void) { return VK_SUCCESS; }   /* everything else: nothing (never drawn with) */
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL cap_gdpa(VkDevice, const char* name)
+ {
+     if (!strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)cap_create_module;
 @@ -495,6 +547,7 @@
  }
  

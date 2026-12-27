@@ -23,7 +23,7 @@ struct ShaderCatalogueStats {
  * race (the front end, HUD, weapons, effects, ship damage...). */
 /* Changes whenever the pipelines the catalogue describes would: what was
  * built with an older one is built again (shader_job.cpp). */
-constexpr unsigned kCatalogueVersion = 2;
+constexpr unsigned kCatalogueVersion = 3;
 
 enum class CatalogueGroup { Shared, Track, Ship };
 CatalogueGroup hdfury_catalogue_group(const std::string& model);
@@ -42,6 +42,11 @@ enum class CataloguePasses { All, Race, Zone };
 bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool(const std::string&)>& want,
                              std::vector<uint8_t>* list, ShaderCatalogueStats* stats, bool live,
                              CataloguePasses passes = CataloguePasses::All, const std::function<bool()>& cancel = {});
+
+/* As a model: the draws that belong to none, of the executable's own effects
+ * (HUD, particles, sky, post chain) and of the port's own shaders. Described
+ * only live (the game's image is in memory then). */
+extern const char* const kCatalogueBuiltin;
 
 /* A model only a Zone event loads (its ships, its arenas). */
 bool hdfury_catalogue_zone_file(const std::string& name);

@@ -84,7 +84,10 @@ struct Aa {
     uint32_t out = 0;                          /* the smoothed copy (an engine target, 1920x1080) */
     VkFramebuffer fb = VK_NULL_HANDLE;
     uint32_t src = 0, w = 0, h = 0; uint64_t serial = 0;   /* what it is a copy of */
-} g_aa;
+} g_aa_live;
+/* the renderer's; the shader catalogue describes the pipeline with one of its own */
+thread_local Aa* t_aa = &g_aa_live;
+#define g_aa (*t_aa)
 
 /* What stopped it (once): the scene is then left as the game drew it. */
 bool aa_fail(const char* what)
@@ -159,12 +162,13 @@ bool aa_init(const rsx_vk_native_ctx* c)
     gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp;
     gi.pRasterizationState = &rs; gi.pMultisampleState = &ms; gi.pColorBlendState = &cb; gi.pDynamicState = &dy;
     gi.layout = g_aa.pl; gi.renderPass = g_aa.rp;
-    const VkResult r = g_vk.CreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &g_aa.pipe);
+    const VkResult r = g_vk.CreateGraphicsPipelines(g_vk.dev, g_vk.cache, 1, &gi, nullptr, &g_aa.pipe);
+    rsx_vulkan_backend_pipeline_cache_built();   /* saved with the backend's */
     g_nvk.DestroyShaderModule(g_vk.dev, vs, nullptr);
     g_nvk.DestroyShaderModule(g_vk.dev, fs, nullptr);
     if (r != VK_SUCCESS) return aa_fail("pipeline");
     g_aa.failed = false; g_aa.ready = true;
-    fprintf(stderr, "[aa] scene edge smoothing on\n");
+    if (t_aa == &g_aa_live) fprintf(stderr, "[aa] scene edge smoothing on\n");
     return true;
 }
 

@@ -38,6 +38,8 @@
 #include <vector>
 
 extern "C" int hdfury_native_catalogue_begin(int live);
+extern "C" void hdfury_native_catalogue_own(void);
+extern "C" uint8_t* vm_base;
 extern "C" int hdfury_native_catalogue_pipeline(const rsx_engine_state_translation* t, unsigned term_attr, int gpu);
 extern "C" uint64_t rsx_vkpl_capture_last(void);   /* patch 0068 */
 extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipelines);
@@ -297,7 +299,10 @@ Gtf parse_gtf(const std::vector<uint8_t>& b)
 }
 
 /* ---- passes (docs/RENDERER.md, "Pass keys") -------------------------------- */
-enum class Kind { None, Lit, ShadowToAlpha, SunOcclusion };
+/* Plain: the pass "Ambient" by itself. The trails (family StaticUncompressed)
+ * are drawn with it into the scene, everything reflected (RigidBody) into the
+ * reflection maps. */
+enum class Kind { None, Lit, ShadowToAlpha, SunOcclusion, Plain, Reflection };
 struct Pass { Kind kind = Kind::None; bool zone = false; };
 std::unordered_map<uint32_t, Pass> pass_kinds()
 {
@@ -315,6 +320,7 @@ std::unordered_map<uint32_t, Pass> pass_kinds()
             if (n.empty()) continue;
             m[crc_key(n)] = { !strcmp(a, "HalfBright") ? Kind::Lit : !strcmp(a, "ShadowToAlpha") ? Kind::ShadowToAlpha : Kind::None, *b != 0 };
         }
+    m[crc_key("Ambient")] = { Kind::Plain, false };
     m[crc_key("SunOcclusionLightmap")] = { Kind::SunOcclusion, false };
     m[crc_key("SunOcclusionVertex")] = { Kind::SunOcclusion, false };
     return m;
@@ -354,6 +360,8 @@ void put(rsx_dispatch* st, uint32_t method, uint32_t v) { st->regs[method >> 2] 
 void put_surface(rsx_dispatch* st, Kind k)
 {
     const uint32_t color = k == Kind::SunOcclusion ? 9u : 8u;
+    if (k == Kind::Reflection) put(st, 0x0208, 0x0123u);   /* R5G6B5, Z16 */
+    else
     put(st, 0x0208, color | 2u << 5 | 1u << 8 | 11u << 16 | 11u << 24);
     put(st, 0x0220, 1);
 }
@@ -450,7 +458,33 @@ void put_texture(rsx_dispatch* st, uint32_t u, const TexWords& t)
     put(st, 0x1D00 + 4 * u, 0);
 }
 
+/* ---- the executable's own effects -------------------------------------------
+ * `SHO` records in its data, a vertex or a fragment program each, laid out as
+ * the materials' (docs/RENDERER.md). Its code pairs them and sets their
+ * state: the table has the pairs' addresses and registers. */
+struct Builtin { uint32_t vertex, fragment; std::vector<std::pair<uint16_t, uint32_t>> regs; };
+#include "shader_builtin.inc"
+
+struct BuiltinPrograms { std::vector<uint8_t> vp, fp; uint32_t vp_n = 0; };
+bool builtin_programs(const Builtin& b, BuiltinPrograms* out)
+{
+    const uint8_t* E = vm_base + b.vertex, *F = vm_base + b.fragment;
+    if (memcmp(E, "SHO", 3) != 0 || memcmp(F, "SHO", 3) != 0) return false;   /* another build of the game */
+    const uint8_t* V = E + be16(E + 0x16), *H = F + be16(F + 0x16);
+    out->vp_n = be16(V);
+    const uint32_t size = be32(H);
+    if (!out->vp_n || out->vp_n > 512 || !size || size > 0x8000) return false;
+    const uint8_t* code = V + be16(V + 0x12);
+    out->vp.resize(16 * out->vp_n);
+    for (uint32_t w = 0; w < 4 * out->vp_n; w++) { const uint32_t v = be32(code + 4 * w); memcpy(&out->vp[4 * w], &v, 4); }
+    const uint8_t* f = H + be32(H + 0x10);
+    out->fp.assign(f, f + size);
+    return true;
+}
+
 }  // namespace
+
+const char* const kCatalogueBuiltin = "(built in)";
 
 CatalogueGroup hdfury_catalogue_group(const std::string& model)
 {
@@ -485,6 +519,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
     auto read = [&](const std::string& n, uint64_t max = ~0ull) { return ar.read(n, max); };
 
     const auto kinds = pass_kinds();
+    const uint32_t family_trail = crc_key("StaticUncompressed"), family_rigid = crc_key("RigidBody");
     std::unordered_map<uint32_t, uint32_t> palette;   /* name key -> palette entry */
     for (const PaletteTex& p : kPaletteTex) palette[crc_key(p.name)] = p.index;
     auto pal_kind = [](uint32_t idx) { for (const PaletteTex& p : kPaletteTex) if (p.index == idx) return p.kind; return PalKind::Colour; };
@@ -499,6 +534,21 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
     FILE* log = nullptr;
     if (const char* e = std::getenv("HDFURY_CATALOGUE_LOG"); e && *e) log = std::fopen(e, "w");
     if (hdfury_native_catalogue_begin(live ? 1 : 0) != 0) { if (log) std::fclose(log); return false; }
+    if (live && vm_base && passes != CataloguePasses::Zone && (!want || want(kCatalogueBuiltin))) {
+        hdfury_native_catalogue_own();
+        for (const Builtin& b : kBuiltins) {
+            BuiltinPrograms p;
+            if (!builtin_programs(b, &p)) { S.bad_files++; continue; }
+            rsx_dispatch_init(st.get(), nullptr);
+            for (const auto& [r, v] : kBuiltinCommon) put(st.get(), r, v);
+            for (const auto& [r, v] : b.regs) put(st.get(), r, v);
+            rsx_engine_state_translation tr{};
+            tr.vs_hlsl = vs; tr.vs_size = sizeof vs; tr.ps_hlsl = ps; tr.ps_size = sizeof ps;
+            if (rsx_engine_translate_state(st.get(), p.vp.data(), p.vp_n, p.fp.data(), (uint32_t)p.fp.size(), 1, 1, &tr) != 0) { S.untranslated++; continue; }
+            S.translated++;
+            if (hdfury_native_catalogue_pipeline(&tr, 0xFFu, 0) != 0) S.failed++;
+        }
+    }
     std::vector<std::string> models;
     for (const auto& [n, at] : files)
         if (n.size() > 9 && n.compare(n.size() - 9, 9, ".rcsmodel") == 0 && (!want || want(n))) models.push_back(n);
@@ -519,7 +569,8 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
             }
             for (const Technique& t : mit->second) {
                 const auto kit = kinds.find(t.pass);
-                const Kind k = kit == kinds.end() ? Kind::None : kit->second.kind;
+                Kind k = kit == kinds.end() ? Kind::None : kit->second.kind;
+                if (k == Kind::Plain) k = t.family == family_trail ? Kind::Lit : t.family == family_rigid ? Kind::Reflection : Kind::None;
                 if (k == Kind::None) { S.skipped++; continue; }
                 if (passes != CataloguePasses::All && kit->second.zone != (passes == CataloguePasses::Zone)) continue;
                 /* the light term's slot, if the effect has the attribute it arrives in */
@@ -544,7 +595,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                     rsx_dispatch_init(st.get(), nullptr);
                     put_surface(st.get(), k);
                     put_render_state(st.get(), k, in);
-                    put(st.get(), 0x1FEC, 1);   /* as every world draw has it */
+                    put(st.get(), 0x1FEC, k == Kind::Reflection ? 0 : 1);   /* as every draw into the scene has it */
                     put(st.get(), 0x1D60, t.fp_ctrl);
                     for (uint32_t i = 0; i < 10; i++) put(st.get(), 0x0B40 + 4 * i, (t.tc6 >> i & 1u) | (t.tc4 >> i & 1u) << 4);
                     put(st.get(), 0x1EA0, t.vp_start); put(st.get(), 0x1FF0, t.vp_in); put(st.get(), 0x1FF4, t.vp_out); put(st.get(), 0x1EF8, t.vp_1ef8);

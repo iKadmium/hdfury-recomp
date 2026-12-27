@@ -11,9 +11,10 @@
  *    first frame (hdfury_catalogue_watch); the read waits until the model's
  *    pipelines are built, so the loading screen is held a little longer
  *    instead of the race compiling them as it goes. First, always.
- *  - In the menus, the rest, a batch of models at a time: what every race
- *    shares, and with Settings' "Everything", then the ships, the tracks,
- *    and last the Zone tier. A race starting stops it mid-batch; it carries
+ *  - In the menus, the rest, a batch of models at a time, the likeliest to
+ *    be wanted first (rank_of): what every race shares; with Settings'
+ *    "Everything" the ships and the tracks; the front end; the other modes'
+ *    models; and last the Zone tier. A race starting stops it mid-batch; it carries
  *    on, from the last batch, the next time the menus are up.
  * Models share most of their pipelines (each is in seven models' lists, on
  * average), so a pipeline built once this run is not built again.
@@ -223,23 +224,29 @@ Build build(const std::set<std::string>& models, unsigned threads, unsigned base
 }
 
 /* ---- the plan for the menus ---------------------------------------------- */
+/* What is likeliest to be wanted first. */
+enum Rank { kEveryDraw, kEveryRace, kShips, kTracks, kFrontEnd, kOtherModes, kZoneTier };
+Rank rank_of(const std::string& m)
+{
+    if (m == kCatalogueBuiltin) return kEveryDraw;
+    if (is_zone_tier(m)) return kZoneTier;
+    if (m.find("zone") != std::string::npos || m.find("/detonator/") != std::string::npos) return kOtherModes;   /* Zone, Zone Battle, Detonator */
+    if (m.compare(0, 8, "data/fe/") == 0 || (m.find("/fe/") != std::string::npos)) return kFrontEnd;             /* flyers, trophies, the track previews */
+    switch (hdfury_catalogue_group(m)) {
+    case CatalogueGroup::Ship: return kShips;
+    case CatalogueGroup::Track: return kTracks;
+    default: return kEveryRace;   /* weapons, effects, HUD, billboards, ship damage */
+    }
+}
+
+/* Everything, or what every race shares and the front end; in that order. */
 std::vector<std::string> plan(const std::vector<std::string>& all, bool everything)
 {
-    std::vector<std::string> shared, ships, tracks, zones;
+    std::vector<std::string> out{ kCatalogueBuiltin };
     for (const std::string& m : all)
-        switch (hdfury_catalogue_group(m)) {
-        case CatalogueGroup::Shared: shared.push_back(m); break;
-        case CatalogueGroup::Ship: ships.push_back(m); break;
-        case CatalogueGroup::Track: (m.find("/zone_") != std::string::npos ? zones : tracks).push_back(m); break;
-        }
-    std::vector<std::string> out = shared;
-    if (everything) {
-        out.insert(out.end(), ships.begin(), ships.end());
-        out.insert(out.end(), tracks.begin(), tracks.end());
-        out.insert(out.end(), zones.begin(), zones.end());   /* the arenas' few race passes with the arenas */
-        for (const auto* g : { &shared, &ships, &tracks, &zones })
-            for (const std::string& m : *g) out.push_back(zone_tier(m));
-    }
+        if (everything || hdfury_catalogue_group(m) == CatalogueGroup::Shared) out.push_back(m);
+    if (everything) for (const std::string& m : all) out.push_back(zone_tier(m));
+    std::stable_sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) { return rank_of(a) < rank_of(b); });
     return out;
 }
 
@@ -249,12 +256,8 @@ std::vector<std::string> plan(const std::vector<std::string>& all, bool everythi
 constexpr size_t kBatch = 48;
 std::string batch_key(const std::string& m)
 {
-    const std::string t = is_zone_tier(m) ? "z" : "r";
-    switch (hdfury_catalogue_group(model_of(m))) {
-    case CatalogueGroup::Shared: return t + "shared";
-    case CatalogueGroup::Ship: return t + "ships";
-    default: return t + m.substr(0, m.rfind('/'));
-    }
+    const std::string t = std::to_string(rank_of(m));
+    return hdfury_catalogue_group(model_of(m)) == CatalogueGroup::Track ? t + m.substr(0, m.rfind('/')) : t;
 }
 
 /* ---- the worker ------------------------------------------------------------ */
@@ -349,7 +352,7 @@ void on_model(const std::string& m)
     if (rsx_vk_build_device(&dev) != 0) return;   /* no device yet (booting): nothing to build on */
     std::unique_lock<std::mutex> lk(g_mu);
     load_record_locked(dev);
-    std::vector<std::string> need{ m };
+    std::vector<std::string> need{ kCatalogueBuiltin, m };
     g_race.insert(m);
     if (hdfury_catalogue_zone_file(m) && !g_race_zone) {   /* a Zone event: what it has loaded so far, too */
         g_race_zone = true;

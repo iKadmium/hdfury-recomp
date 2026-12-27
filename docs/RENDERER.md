@@ -741,9 +741,23 @@ pipeline's models, family and pass.
   after several others (the world pass then left millions of draws to the
   engine: textures, no variant). The catalogue has the second in place of
   the first.
-- Not catalogued: about 50 pipelines a race always builds (particles, HUD,
-  post chain, shadow depth; 20-60 ms each cold, ~1.1 s). Their effects are in
-  no file; EBOOT.elf holds 139 `SHO` effects, where they are expected to be.
+- Drawn by no model, or in the pass "Ambient" by itself, and so missed at
+  first, about 50 pipelines a race: the trails (family StaticUncompressed)
+  and the reflection maps (RigidBody, into R5G6B5, no gamma), both of the
+  materials' files; and the draws of the executable's own effects.
+
+**The executable's effects.** EBOOT.elf's data holds 139 `SHO` records
+(0x5FF280, 0x74C880-0x75CB80), laid out as the materials' E and F: the word
+at +4 is 0 for a vertex program, 1 for a fragment program. The HUD, front
+end, particles, sky and post chain draw with them; the code pairs them and
+sets their state, so the pairs are tabled: `HDFURY_LATE_LOG=<file>` logs each
+with its registers, and `tools/gamefiles/builtin_table.py` makes
+`game/shader_builtin.inc` (addresses and registers only) of the logs. To add
+draws of a mode not logged yet, log it and give the tool all the logs.
+
+With these a race from cold misses 8 pipelines of 267 (0.16 s of the
+driver's time; 50 and 1.2 s before): materials drawn without culling, the
+reflection maps' blend.
 
 ## Resolution and aspect ratio (2026-12-19, in progress)
 
