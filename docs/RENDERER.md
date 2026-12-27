@@ -726,6 +726,25 @@ bits): 0x3870 for the sun occlusion passes, 0x38F8 for the rest
 (`HDFURY_PASS_DUMP=<file>`). `ZAlphaOnly` and `AmbientShadow` were not drawn
 natively in that race.
 
+**What a race draws of the catalogue (2026-12-27, laptop).** Cold caches,
+everything prepared, then a race; what the game built itself against what
+had been prepared. `PS3RECOMP_PIPELINE_TRACE=<file>` (patch 0068) logs each
+pipeline the renderer builds and the screens; `HDFURY_SHADER_JOB_DUMP=<dir>`
+keeps the job's lists; `HDFURY_CATALOGUE_LOG=<file>` gives each catalogued
+pipeline's models, family and pass.
+- The ZoneMode and ZoneTrans passes are 14,447 of the 26,687 pipelines and
+  no ordinary race drew one. They are a tier of their own: last in the
+  menus, or while a Zone event loads (it reads the Zone ship or an arena).
+- Each pipeline is in seven models' lists on average: the job builds it once.
+- The form with the light term in a CPU buffer was never drawn. The one with
+  a single vertex buffer was, by materials that have the term, in a race
+  after several others (the world pass then left millions of draws to the
+  engine: textures, no variant). The catalogue has the second in place of
+  the first.
+- Not catalogued: about 50 pipelines a race always builds (particles, HUD,
+  post chain, shadow depth; 20-60 ms each cold, ~1.1 s). Their effects are in
+  no file; EBOOT.elf holds 139 `SHO` effects, where they are expected to be.
+
 ## Resolution and aspect ratio (2026-12-19, in progress)
 
 Goal: 16:9, 16:10 and 21:9 at 720, 1080, 1440 and 2160 lines, built so
