@@ -23,15 +23,16 @@ struct ShaderCatalogueStats {
  * race (the front end, HUD, weapons, effects, ship damage...). */
 /* Changes whenever the pipelines the catalogue describes would: what was
  * built with an older one is built again (shader_job.cpp). */
-constexpr unsigned kCatalogueVersion = 3;
+constexpr unsigned kCatalogueVersion = 5;
 
 enum class CatalogueGroup { Shared, Track, Ship };
 CatalogueGroup hdfury_catalogue_group(const std::string& model);
 
-/* Which of a material's passes: those of Zone events (ZoneMode, ZoneTrans:
- * over half of all pipelines, and no other event draws them), the rest, or
- * both. */
-enum class CataloguePasses { All, Race, Zone };
+/* Which of a material's passes. Zone events have their own (ZoneMode,
+ * ZoneTrans: over half of all pipelines), and no other event draws them.
+ * They are lit simply, so of those Zone is the ones seen drawn (Ambient, no
+ * spot lights, no shadow map: about a quarter), ZoneRest the others. */
+enum class CataloguePasses { All, Race, Zone, ZoneRest };
 
 /* usrdir: the disc's PS3_GAME/USRDIR (the data00.psarc...). want: which
  * models (archive names, e.g. "data/hud/hud.rcsmodel"; empty: all). *list:

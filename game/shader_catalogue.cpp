@@ -303,7 +303,7 @@ Gtf parse_gtf(const std::vector<uint8_t>& b)
  * are drawn with it into the scene, everything reflected (RigidBody) into the
  * reflection maps. */
 enum class Kind { None, Lit, ShadowToAlpha, SunOcclusion, Plain, Reflection };
-struct Pass { Kind kind = Kind::None; bool zone = false; };
+struct Pass { Kind kind = Kind::None; CataloguePasses tier = CataloguePasses::Race; };
 std::unordered_map<uint32_t, Pass> pass_kinds()
 {
     std::unordered_map<uint32_t, Pass> m;
@@ -314,15 +314,17 @@ std::unordered_map<uint32_t, Pass> pass_kinds()
     const char* M[] = { "", "ShadowMap" };
     const char* SP[] = { "", "Spot0", "Spot1", "Spot2", "Spot3" };
     const char* SV[] = { "", "SVC0", "SVC1" };
-    for (const char* a : A) for (const char* b : B) for (const char* c : C) for (const char* s : S)
+    for (const char* a : A) for (const char* b : B) for (const char* cc : C) for (const char* s : S)
         for (const char* mm : M) for (const char* sp : SP) for (const char* sv : SV) {
-            const std::string n = std::string(a) + b + c + s + mm + sp + sv;
+            const std::string n = std::string(a) + b + cc + s + mm + sp + sv;
             if (n.empty()) continue;
-            m[crc_key(n)] = { !strcmp(a, "HalfBright") ? Kind::Lit : !strcmp(a, "ShadowToAlpha") ? Kind::ShadowToAlpha : Kind::None, *b != 0 };
+            m[crc_key(n)] = { !strcmp(a, "HalfBright") ? Kind::Lit : !strcmp(a, "ShadowToAlpha") ? Kind::ShadowToAlpha : Kind::None,
+                                 !*b ? CataloguePasses::Race
+                                 : !strcmp(cc, "Ambient") && !*mm && !strcmp(sp, "Spot0") ? CataloguePasses::Zone : CataloguePasses::ZoneRest };
         }
-    m[crc_key("Ambient")] = { Kind::Plain, false };
-    m[crc_key("SunOcclusionLightmap")] = { Kind::SunOcclusion, false };
-    m[crc_key("SunOcclusionVertex")] = { Kind::SunOcclusion, false };
+    m[crc_key("Ambient")] = { Kind::Plain, CataloguePasses::Race };
+    m[crc_key("SunOcclusionLightmap")] = { Kind::SunOcclusion, CataloguePasses::Race };
+    m[crc_key("SunOcclusionVertex")] = { Kind::SunOcclusion, CataloguePasses::Race };
     return m;
 }
 
@@ -332,8 +334,11 @@ std::unordered_map<uint32_t, Pass> pass_kinds()
 /* What the game binds there, as races bind them (HDFURY_PASS_TARGETS):
  * Depth the Z24S8 shadow-map layout; OneChannel a one-channel target, no
  * gamma; Paraboloid one of the reflection maps (three layouts); Colour an
- * A8R8G8B8 target, gamma-decoded (also the guess for entries not seen yet). */
-enum class PalKind { Depth, OneChannel, Paraboloid, Colour };
+ * A8R8G8B8 target, gamma-decoded; Linear a colour that is not: the Zone
+ * events' (DXT5), the refraction's copy of the scene (R5G6B5). Not seen
+ * bound yet, so guesses: screenSpaceReflectionTex, the zoneAnisoPalettes,
+ * ambientShadowTex. */
+enum class PalKind { Depth, OneChannel, Paraboloid, Colour, Linear };
 struct PaletteTex { const char* name; uint32_t index; PalKind kind; };
 const PaletteTex kPaletteTex[] = {
     { "paraboloidReflectionTex", 0x08, PalKind::Paraboloid }, { "paraboloidIblTex", 0x09, PalKind::Paraboloid },
@@ -342,11 +347,11 @@ const PaletteTex kPaletteTex[] = {
     { "textureSpot1Tex", 0x1E, PalKind::Depth }, { "textureSpot1ShadowTex", 0x1F, PalKind::OneChannel },
     { "textureSpot2Tex", 0x24, PalKind::Depth }, { "textureSpot2ShadowTex", 0x25, PalKind::OneChannel },
     { "shadowMapTex", 0x29, PalKind::Depth },
-    { "screenSpaceRefractionTex", 0x32, PalKind::Colour }, { "screenSpaceReflectionTex", 0x33, PalKind::Colour },
-    { "zoneTexInner", 0x3C, PalKind::Colour }, { "zoneTexOuter", 0x3D, PalKind::Colour },
-    { "zoneTexInnerNearest", 0x3E, PalKind::Colour }, { "zoneTexOuterNearest", 0x3F, PalKind::Colour },
+    { "screenSpaceRefractionTex", 0x32, PalKind::Linear }, { "screenSpaceReflectionTex", 0x33, PalKind::Linear },
+    { "zoneTexInner", 0x3C, PalKind::Linear }, { "zoneTexOuter", 0x3D, PalKind::Linear },
+    { "zoneTexInnerNearest", 0x3E, PalKind::Linear }, { "zoneTexOuterNearest", 0x3F, PalKind::Linear },
     { "zoneTexVis", 0x40, PalKind::Colour },
-    { "zoneAnisoPalette", 0x41, PalKind::Colour }, { "zoneAnisoPaletteOuter", 0x42, PalKind::Colour },
+    { "zoneAnisoPalette", 0x41, PalKind::Linear }, { "zoneAnisoPaletteOuter", 0x42, PalKind::Linear },
     { "ambientShadowTex", 0x4B, PalKind::Depth },
 };
 
@@ -424,6 +429,7 @@ struct TexWords { uint32_t w[8]; uint32_t c3; };
 const TexWords kPalDepth = { { 0x00100000u, 0x0001B229u, 0x60030303u, 0x80078000u, 0x0000A900u, 0x02022000u, 512u << 16 | 512u, 0 }, 0x00100400u };
 const TexWords kPalOneChannel = { { 0x00100000u, 0x0001A129u, 0x60030303u, 0x80078000u, 0x0000A9FFu, 0x02022000u, 512u << 16 | 512u, 0 }, 0x00100200u };
 const TexWords kPalColour = { { 0x00100000u, 0x00018529u, 0x60730303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
+const TexWords kPalLinear = { { 0x00100000u, 0x00018529u, 0x60030303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
 const TexWords kPalParaboloid[3] = {
     kPalColour,
     { { 0x00100000u, 0x000A8629u, 0x60710101u, 0x80078000u, 0x0000AAE4u, 0x02063E80u, 512u << 16 | 256u, 0 }, 0x00100000u },
@@ -534,7 +540,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
     FILE* log = nullptr;
     if (const char* e = std::getenv("HDFURY_CATALOGUE_LOG"); e && *e) log = std::fopen(e, "w");
     if (hdfury_native_catalogue_begin(live ? 1 : 0) != 0) { if (log) std::fclose(log); return false; }
-    if (live && vm_base && passes != CataloguePasses::Zone && (!want || want(kCatalogueBuiltin))) {
+    if (live && vm_base && (passes == CataloguePasses::All || passes == CataloguePasses::Race) && (!want || want(kCatalogueBuiltin))) {
         hdfury_native_catalogue_own();
         for (const Builtin& b : kBuiltins) {
             BuiltinPrograms p;
@@ -572,7 +578,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                 Kind k = kit == kinds.end() ? Kind::None : kit->second.kind;
                 if (k == Kind::Plain) k = t.family == family_trail ? Kind::Lit : t.family == family_rigid ? Kind::Reflection : Kind::None;
                 if (k == Kind::None) { S.skipped++; continue; }
-                if (passes != CataloguePasses::All && kit->second.zone != (passes == CataloguePasses::Zone)) continue;
+                if (passes != CataloguePasses::All && kit->second.tier != passes) continue;
                 /* the light term's slot, if the effect has the attribute it arrives in */
                 uint32_t term = 0xFFu;
                 for (const auto& [attr, slot] : t.inputs) if (attr == kTermAttr && slot < 16) term = slot;
@@ -611,6 +617,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                             case PalKind::Depth: tw = kPalDepth; break;
                             case PalKind::OneChannel: tw = kPalOneChannel; break;
                             case PalKind::Paraboloid: tw = kPalParaboloid[pv]; break;
+                            case PalKind::Linear: tw = kPalLinear; break;
                             default: tw = kPalColour; break;
                             }
                         } else {
