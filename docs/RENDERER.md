@@ -590,19 +590,30 @@ walker rebuilds for the same draw, before any draw relies on it.
 
 ## Known issues (to chase)
 
-- **The ship's shadow is in the ship's colours** (reported on the Odin,
-  2026-12-13; Steam screenshots kept outside the repo). The shadow sits where
-  the light puts it, but instead of a dark shape it is the craft's livery and
-  lighting, flattened: teal in the blue tunnel sections, yellow elsewhere.
-  Stable, not flickering; the colour changes with the track section, as the
-  light probes do. Suspect: the 512x512 colour target the game draws each
-  race frame (2 draws, see "Zone mode") is the ship seen from the light, meant
-  to be drawn with a flat shadow material; drawn natively with the ship's own
-  material it would project the livery. To check: dump that target in a race
-  (a dark silhouette expected), and run the track with `HDFURY_NATIVE=0` and
-  with the light-probe switches (`HDFURY_PROBES_GPU=0`,
-  `HDFURY_LIGHT_PROBES=0`). The start straight the drive scripts reach does
-  not show it; it needs the reported track.
+- **The world is darker than in RPCS3** (seen 2026-12-28, Talon's Junction,
+  the same race driven the same way): mean brightness of the lower half of
+  the screen about 90 here, 150 there, whose whites are blown out on the glass
+  track. With both renderers here, so not the native one's. Not known which is
+  right; a console capture would tell.
+
+Fixed 2026-12-28, both in the native renderer's meshes (issue #76, "shadows are
+glitchy"; the first also reported on the Odin on 2026-12-13):
+
+- **Ship shadows in the wrong colour, without the track's pattern.** A ship's
+  shadow is the track drawn again without the sun, where the shadow map says.
+  That technique has its texture coordinates one attribute slot down from the
+  lit one, and a mesh was found by address and the slots used only, so it drew
+  the lit pass's mesh. A mesh's key now has what each slot holds
+  (`slot_contents`).
+- **A pad a ship passed over went black, but in the ship's shadow.** An effect
+  turns off the vertex inputs it does not use, and the Edge builder then sets
+  the formats of the mesh's own. With the state given to the walker late
+  (HDFURY_RESOLVE_LAZY) the first came after the second, and a mesh first
+  fetched then had (0, 0, 0, 1) for its lightmap coordinates, for the whole
+  session. The turning off is now given at the draw's marker (`formats_now`).
+
+`HDFURY_NATIVE=worldcmp` found neither: it keeps the walker up to date and
+compares one draw at a time.
 
 ## The game's files: materials, models, textures (2026-12-18)
 
