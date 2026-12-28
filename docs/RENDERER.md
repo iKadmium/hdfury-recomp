@@ -590,11 +590,11 @@ walker rebuilds for the same draw, before any draw relies on it.
 
 ## Known issues (to chase)
 
-- **The world is darker than in RPCS3** (seen 2026-12-28, Talon's Junction,
-  the same race driven the same way): mean brightness of the lower half of
-  the screen about 90 here, 150 there, whose whites are blown out on the glass
-  track. With both renderers here, so not the native one's. Not known which is
-  right; a console capture would tell.
+**Comparing with RPCS3** needs its "Write Color Buffers" on
+(`Video: Write Color Buffers: true`): without it the world is far too bright,
+the glass track blown out to white. The same race (Talon's Junction), mean
+brightness of the lower half of the screen: 150 with it off, 85 with it on,
+about 90 here. Clips of the console show the glass dark too.
 
 Fixed 2026-12-28, both in the native renderer's meshes (issue #76, "shadows are
 glitchy"; the first also reported on the Odin on 2026-12-13):
