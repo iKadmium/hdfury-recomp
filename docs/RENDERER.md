@@ -291,10 +291,10 @@ to 1920 and draws the HUD at full size. Fixed to get there:
 - The exposure average is 240x135, over the 20,000-pixel limit for targets
   written back to memory: exposure went to its maximum. Now 40,000.
 
-The width: the game narrows the scene when a flip does not finish within
-0.38 ms of the vblank (or the frame runs long). Ours land ~0.7 ms after, so
-it sits at 1300 whatever the load. dynres.cpp holds it at 1900-1920;
-`HDFURY_DYNRES=1` gives the game its own answer back.
+The width: the game has a dynamic resolution of its own, 32 steps from 1920
+to 1300: a step narrower when a flip does not finish within 0.38 ms of the
+vblank (ours land ~0.7 ms after) or the GPU took over 16.1 ms, a step wider
+under 15.6. It is off: the scene is always 1920 wide (scene_width.cpp).
 
 Edges (scene_aa.inc, patch 0045): the game does not antialias at 1080p. When
 a draw into the display buffer reads the scene, it gets a copy with the edges
@@ -779,10 +779,32 @@ all that the laptop's play so far drew of the old catalogue. From cold, on the
 laptop: straight into a race, about 45 s of loading before, 10-15 s now,
 9 pipelines of 270 missed either way; "Everything" 17 min before, 4 now.
 
-Still missed: a few draws of mirrored meshes (front faces culled); and now
-and then a pipeline whose vertex program is in no file and looks like parts of
-two, each drawn once: probably a program read while it is replaced. Not
-looked into.
+Still missed: a few draws of mirrored meshes (front faces culled).
+
+**A long session (2026-12-28).** After several races the world pass left
+millions of draws to the engine. The backend has 2,048 objects (targets,
+textures, views); when none was left no texture could be made, and one that
+failed once was never tried again. Three things, each on its own:
+- the game's changes of width: each made a new colour copy of the depth
+  target, and the old one was refused its release (patch 0072): 8 MB at
+  1080p, some 200 in the first minutes;
+- the native renderer kept every track's meshes, textures and material
+  pipelines. It lets go of them when the game begins to read another track
+  (`new_track`, native_render.cpp);
+- a failed texture is now tried again, and when the table is full those not
+  used lately go first.
+27 minutes of demo races, ten track changes: no draw declined, targets flat
+at 60, 750 to 6,300 meshes held (13,000 after nine minutes before).
+
+Two faults found with it. A material's pipeline was found by address, vertex
+program and state: two techniques can share all three, so the technique is
+in the key now. And the shader job and the game translated programs at once
+through the decompilers' static buffers, with only the job taking the lock:
+now and then a draw got a shader mixed from two, for the session (patch 0070).
+
+`HDFURY_STALE_CHECK=1` checks resident meshes, pipelines and vertex programs
+against the game's memory while it runs; the native renderer's 5 s report has
+the backend's objects by kind (patch 0071).
 
 **The executable's effects.** EBOOT.elf's data holds 139 `SHO` records
 (0x5FF280, 0x74C880-0x75CB80), laid out as the materials' E and F: the word
@@ -908,17 +930,15 @@ look side by side with 16:9.
 4. **16:10, optional:** "Vert+" (keep the horizontal field of view, show
    more above and below) needs the game's vertical field of view, not found
    yet.
-5. **Width drift:** at higher render sizes the game's own horizontal
-   dynamic resolution narrows the scene (1900 down to 1700 at 1440p on the
-   laptop); `dynres.cpp`'s hold does not keep up with slower frames. Worth
-   pinning harder, or replacing.
+5. **Width drift:** done. The game's own horizontal dynamic resolution is
+   off (scene_width.cpp), so nothing but ours changes the scene's size.
 6. **Dynamic resolution scaling, later:** allocate targets at the maximum
    scale, draw at the current one (viewport and scissor as now). Passes that
    sample an earlier target then scale their coordinates by current/maximum
    and clamp at the drawn edge, which goes in the same shader patching as
    WPOS. A GPU-time controller and an upscaler (bilinear, then a sharper
-   one) present the drawn rectangle. Our scaling would replace the game's
-   horizontal-only dynamic resolution.
+   one) present the drawn rectangle. Wanted (2026-12-28): Qualcomm's upscaler
+   on Android, the usual choice of them on the PC targets.
 
 Also seen: the laptop's frame rate varies between runs of the same build
 (58-60 FPS in one race, 30-44 in the next). Moonlight, closed mid-session,

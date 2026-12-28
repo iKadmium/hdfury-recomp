@@ -60,6 +60,8 @@ bool hdfury_catalogue_zone_file(const std::string& name);
  * before the read returns (it may hold the game there). _loaded_models: those first read since the last call. */
 bool hdfury_catalogue_watch(const std::string& usrdir, std::function<void(const std::string&)> hook = {});
 std::vector<std::string> hdfury_catalogue_loaded_models();
+/* While watching: how many times the game has begun to read a track's model. */
+extern "C" unsigned hdfury_tracks_read(void);
 
 /* Every model in the archives (sorted). */
 std::vector<std::string> hdfury_catalogue_models(const std::string& usrdir);

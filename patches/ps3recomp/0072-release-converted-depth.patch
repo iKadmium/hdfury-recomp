@@ -1,0 +1,18 @@
+A depth target converted to colour (depth_as_color) is released as the texture
+the engine takes it for. It was refused as a colour target, so each one
+leaked, its view too: one for every change of a title's dynamic resolution
+(8 MB at 1080p), until the object table was full.
+
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -3087,7 +3087,9 @@
+     if (!handle || handle >= VK_ENG_MAX_OBJ) return 1;
+     const vk_eng_obj* o = &s_eobj[handle];
+     if (o->kind == VK_ENG_FREE) return 1;
+-    const int color = o->kind == VK_ENG_COLOR && !o->snapshot, depth = o->kind == VK_ENG_DEPTH;
++    /* a depth target converted to colour (vk_eng_depth_as_color) is a texture
++     * to the engine, and released as one (local patch) */
++    const int color = o->kind == VK_ENG_COLOR && !o->snapshot && !o->depth_conv, depth = o->kind == VK_ENG_DEPTH;
+     const int ok = want_color ? color : want_depth ? depth : (!color && !depth);
+     if (!ok) {
+         static u32 logs;

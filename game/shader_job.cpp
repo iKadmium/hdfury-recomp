@@ -374,7 +374,10 @@ void on_model(const std::string& m)
 
 void hdfury_shader_job_start(const std::string& usrdir, std::function<void(unsigned, unsigned, bool)> progress)
 {
-    if (const char* e = std::getenv("HDFURY_SHADER_JOB"); e && *e == '0') return;
+    if (const char* e = std::getenv("HDFURY_SHADER_JOB"); e && *e == '0') {
+        hdfury_catalogue_watch(usrdir);   /* still: the renderer lets go of a track when another loads */
+        return;
+    }
     g_usrdir = usrdir;
     g_progress = std::move(progress);
     if (!hdfury_catalogue_watch(usrdir, on_model)) return;

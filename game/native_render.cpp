@@ -580,6 +580,7 @@ struct NVk {
     bool ready = false;
     PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
     PFN_vkDestroyShaderModule DestroyShaderModule;
+    PFN_vkDestroyPipeline DestroyPipeline;
     PFN_vkCreateDescriptorPool CreateDescriptorPool;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
     PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
@@ -607,6 +608,7 @@ bool nvk_init(const rsx_vk_native_ctx* c)
     auto gdpa = (PFN_vkGetDeviceProcAddr)c->get_instance_proc(c->instance, "vkGetDeviceProcAddr");
     g_nvk.CreateDescriptorSetLayout = (PFN_vkCreateDescriptorSetLayout)gdpa(c->device, "vkCreateDescriptorSetLayout");
     g_nvk.DestroyShaderModule = (PFN_vkDestroyShaderModule)gdpa(c->device, "vkDestroyShaderModule");
+    g_nvk.DestroyPipeline = (PFN_vkDestroyPipeline)gdpa(c->device, "vkDestroyPipeline");
     if (!g_nvk.CreateDescriptorSetLayout || !g_nvk.DestroyShaderModule) return false;
 #define NLOAD(n) g_nvk.n = (PFN_vk##n)gdpa(c->device, "vk" #n); if (!g_nvk.n) return false;
     NLOAD(CreateDescriptorPool) NLOAD(AllocateDescriptorSets) NLOAD(UpdateDescriptorSets) NLOAD(CmdBindDescriptorSets)
@@ -900,7 +902,42 @@ uint64_t vp_hash(const rsx_dispatch* w)
     return h;
 }
 
-struct Variant { uint64_t vp, rs; NPipe np; uint32_t tex_used; rsx_vertex_layout_plan layout; uint32_t term; };
+bool stale_check_on() { static const bool on = [] { const char* e = getenv("HDFURY_STALE_CHECK"); return e && *e == '1'; }(); return on; }
+/* The fragment program bound now, by structure (its constants are patched per draw). */
+extern "C" uint32_t rsx_fp_program_size(const uint8_t* ucode, uint32_t max_bytes);
+extern "C" uint64_t rsx_fp_structure_key(const uint8_t* ucode, uint32_t max_bytes, uint64_t seed);
+uint64_t active_fp()
+{
+    const uint32_t pr = rsx_dsp_reg(st(), 0x08E4), ea = cellGcmResolveLocated((pr & 3u) == 1u, pr & ~3u);
+    if (!ea || ea >= 0xF0000000u) return 0;
+    const uint32_t n = rsx_fp_program_size(vm_base + ea, 0x8000);
+    return n ? rsx_fp_structure_key(vm_base + ea, n, 0) : 0;
+}
+unsigned long long g_fp_checks, g_fp_stale, g_vp_torn, g_vp_known;
+/* HDFURY_STALE_CHECK: the vertex program about to be translated, against the
+ * one its material's technique has. */
+extern "C" uint32_t hdfury_resolve_technique(uint32_t id);
+void vp_check(uint32_t res)
+{
+    const uint32_t T = hdfury_resolve_technique(res);
+    if (!T) return;
+    const uint32_t E = rd32(T + 0x10), V = E + rd16(E + 0x16), n = rd16(V), code = V + rd16(V + 0x12);
+    if (rd32(E) >> 8 != 0x53484Fu || !n || n > 512) return;
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    const uint32_t start = rsx_dsp_vp_start(w);
+    uint32_t bad = 0, first = 0;
+    for (uint32_t i = 0; i < n && start + i < RSX_DSP_VP_INSTR; i++)
+        for (uint32_t k = 0; k < 4; k++)
+            if (w->vp[4 * (start + i) + k] != rd32(code + 16 * i + 4 * k)) { if (!bad++) first = i; break; }
+    g_vp_known++;
+    if (!bad) return;
+    g_vp_torn++;
+    static int logs;
+    if (logs++ < 40) fprintf(stderr, "[stale] vertex program: technique %08X's has %u instructions at %u, %u differ (first %u); the state's start %u\n",
+                             T, n, rd16(V + 2), bad, first, start);
+}
+
+struct Variant { uint64_t vp, rs; NPipe np; uint32_t tex_used; rsx_vertex_layout_plan layout; uint32_t term, tech; uint64_t fp; mutable unsigned checked; };
 struct WMesh;
 const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout);
 void resolve_textures(uint32_t tex_used);
@@ -1009,9 +1046,22 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
     /* the term in the shader: world draws whose job brought its inputs */
     const bool gpu = (g_mode == 5 || g_mode == 6) && gpu_term_on() && r.lit && r.term_slot < 16;
     const uint32_t tkey = r.term_slot | (gpu ? 0x100u : 0u);
+    /* its technique: two may share a vertex program and state */
+    const uint32_t tech = hdfury_resolve_technique(r.res);
     for (const Variant& v : m.variants)
-        if (v.vp == vp && v.rs == rs && v.term == tkey) {
+        if (v.vp == vp && v.rs == rs && v.term == tkey && v.tech == tech) {
             g_var_hits++;
+            if (stale_check_on()) {
+                const unsigned fr = cellGcm_flip_request_count();
+                if (fr - v.checked > 300) {
+                    v.checked = fr; g_fp_checks++;
+                    if (active_fp() != v.fp) {
+                        g_fp_stale++;
+                        static int logs;
+                        if (logs++ < 20) fprintf(stderr, "[stale] material %08X:%u: another fragment program than its pipeline's\n", r.mat_table, r.mat_index);
+                    }
+                }
+            }
             if (count) { resolve_textures(v.tex_used); world_mesh(r, v.layout); }
             return v.np.pipe ? &v : nullptr;
         }
@@ -1028,7 +1078,8 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
       if (tr != 0) { g_mat_fail_tr++; return nullptr; } }
     g_mat_engine_keys[t.key]++;
     pass_targets_dump(r, sf, t, gpu);
-    Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey };
+    Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey, tech, stale_check_on() ? active_fp() : 0, 0 };
+    if (stale_check_on()) vp_check(r.res);
     if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
     if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
     m.variants.push_back(v);
@@ -1076,6 +1127,20 @@ uint64_t range_hash(uint32_t ea, uint32_t len)
     return h;
 }
 unsigned long long g_ntex_refresh, g_ntex_unwatched, g_ntex_rehash;
+/* Those not used for this many frames, let go of; how many. */
+unsigned drop_textures(unsigned frame, unsigned idle)
+{
+    unsigned n = 0;
+    for (auto it = g_ntex.begin(); it != g_ntex.end();) {
+        NTex& x = it->second;
+        if (!x.ok || frame - x.checked < idle) { ++it; continue; }
+        rsx_draw_engine_texture_drop(x.handle);
+        g_ntex_bytes -= x.len;
+        it = g_ntex.erase(it);
+        n++;
+    }
+    return n;
+}
 long long native_texture(const rsx_dsp_texture& t)
 {
     const uint32_t base = t.format & 0x9Fu;   /* LN/UN modifier bits off */
@@ -1088,7 +1153,11 @@ long long native_texture(const rsx_dsp_texture& t)
     auto it = g_ntex.find(k);
     if (it != g_ntex.end()) {
         NTex& n = it->second;
-        if (!n.ok) return 0;
+        if (!n.ok) {   /* could not be made: tried again now and then */
+            if (frame - n.checked < 120) return 0;
+            g_ntex.erase(it);
+            return native_texture(t);
+        }
         if (n.checked != frame) {   /* once a frame: written since? */
             n.checked = frame;
             if (!(n.epoch && vm_clean_since(n.ea, n.len, n.epoch))) {
@@ -1118,6 +1187,9 @@ long long native_texture(const rsx_dsp_texture& t)
     n.checked = frame;
     n.handle = rsx_draw_engine_texture_upload(t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
                                               (int)t.cubemap, t.remap & 0xFFFFu, depth, 0);
+    if (!n.handle && drop_textures(frame, 600))   /* the backend's table is full: the ones not used lately go */
+        n.handle = rsx_draw_engine_texture_upload(t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
+                                                  (int)t.cubemap, t.remap & 0xFFFFu, depth, 0);
     if (!n.handle) { g_ntex_fail++; return 0; }
     g_ntex_bytes += n.len;
     n.ok = true;
@@ -1160,8 +1232,19 @@ struct WMesh {
     /* the light term's inputs: Edge's records decoded (position, normal: float4 each), their box */
     VkBuffer eb = VK_NULL_HANDLE; uint64_t eo = 0; uint32_t edge_ea = 0; bool edge_ok = false, edge_tried = false;
     float lo[3], hi[3];
+    uint64_t src = 0; unsigned checked = 0;   /* HDFURY_STALE_CHECK */
 };
 std::unordered_map<uint64_t, WMesh> g_wmeshes;
+/* HDFURY_STALE_CHECK=1 (diagnostic): a resident mesh against the memory it was
+ * made from, every 5 s it is drawn: is it still that mesh? */
+unsigned long long g_mesh_checks, g_mesh_stale;
+uint64_t mesh_src(const Record& r)
+{
+    uint32_t maxi = 0;
+    for (uint32_t i = 0; i < r.nidx; i++) maxi = std::max<uint32_t>(maxi, rd16(r.idx_ea + 2 * i));
+    const uint32_t stride = r.pos_fmt >> 8 & 0xFFu;
+    return range_hash(r.idx_ea, r.nidx * 2) * 31u ^ range_hash(r.pos_ea, (maxi + 1) * (stride ? stride : 12));
+}
 unsigned long long g_wmesh_bytes, g_wmesh_fail;
 
 const uint8_t* fetch_ptr(void*, uint32_t location, uint32_t offset, uint32_t min_bytes)
@@ -1173,8 +1256,10 @@ const uint8_t* fetch_ptr(void*, uint32_t location, uint32_t offset, uint32_t min
 
 /* Resident mesh memory: 64 MB host-visible chunks, bump-allocated (meshes
  * stay for the session), so a mesh costs no allocation of its own. */
-struct Chunk { VkBuffer buf = VK_NULL_HANDLE; uint8_t* p = nullptr; uint64_t used = 0; };
+struct Chunk { VkBuffer buf = VK_NULL_HANDLE; uint8_t* p = nullptr; uint64_t used = 0; unsigned due = 0; };
 std::vector<Chunk> g_chunks;
+size_t g_chunk = 0;                 /* the one being filled */
+std::vector<Chunk> g_old_chunks;    /* let go of; used again from flip `due` on, no batch in flight reading them */
 constexpr uint64_t kChunk = 64ull << 20;
 bool arena_alloc(uint64_t n, VkBuffer* buf, uint64_t* off, uint8_t** p)
 {
@@ -1182,8 +1267,14 @@ bool arena_alloc(uint64_t n, VkBuffer* buf, uint64_t* off, uint8_t** p)
     if (n > kChunk) return false;
     /* a race needs ~3 chunks: made together at first use (the start of the
      * race), not one by one as the track comes into view */
-    static size_t cur = 0;
+    size_t& cur = g_chunk;
     auto grow = [] {
+        for (size_t i = 0; i < g_old_chunks.size(); i++) {
+            if ((int)(cellGcm_flip_request_count() - g_old_chunks[i].due) < 0) continue;
+            g_chunks.push_back({ g_old_chunks[i].buf, g_old_chunks[i].p, 0, 0 });
+            g_old_chunks.erase(g_old_chunks.begin() + (long)i);
+            return true;
+        }
         Chunk c; VkDeviceMemory mem; void* q = nullptr;
         if (rsx_vk_native_host_buffer(kChunk, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &c.buf, &mem, &q))
             return false;
@@ -1207,7 +1298,21 @@ const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
 {
     const uint64_t key = ((uint64_t)r.pos_ea << 32 | r.idx_ea) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)layout.mask << 8 | layout.count);
     auto it = g_wmeshes.find(key);
-    if (it != g_wmeshes.end()) return it->second.ok ? &it->second : nullptr;
+    if (it != g_wmeshes.end()) {
+        WMesh& m = it->second;
+        if (stale_check_on() && m.ok) {
+            const unsigned fr = cellGcm_flip_request_count();
+            if (fr - m.checked > 300) {
+                m.checked = fr; g_mesh_checks++;
+                if (m.nidx != r.nidx || m.src != mesh_src(r)) {
+                    g_mesh_stale++;
+                    static int logs;
+                    if (logs++ < 20) fprintf(stderr, "[meshes] stale: %08X/%08X, %u indices, now %u\n", r.pos_ea, r.idx_ea, m.nidx, r.nidx);
+                }
+            }
+        }
+        return m.ok ? &m : nullptr;
+    }
     struct T { uint64_t t = now_ns(); ~T() { const uint64_t d = now_ns() - t; g_mk_mesh_ns += d; g_c_mesh.add(d); } } timer;
     WMesh& m = g_wmeshes[key];
     if (!r.nidx || !layout.count || !layout.stride) { g_wmesh_fail++; return nullptr; }
@@ -1238,6 +1343,7 @@ const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
     uint16_t* ix = (uint16_t*)p;
     for (uint32_t i = 0; i < r.nidx; i++) ix[i] = rd16(r.idx_ea + 2 * i);
     m.nidx = r.nidx; m.nv = nv; m.ok = true;
+    if (stale_check_on()) m.src = mesh_src(r);
     g_wmesh_bytes += (unsigned long long)nv * layout.stride + r.nidx * 2;
     return &m;
 }
@@ -1486,11 +1592,11 @@ void age_sets()
 
 /* Freed once no batch in flight can use them: the backend frees the image
  * itself only then too (vk_grave), and has a few batches in flight at most. */
-struct Dead { VkDescriptorSet set; VkDescriptorPool pool; VkFramebuffer fb; unsigned due; };
+struct Dead { VkDescriptorSet set; VkDescriptorPool pool; VkFramebuffer fb; unsigned due; VkPipeline pipe; };
 std::vector<Dead> g_dead;
 void bury(VkDescriptorSet set, VkDescriptorPool pool, VkFramebuffer fb)
 {
-    g_dead.push_back({ set, pool, fb, cellGcm_flip_request_count() + 8 });
+    g_dead.push_back({ set, pool, fb, cellGcm_flip_request_count() + 8, VK_NULL_HANDLE });
 }
 void reap()
 {
@@ -1501,6 +1607,7 @@ void reap()
         if ((int)(flip - x.due) < 0) { i++; continue; }
         if (x.set) g_nvk.FreeDescriptorSets(g_vk.dev, x.pool, 1, &x.set);
         if (x.fb) g_nvk.DestroyFramebuffer(g_vk.dev, x.fb, nullptr);
+        if (x.pipe) g_nvk.DestroyPipeline(g_vk.dev, x.pipe, nullptr);
         x = g_dead.back();
         g_dead.pop_back();
     }
@@ -1546,6 +1653,40 @@ void sync_views()
     g_gen_seen = gen;
     g_gen_changes++;
     reap();
+}
+
+/* When the game begins to load another track: what was kept for the last one
+ * (its meshes, textures and materials' pipelines, all by guest address) is
+ * let go of. Else a session only gathers them, and after a few tracks the
+ * backend's table of objects is full: no texture can be made, and the draws
+ * that need one are left to the engine for good. What both tracks use is made
+ * again, during the load, as for a session's first race. Between frames'
+ * draws only: a frame's texture table (world_draw) names what this drops. */
+extern "C" unsigned hdfury_tracks_read(void);
+unsigned g_track_drops;
+void new_track()
+{
+    static unsigned seen = 0, last_frame = ~0u;
+    const unsigned frame = cellGcm_flip_request_count();
+    if (frame == last_frame) return;
+    last_frame = frame;
+    const unsigned now = hdfury_tracks_read();
+    if (now == seen || !g_nvk.ready) return;
+    seen = now;
+    native_close();
+    const size_t meshes = g_wmeshes.size() + g_meshes.size(), mats = g_mats.size();
+    const unsigned textures = drop_textures(frame, 0);
+    g_wmeshes.clear(); g_meshes.clear();
+    g_wmesh_bytes = g_mesh_bytes = 0;
+    for (Chunk& c : g_chunks) { c.due = frame + 8; g_old_chunks.push_back(c); }
+    g_chunks.clear();
+    g_chunk = 0;
+    for (auto& [id, m] : g_mats)
+        for (const Variant& v : m.variants)
+            if (v.np.pipe) g_dead.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, frame + 8, v.np.pipe });
+    g_mats.clear();
+    g_track_drops++;
+    fprintf(stderr, "[native] a new track: %zu meshes, %u textures, %zu materials let go of\n", meshes, textures, mats);
 }
 
 /* The set for these views and samplers (dynamic constant buffers). */
@@ -2641,6 +2782,7 @@ int native_draw_inner(const rsx_engine_native_draw* d);
  * has the engine decode the draw again (patch 0048). */
 int native_draw(const rsx_engine_native_draw* d)
 {
+    new_track();
     const int r = native_draw_inner(d);
     if (r == 0 && hdfury_rcs_behind()) { hdfury_rcs_sync(); return -1; }
     return r;
@@ -2695,6 +2837,11 @@ int native_draw_inner(const rsx_engine_native_draw* d)
                     g_wd_term_cpu, g_wd_term_slow, g_edge_built, g_edge_fail, g_edge_moved);
             fprintf(stderr, "[native] %llu other draws native, %zu pipelines; left to the engine: no pipeline %llu, other %llu\n",
                     g_late_draws, g_lpipes.size(), g_late_pipe, g_late_other);
+            { u32 o[5]; rsx_vk_native_objects(o);
+              fprintf(stderr, "[native] backend objects: %u colour, %u depth, %u textures (%zu ours), %u views\n", o[1], o[2], o[3], g_ntex.size(), o[4]); }
+            if (stale_check_on())
+                fprintf(stderr, "[stale] meshes %llu of %llu checked; fragment programs %llu of %llu; vertex programs translated %llu of %llu\n",
+                        g_mesh_stale, g_mesh_checks, g_fp_stale, g_fp_checks, g_vp_torn, g_vp_known);
             fprintf(stderr, "[native] jobs as records: %llu drawn from the record, %llu through their commands\n", g_rec_drawn, g_rec_fallback);
             fprintf(stderr, "[native] reflection maps: %llu blended on the GPU in %llu batches, %llu probe uploads (%llu of probes written since, %llu array resets; %u + %u probes held; %llu flushed at a frame's start, %llu mid-frame)\n",
                     g_pr_blends, g_pr_flushes, g_pr_uploads, g_pr_rewritten, g_pr_resets, g_pa[0].next, g_pa[1].next, g_pr_early, g_pr_late);
