@@ -2579,6 +2579,35 @@ void late_log(const rsx_engine_translation& t, const char* how)
     fprintf(f, "\n");
     fflush(f);
 }
+/* A large draw the engine keeps decoded (l->held, patch 0074), kept here in
+ * a buffer of its own: a frame then copies nothing. The buffer used longest
+ * ago takes a new one, once no batch in flight reads it. */
+struct HeldGeo { VkBuffer buf = VK_NULL_HANDLE; uint8_t* p = nullptr; uint64_t cap = 0, serial = 0, io = 0; unsigned used = 0; };
+const HeldGeo* held_geometry(const rsx_engine_late_draw* l, uint32_t vbytes)
+{
+    static HeldGeo g[4];
+    const unsigned frame = cellGcm_flip_request_count();
+    HeldGeo* to = nullptr;
+    for (HeldGeo& h : g) {
+        if (h.serial == l->held) { h.used = frame; return &h; }
+        if (h.buf && frame - h.used <= 8) continue;
+        if (!to || !h.buf || (to->buf && frame - h.used > frame - to->used)) to = &h;
+    }
+    if (!to) return nullptr;
+    const uint64_t io = ((uint64_t)vbytes + 255) & ~255ull, need = io + (uint64_t)l->count * 4;
+    if (need > (64ull << 20)) return nullptr;
+    if (to->cap < need) {
+        if (to->buf) return nullptr;   /* a buffer is made once: 32 MB, or what the first draw needs */
+        const uint64_t size = std::max<uint64_t>(need, 32ull << 20);
+        VkDeviceMemory mem; void* q = nullptr;
+        if (rsx_vk_native_host_buffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &to->buf, &mem, &q)) { to->buf = VK_NULL_HANDLE; return nullptr; }
+        to->p = (uint8_t*)q; to->cap = size;
+    }
+    memcpy(to->p, l->verts, vbytes);
+    memcpy(to->p + io, l->indices, (size_t)l->count * 4);
+    to->serial = l->held; to->io = io; to->used = frame;
+    return to;
+}
 struct LPipe { NPipe np; uint32_t tex_used = 0; };
 std::unordered_map<uint64_t, LPipe> g_lpipes;
 unsigned long long g_late_draws, g_late_pipe, g_late_other;
@@ -2622,17 +2651,23 @@ int late_draw(const rsx_engine_late_draw* l)
         if (!views[u] || !samps[u]) { g_late_other++; return 0; }
     }
     const uint32_t vbytes = (l->indices ? l->n_verts : l->count) * l->stride;
-    uint64_t vo, fo, vb, ib = 0;
+    uint64_t vo, fo, vb = 0, ib = 0;
     if (!ring_alloc(RSX_ENGINE_VP_CB_BYTES, kUboAlign, &vo)) { g_late_other++; return 0; }
     memcpy(g_ring.p + vo, l->vp_cb, RSX_ENGINE_VP_CB_BYTES);
     if (!ring_alloc(l->fp_bytes, kUboAlign, &fo)) { g_late_other++; return 0; }
     memcpy(g_ring.p + fo, l->fp_cb, l->fp_bytes);
-    if (vbytes > kRing / 8 || !ring_alloc(vbytes, 16, &vb)) { g_late_other++; return 0; }
-    memcpy(g_ring.p + vb, l->verts, vbytes);
     Geometry ge;
-    ge.bufs[0] = g_ring.buf; ge.offs[0] = vb;
     ge.count = l->count;
-    if (l->indices) {
+    const HeldGeo* held = l->held && l->indices ? held_geometry(l, vbytes) : nullptr;
+    if (held) {
+        ge.bufs[0] = ge.ib = held->buf; ge.offs[0] = 0;
+        ge.io = held->io; ge.it = VK_INDEX_TYPE_UINT32;
+    } else {
+        if (vbytes > kRing / 8 || !ring_alloc(vbytes, 16, &vb)) { g_late_other++; return 0; }
+        memcpy(g_ring.p + vb, l->verts, vbytes);
+        ge.bufs[0] = g_ring.buf; ge.offs[0] = vb;
+    }
+    if (l->indices && !held) {
         if (l->count > kRing / 32 || !ring_alloc((uint64_t)l->count * 4, 4, &ib)) { g_late_other++; return 0; }
         memcpy(g_ring.p + ib, l->indices, (size_t)l->count * 4);
         ge.ib = g_ring.buf; ge.io = ib; ge.it = VK_INDEX_TYPE_UINT32;
@@ -3026,6 +3061,8 @@ extern "C" int hdfury_native_on(void)
     }
     return g_mode;
 }
+
+int hdfury_native_on_boot(void) { return hdfury_native_on(); }   /* main.cpp */
 
 /* edge_submit.cpp: a job's identity; returns the marker word to write before
  * its draw (0: none). pos_io / idx_io are the RSX offsets the draw uses (main

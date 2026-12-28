@@ -820,6 +820,37 @@ driver's time; 50 and 1.2 s before): materials drawn without culling, the
 reflection maps' blend. A Zone event from cold: 6 of 222 on Vineta K, 5 of
 84 on Syncopia.
 
+## The Fury menu's ship (2026-12-28)
+
+The Fury theme draws a ship as a cloud of about 55,000 particles
+(`data/fe/fury/*.points2`): one unindexed quad draw of about 220,000 vertices,
+then trail passes that feed back on themselves. The music's level per band
+moves and lights it, and the heavy pixelation now and then is the theme's own
+effect (the emulator shows it too). Ours was sparse, dim and often black, for
+two reasons, both in the draw engine:
+
+- **Most of the particles were dropped.** The game sends the draw as runs of
+  256 vertices, and the engine kept 256 runs and discarded the rest without a
+  word: everything past 65,536 vertices. Runs that continue each other are now
+  one (patch 0073), and dropping any is logged.
+- **The particles' sprite was read wrongly.** It is a linear texture with mip
+  levels, and the lower levels are stored at the top level's pitch; we read
+  them packed. Particles are a few pixels across, so they nearly always use
+  those levels (patch 0075).
+
+Mean brightness over 60 captures, a second apart: 28.6 in RPCS3, 28.2 here
+(9.3 with patch 0073 alone). The ship's path is random, so compare many
+captures, not pairs.
+
+Decoding 220,000 vertices a frame cost 8 to 15 ms on the laptop, so a very
+large draw whose arrays nobody has written since (the write watch says) is kept
+decoded, and the native renderer keeps it in a buffer of its own (patch 0074,
+`held_geometry`): about 1 ms. The native renderer now starts at boot; it used
+to wait for the first model, and these menus submit none.
+
+`HDFURY_PEEK_F32=[*]<addr>[:<count>[:<stride>]][,...]` prints guest floats
+every second (`*` follows a pointer).
+
 ## Resolution and aspect ratio (2026-12-19, in progress)
 
 Goal: 16:9, 16:10 and 21:9 at 720, 1080, 1440 and 2160 lines, built so

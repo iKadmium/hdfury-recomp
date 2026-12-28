@@ -58,6 +58,8 @@ extern "C" void cellPad_mask_buttons(unsigned mask);
 extern "C" void cellAudio_host_mute(int mute);
 extern "C" void cellAudio_host_volume(float volume);
 extern "C" void cellPad_rumble_enable(int on);
+#include <chrono>
+#include <thread>
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 /* main() below becomes SDL_main, exported from libmain.so: SDL's Java
@@ -1544,6 +1546,41 @@ static int boot_game(const std::string& eboot)
             }
             at = end + 1;
         }
+    }
+    /* The native renderer from the first frame (native_render.cpp): it came on
+     * with the first model submitted, and the Fury menu submits none, so the
+     * menus before the first race were the engine's. */
+    { extern int hdfury_native_on_boot(void); hdfury_native_on_boot(); }
+    /* HDFURY_PEEK_F32=[*]<addr>[:<count>[:<stride>]][,...] (developer aid):
+     * big-endian floats in guest memory, printed every second; with * the
+     * address is that of a pointer to them. */
+    if (const char* e = getenv("HDFURY_PEEK_F32"); e && *e && entry) {
+        std::thread([all = std::string(e)] {
+            extern uint8_t* vm_base;
+            auto rd = [](uint32_t a) { const uint8_t* p = vm_base + a; return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; };
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                for (size_t at = 0; at < all.size();) {
+                    size_t end = all.find(',', at);
+                    if (end == std::string::npos) end = all.size();
+                    std::string item = all.substr(at, end - at), line = "[peek] " + item + ":";
+                    at = end + 1;
+                    const bool via = !item.empty() && item[0] == '*';
+                    unsigned addr = 0, count = 1, stride = 4;
+                    if (sscanf(item.c_str() + (via ? 1 : 0), "%x:%u:%u", &addr, &count, &stride) < 1) continue;
+                    if (via && addr < 0x40000000u) addr = rd(addr);
+                    for (unsigned i = 0; i < count && addr >= 0x10000u && addr + i * stride < 0x40000000u; i++) {
+                        const uint32_t bits = rd(addr + i * stride);
+                        float v;
+                        memcpy(&v, &bits, 4);
+                        char s[32];
+                        snprintf(s, sizeof s, " %.4g", (double)v);
+                        line += s;
+                    }
+                    fprintf(stderr, "%s\n", line.c_str());
+                }
+            }
+        }).detach();
     }
     if (!entry) {
         fprintf(stderr, "ERROR: could not load %s\n", eboot.c_str());
