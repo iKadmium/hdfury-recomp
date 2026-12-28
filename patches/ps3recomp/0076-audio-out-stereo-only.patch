@@ -1,0 +1,41 @@
+A port whose output is stereo can say so (cellAudioOut_host_stereo_only): the
+title is then told of 2-channel LPCM only, and picks its stereo material.
+WipEout HD Fury has a stereo and a surround file of every tune.
+
+--- a/libs/misc/cellAvconfExt.c
++++ b/libs/misc/cellAvconfExt.c
+@@ -32,10 +32,17 @@
+  * API implementations
+  * -----------------------------------------------------------------------*/
+ 
++/* local patch: a port whose output is stereo says so, and the title picks its
++ * stereo material rather than a surround mix for us to fold down. */
++static int s_stereo_only;
++void cellAudioOut_host_stereo_only(int on) { s_stereo_only = on; }
++
+ s32 cellAudioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option)
+ {
+     (void)audioOut;
+     (void)option;
++    if (s_stereo_only)
++        return type == CELL_AUDIO_OUT_CODING_TYPE_LPCM ? CELL_AUDIO_OUT_CHNUM_2 : 0;
+ 
+     /* Report the SAME capability set a real PS3/RPCS3 reports, not just stereo.
+      * Golden trace (RPCS3.log, real YDKJ boot) shows:
+@@ -61,6 +68,7 @@
+ {
+     (void)audioOut;
+     (void)option;
++    if (s_stereo_only && ch != CELL_AUDIO_OUT_CHNUM_2) return 0;
+ 
+     if (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM &&
+         (fs & CELL_AUDIO_OUT_FS_48KHZ) &&
+@@ -92,7 +100,7 @@
+      * self-inconsistent, and middleware (FMOD) validates these against each other. */
+     info->portType = 0; /* HDMI */
+     info->state = 2;    /* connected */
+-    info->availableModeCount = 3;
++    info->availableModeCount = s_stereo_only ? 1 : 3;
+     info->availableModes[0].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
+     info->availableModes[0].channel = CELL_AUDIO_OUT_CHNUM_2;
+     info->availableModes[0].fs      = CELL_AUDIO_OUT_FS_48KHZ;

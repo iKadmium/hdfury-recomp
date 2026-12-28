@@ -56,6 +56,7 @@
 extern "C" void cellPad_hold_input(int hold);
 extern "C" void cellPad_mask_buttons(unsigned mask);
 extern "C" void cellAudio_host_mute(int mute);
+extern "C" void cellAudioOut_host_stereo_only(int on);
 extern "C" void cellAudio_host_volume(float volume);
 extern "C" void cellPad_rumble_enable(int on);
 #include <chrono>
@@ -1547,6 +1548,10 @@ static int boot_game(const std::string& eboot)
             at = end + 1;
         }
     }
+    /* The host plays stereo, and the game has a stereo and a surround file of
+     * every tune: told of a surround system it played the surround ones, whose
+     * stereo part is another mix. HDFURY_SURROUND=1: as before. */
+    if (const char* e = getenv("HDFURY_SURROUND"); !e || *e != '1') cellAudioOut_host_stereo_only(1);
     /* The native renderer from the first frame (native_render.cpp): it came on
      * with the first model submitted, and the Fury menu submits none, so the
      * menus before the first race were the engine's. */
