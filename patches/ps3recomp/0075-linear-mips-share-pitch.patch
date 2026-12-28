@@ -1,0 +1,22 @@
+A linear texture's lower mip levels are stored at the top level's pitch, not
+packed at their own width. WipEout HD Fury's menu particles use a 32x32
+linear sprite, nearly always from its small levels, and were drawn from the
+wrong bytes: far too dim.
+
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -135,9 +135,11 @@
+     while (n < levels) {
+         rsx_tex_level* lv = &out[n];
+         lv->w = mw; lv->h = mh; lv->offset = off;
+-        /* Only level 0 has a pitch register; the rest are packed at their own
+-         * width, as the live draw engine's texture_source_span walks them. */
+-        rsx_texture_layout_pitched(rsx_fmt, mw, mh, n == 0 ? pitch : 0, &lv->tl);
++        /* A linear image has one pitch, and every level's rows are that far
++         * apart. (local patch: the lower ones were read packed at their own
++         * width, so a small sprite was half padding.) Swizzled and compressed
++         * levels are packed; the layout ignores the pitch for them. */
++        rsx_texture_layout_pitched(rsx_fmt, mw, mh, n == 0 ? pitch : out[0].tl.row_bytes, &lv->tl);
+         off += lv->tl.face_bytes;
+         n++;
+         if (mw == 1 && mh == 1) break;   /* no level below 1x1 */

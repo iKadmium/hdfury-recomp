@@ -1,0 +1,45 @@
+A DRAW_ARRAYS run that continues the previous one extends it, as patch 0020 does
+for indexed runs. A method word holds at most 256 vertices and 256 runs are
+kept, so a draw of more than 65,536 vertices lost its end without a word
+(WipEout HD Fury: the menu ships, 55,000 particles of four vertices).
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -3466,11 +3466,27 @@
+     dc.n_immediate++;
+ }
+ 
++/* A draw in more separate runs than are kept is cut short (local patch: said,
++ * where it was silent). */
++static void dc_runs_dropped(void)
++{
++    static u32 said;
++    if (PS3_LOG_FIRST(said, 8))
++        fprintf(stderr, "[rsx engine] a draw of more than %d separate runs: the rest is not drawn\n", ENG_MAX_BATCHES);
++}
++
+ static void sink_draw_arrays(void* user, const rsx_dispatch* r, u32 first, u32 count)
+ {
+     (void)user; (void)r;
+     dc.n_packets++;
+-    if (dc.n_arr >= ENG_MAX_BATCHES) return;
++    /* A run that continues the previous one extends it, as in sink_draw_index
++     * (local patch): a method word holds 256 vertices, so a draw of more than
++     * 65,536 is more runs than are kept, and lost its end. */
++    if (dc.n_arr && !dc.inl && dc.arr[dc.n_arr - 1].first + dc.arr[dc.n_arr - 1].count == first) {
++        dc.arr[dc.n_arr - 1].count += count;
++        return;
++    }
++    if (dc.n_arr >= ENG_MAX_BATCHES) { dc_runs_dropped(); return; }
+     dc.arr[dc.n_arr].first = first;
+     dc.arr[dc.n_arr].count = count;
+     dc.n_arr++;
+@@ -3510,7 +3526,7 @@
+         dc.idx[dc.n_idx - 1].count += count;
+         return;
+     }
+-    if (dc.n_idx >= ENG_MAX_BATCHES) return;
++    if (dc.n_idx >= ENG_MAX_BATCHES) { dc_runs_dropped(); return; }
+     dc.idx[dc.n_idx].first = first;
+     dc.idx[dc.n_idx].count = count;
+     dc.n_idx++;

@@ -1,0 +1,214 @@
+A very large unindexed draw is kept decoded, with its index list, while the
+draw is the same and nothing has written its arrays; a port is told so (held)
+and can keep it on the GPU. WipEout HD Fury's menu draws 220,000 vertices a
+frame this way.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -288,6 +288,10 @@
+     u32 inl_bytes;
+     u32 inline_dropped_at_begin;
+ 
++    /* A large draw kept decoded (held_find): its vertices and indices are
++     * there, dc.verts and g.indices were not filled. */
++    struct eng_held* held;
++
+     /* Raw vertex streams (dc_raw_plan): set when the backend decodes the
+      * guest's records itself and dc.verts was not filled. */
+     int range_remapped, raw;
+@@ -3062,6 +3066,7 @@
+     dc.n_refs = dc.n_source_refs = dc.n_verts = dc.n_cuts = 0;
+     dc.refs_remapped = 0;
+     dc.range_remapped = dc.raw = dc.raw_idx = 0;
++    dc.held = NULL;
+     dc.fetch_ok = 1;
+     dc.inl = NULL;
+     dc.inl_bytes = 0;
+@@ -3316,6 +3321,124 @@
+     return 1;
+ }
+ 
++/* A very large unindexed draw kept decoded (local patch): WipEout HD Fury's
++ * menu draws a ship of 55,000 particles, four vertices each, every frame from
++ * the same arrays, moved by its vertex program. Its vertices and the index
++ * list its topology needs are made once and used again while the draw is the
++ * same and nothing has written its arrays (the texture watch). Only for a
++ * draw a port may take (g_rsx_engine_late), which can then keep them on the
++ * GPU by `serial`. */
++#define ENG_HELD       4
++#define ENG_HELD_MIN   16384u        /* vertices */
++typedef struct eng_held {
++    u64 key, serial;                 /* serial 0: free */
++    u32 n_ranges, ea[RSX_DSP_NUM_VERTEX_ATTR], len[RSX_DSP_NUM_VERTEX_ATTR];
++    u64 epoch[RSX_DSP_NUM_VERTEX_ATTR];
++    u8* verts; u64 verts_cap;
++    u32* indices; u32 indices_cap, n_indices, n_verts;
++    u64 used;
++} eng_held;
++static eng_held s_held[ENG_HELD];
++static u64 s_held_serial, s_held_clock;
++
++/* This draw's key and the memory it reads; 0: not one to keep. */
++static u64 held_key(const rsx_vertex_layout_plan* layout, u32 prim, eng_held* h)
++{
++    if (!g_rsx_engine_late || dc.n_arr != 1 || dc.n_idx || dc.inl || dc.n_immediate ||
++        dc.arr[0].count < ENG_HELD_MIN || !eng_texwatch_on())
++        return 0;
++    const u32 first = dc.arr[0].first, count = dc.arr[0].count;
++    if ((u64)first + count > 0x7FFFFFFFull) return 0;
++    rsx_vertex_ref ends[2] = { { first, 0 }, { first + count - 1u, 0 } };
++    rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_fetch_ptr, NULL);
++    rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, NULL, 0);
++    rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, ends, 2);
++    const rsx_vertex_fetch_plan* p = &dc.fetch_plan;
++    u64 k = 1469598103934665603ull;
++#define HK(v) k = (k ^ (u64)(v)) * 1099511628211ull
++    HK(prim); HK(first); HK(count); HK(layout->mask); HK(layout->stride); HK(p->base_offset);
++    h->n_ranges = 0;
++    for (u32 slot = 0; slot < layout->count; slot++) {
++        const u32 attr = layout->attrs[slot];
++        const rsx_vertex_fetch_attr* f = &p->attr[attr];
++        HK(attr); HK(f->desc.type); HK(f->desc.size);
++        if (!f->desc.type || !f->desc.size) {   /* a constant */
++            u32 w[4];
++            memcpy(w, f->default_value, sizeof w);
++            for (int i = 0; i < 4; i++) HK(w[i]);
++            continue;
++        }
++        /* the elements read: a frequency repeats (mask bit set) or divides */
++        const u32 freq = f->desc.frequency, modulo = (p->divider_mask >> attr) & 1u;
++        u32 lo = first, hi = first + count - 1u;
++        if (!rsx_vertex_freq_plain(freq, modulo)) {
++            if (modulo) { lo = 0; hi = freq - 1u; }
++            else { lo /= freq; hi /= freq; }
++        }
++        HK(freq); HK(modulo); HK(f->desc.location); HK(f->desc.offset); HK(f->stride);
++        const u64 s = (u64)rsx_dsp_resolve_vertex_offset(p->base_offset, f->desc.offset) + (u64)lo * f->stride;
++        const u64 bytes = (u64)(hi - lo) * f->stride + f->elem_size;
++        u32 ea, len;
++        if (s + bytes > 0xFFFFFFFFull || !eng_texwatch_range(f->desc.location, (u32)s, (u32)bytes, &ea, &len)) return 0;
++        h->ea[h->n_ranges] = ea; h->len[h->n_ranges] = len; h->n_ranges++;
++    }
++#undef HK
++    return k ? k : 1u;
++}
++
++/* The kept draw this one is, if it still is what its memory holds. */
++static eng_held* held_find(u64 key)
++{
++    for (u32 i = 0; i < ENG_HELD; i++) {
++        eng_held* h = &s_held[i];
++        if (!h->serial || h->key != key) continue;
++        for (u32 r = 0; r < h->n_ranges; r++)
++            if (!h->epoch[r] || !vm_clean_since(h->ea[r], h->len[r], h->epoch[r])) { h->serial = 0; return NULL; }
++        h->used = ++s_held_clock;
++        return h;
++    }
++    return NULL;
++}
++
++/* Decode this draw into the slot used longest ago. NULL: not kept. */
++static eng_held* held_make(const rsx_vertex_layout_plan* layout, u32 prim, u64 key, const eng_held* ranges)
++{
++    const u32 count = dc.arr[0].count;
++    eng_held* h = &s_held[0];
++    for (u32 i = 1; i < ENG_HELD; i++)
++        if (!s_held[i].serial || (h->serial && s_held[i].used < h->used)) h = &s_held[i];
++    h->serial = 0;
++    /* watched before it is read: a write meanwhile is seen */
++    h->n_ranges = ranges->n_ranges;
++    for (u32 r = 0; r < h->n_ranges; r++) {
++        h->ea[r] = ranges->ea[r]; h->len[r] = ranges->len[r];
++        if (!(h->epoch[r] = vm_watch(h->ea[r], h->len[r]))) return NULL;
++    }
++    const u64 bytes = (u64)count * layout->stride;
++    const u32 n_draw = rsx_draw_engine_topology_index_count(prim, count, NULL, 0);
++    if (!bytes || !n_draw) return NULL;
++    if (h->verts_cap < bytes) {
++        u8* v = (u8*)realloc(h->verts, (size_t)bytes);
++        if (!v) return NULL;
++        h->verts = v; h->verts_cap = bytes;
++    }
++    if (h->indices_cap < n_draw) {
++        u32* x = (u32*)realloc(h->indices, (size_t)n_draw * sizeof *x);
++        if (!x) return NULL;
++        h->indices = x; h->indices_cap = n_draw;
++    }
++    if (!dc_reserve_refs(count)) return NULL;
++    for (u32 i = 0; i < count; i++) { dc.refs[i].vertex_id = dc.arr[0].first + i; dc.refs[i].base_index = 0; }
++    rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_fetch_ptr, NULL);
++    rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, NULL, 0);
++    rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, count);
++    if (!rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, count, h->verts)) return NULL;
++    rsx_draw_engine_write_topology_indices(prim, count, NULL, 0, NULL, h->indices);
++    h->n_verts = count; h->n_indices = n_draw;
++    h->key = key; h->serial = ++s_held_serial; h->used = ++s_held_clock;
++    return h;
++}
++
+ /* Turn this group's batches into a reference list, recording a CUT rather
+  * than fetching a phantom vertex wherever the restart sentinel appears, then
+  * collapse repeated references and fetch each unique vertex once.
+@@ -3335,6 +3458,19 @@
+         dc.n_verts = dc.n_immediate;
+         return;
+     }
++    if (allow_remap && dc.n_arr == 1 && dc.arr[0].count >= ENG_HELD_MIN) {
++        eng_held r;
++        const u64 key = held_key(layout, prim, &r);
++        eng_held* h = key ? held_find(key) : NULL;
++        if (key && !h) h = held_make(layout, prim, key, &r);
++        if (h) {
++            dc.held = h;
++            dc.layout = *layout;
++            dc.n_refs = 0;
++            dc.n_source_refs = dc.n_verts = h->n_verts;
++            return;
++        }
++    }
+     for (u32 b = 0; b < dc.n_arr && dc.fetch_ok; b++)
+         for (u32 i = 0; i < dc.arr[b].count && dc.fetch_ok; i++)
+             if (!dc_push_ref(dc.arr[b].first + i, 0)) dc.fetch_ok = 0;
+@@ -4532,7 +4668,7 @@
+     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
+                                                     vsamplers);
+ 
+-    if (indexed && !dc.raw_idx) {
++    if (indexed && !dc.raw_idx && !dc.held) {
+         if (!dc_reserve_indices(n_draw)) return;
+         rsx_draw_engine_write_topology_indices(
+             prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
+@@ -4609,8 +4745,9 @@
+         topology == RSX_TOPOLOGY_TRIANGLES) {
+         late_nd.rs = &rs;
+         const rsx_engine_late_draw l = {
+-            .d = &late_nd, .key = s_pipeline_key, .verts = dc.verts, .stride = layout.stride, .n_verts = dc.n_verts,
+-            .indices = indexed ? g.indices : NULL, .count = n_draw, .textures = textures, .samplers = samplers,
++            .d = &late_nd, .key = s_pipeline_key, .verts = dc.held ? dc.held->verts : dc.verts, .stride = layout.stride, .n_verts = dc.n_verts,
++            .indices = !indexed ? NULL : dc.held ? dc.held->indices : g.indices, .count = n_draw,
++            .held = dc.held && indexed ? dc.held->serial : 0, .textures = textures, .samplers = samplers,
+             .tex_mask = tex_mask, .vp_cb = g.vp_cb, .fp_cb = g.fp_cb, .fp_bytes = fp_bytes };
+         if (g_rsx_engine_late(&l)) {
+             g.guest_draws++;
+@@ -4731,8 +4868,8 @@
+         }
+     }
+     if (!drawn)
+-        g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+-                   indexed ? g.indices : NULL, indexed ? n_draw : 0);
++        g.be->draw(g.be->user, topology, dc.held ? dc.held->verts : dc.verts, uploaded, layout.stride,
++                   !indexed ? NULL : dc.held ? dc.held->indices : g.indices, indexed ? n_draw : 0);
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+      * the test hook means: a draw through the built-in pair is a draw, not
+      * evidence that the decompile-translate-compile path worked. */
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -413,6 +413,8 @@
+     u32 stride, n_verts;
+     const u32* indices;              /* NULL: the vertices in order */
+     u32 count;                       /* indices, or vertices */
++    u64 held;                        /* nonzero: the same vertices and indices as any
++                                      * other draw given with this number */
+     const u32* textures;             /* [16] handles, for the units in tex_mask */
+     const rsx_be_sampler_desc* samplers;
+     u32 tex_mask;
