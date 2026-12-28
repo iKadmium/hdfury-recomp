@@ -19,7 +19,7 @@
  *   HDFURY_MSMIX=shadow   run both, keep the original's output, compare
  *   HDFURY_MSMIX=0        the lifted routines only
  *   HDFURY_MSMIX_OFF=a,b  leave these routines lifted (vag, cubic, fill, fft,
- *                         rfft): for A/B measurements of one routine
+ *                         rfft, mix): for A/B measurements of one routine
  *
  * Routines:
  *   0x30D8  PS-ADPCM ("VAG") frame decode
@@ -27,6 +27,11 @@
  *   0x8E2C, 0x8ED8  buffer fills (exact; native in native mode only)
  *   0x5560  the output stage's 1024-point FFT (8 a round, one per channel)
  *   0x5B90  the same FFT on a real input (the forward side of the mix)
+ *   0xF728, 0x10578, 0x11FE0, 0x122D0  a voice added into an output channel
+ *
+ * Most of a round is silence: no sound on most voices, and nothing in six of
+ * the eight channels. A silent FFT and a gain of zero are recognised and not
+ * worked out.
  */
 #include <atomic>
 #include <chrono>
@@ -71,8 +76,8 @@ struct Stats {
     double worst = 0;   /* relative RMS difference, worst single call */
     double worst_sig = 0, worst_abs = 0;   /* that call's signal RMS, and the worst absolute RMS difference */
 };
-Stats g_vag{ "vag" }, g_cubic{ "cubic" }, g_fft{ "fft" }, g_rfft{ "rfft" }, g_fill{ "fill" };
-Stats* const g_stats[] = { &g_vag, &g_cubic, &g_fft, &g_rfft, &g_fill };
+Stats g_vag{ "vag" }, g_cubic{ "cubic" }, g_fft{ "fft" }, g_rfft{ "rfft" }, g_fill{ "fill" }, g_mix{ "mix" };
+Stats* const g_stats[] = { &g_vag, &g_cubic, &g_fft, &g_rfft, &g_fill, &g_mix };
 std::chrono::steady_clock::time_point g_last;
 
 /* Relative RMS difference between n floats (big-endian, in local store) and ours. */
@@ -217,7 +222,12 @@ int fill(spu_context* c, int val_reg, int end_reg, int flag_reg)
     if (len == 0 || (len & 15) || len > SPU_LS_SIZE || (a & 15)) return 0;
     uint8_t q[16];
     for (int b = 0; b < 16; b++) q[b] = reg_byte(c->gpr[val_reg], b);
-    for (uint32_t off = 0; off < len; off += 16) memcpy(ls(c, a + off), q, 16);
+    if ((a & SPU_LS_MASK) + len > SPU_LS_SIZE) return 0;   /* round the end of local store: the loop's */
+    uint8_t* const to = ls(c, a);
+    bool same = true;
+    for (int b = 1; b < 16; b++) same &= q[b] == q[0];
+    if (same) memset(to, q[0], len);   /* nearly always a clear, and megabytes of them a round */
+    else for (uint32_t off = 0; off < len; off += 16) memcpy(to + off, q, 16);
     for (int k = 0; k < 4; k++) {
         c->gpr[3]._u32[k] += len;
         c->gpr[flag_reg]._u32[k] = c->gpr[3]._u32[k] == c->gpr[end_reg]._u32[k] ? 0xFFFFFFFFu : 0;
@@ -225,7 +235,60 @@ int fill(spu_context* c, int val_reg, int end_reg, int flag_reg)
     return 1;
 }
 
+/* ---- a voice into a channel (0xF728, 0x10578, 0x11FE0, 0x122D0) -------------------
+ * Four copies of one loop: y[] += g * x[] over 32 floats a pass, x at r19, y at
+ * r18, g in r20 (a lane each), the quads done so far in r21, the end in r22 or
+ * r23. Every voice is added into all eight channels, and to a stereo output
+ * six of the gains are zero.
+ *
+ * All passes but the last are done here and the lifted loop does that one, so
+ * every register it leaves is its own. */
+struct MixPending { uint32_t y = 0; int n = 0; };
+thread_local MixPending t_mix;
+thread_local float t_mix_buf[SPU_LS_SIZE / 4];
+
+int mix_add(spu_context* c, int end_reg)
+{
+    if (!g_mode || g_mix.off) return 0;
+    const int32_t at = (int32_t)c->gpr[21]._u32[0], end = (int32_t)c->gpr[end_reg]._u32[0];
+    if (end - at <= 8 || end - at > SPU_LS_SIZE / 16) return 0;   /* one pass, or no sense */
+    const uint32_t passes = (uint32_t)(end - at + 7) / 8 - 1, len = passes * 128;
+    const uint32_t xa = c->gpr[19]._u32[0] & SPU_LS_MASK, ya = c->gpr[18]._u32[0] & SPU_LS_MASK;
+    if ((xa & 15) || (ya & 15) || xa + len > SPU_LS_SIZE || ya + len > SPU_LS_SIZE) return 0;
+    if (xa < ya + len && ya < xa + len) return 0;                 /* overlapping: in order */
+    float g[4];
+    for (int l = 0; l < 4; l++) g[l] = reg_f32(c->gpr[20], l);
+    const uint8_t* x = ls(c, xa);
+    uint8_t* y = ls(c, ya);
+    if (g_mode == 1) {   /* shadow: the lifted loop does it all; its exit compares */
+        for (uint32_t i = 0; i < len / 4; i++) t_mix_buf[i] = ls_get_f32(y + 4 * i) + g[i & 3] * ls_get_f32(x + 4 * i);
+        t_mix = { ya, (int)(len / 4) };
+        return 0;
+    }
+    if (g[0] != 0 || g[1] != 0 || g[2] != 0 || g[3] != 0) {
+        for (uint32_t off = 0; off < len; off += 128) {
+            float a[32], b[32];
+            for (int i = 0; i < 32; i++) { a[i] = ls_get_f32(x + off + 4 * i); b[i] = ls_get_f32(y + off + 4 * i); }
+            for (int i = 0; i < 32; i++) b[i] += g[i & 3] * a[i];
+            for (int i = 0; i < 32; i++) ls_put_f32(y + off + 4 * i, b[i]);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        c->gpr[18]._u32[k] += len; c->gpr[19]._u32[k] += len; c->gpr[21]._u32[k] += 8 * passes;
+    }
+    return 0;   /* the last pass */
+}
+
 }  // namespace
+
+extern "C" int hdfury_msmix_mix_r22(spu_context* ctx) { return mix_add(ctx, 22); }
+extern "C" int hdfury_msmix_mix_r23(spu_context* ctx) { return mix_add(ctx, 23); }
+/* Shadow only: at the code after each of the loops; compare. */
+extern "C" int hdfury_msmix_mix_done(spu_context* ctx)
+{
+    if (t_mix.n) { shadow_note(g_mix, rel_rms(ls(ctx, t_mix.y), t_mix_buf, t_mix.n)); t_mix.n = 0; }
+    return 0;
+}
 
 extern "C" int hdfury_msmix_cubic(spu_context* ctx)
 {
@@ -378,6 +441,18 @@ void fft_load(spu_context* c, uint32_t re_at, uint32_t im_at, float* re, float* 
     for (int k = 0; k < kFftN; k++) { re[k] = ls_get_f32(ls(c, re_at + 4u * k)); im[k] = ls_get_f32(ls(c, im_at + 4u * k)); }
 }
 
+/* n floats of nothing but zeros? */
+bool silent(const uint8_t* p, uint32_t n)
+{
+    for (uint32_t at = 0; at < n; at += 16) {
+        uint32_t w[16], any = 0;
+        memcpy(w, p + 4 * at, sizeof w);
+        for (int i = 0; i < 16; i++) any |= w[i];
+        if (any) return false;
+    }
+    return true;
+}
+
 struct FftPending { Stats* st = nullptr; uint32_t re_at = 0, im_at = 0; };
 thread_local FftPending t_fft;
 thread_local float t_fft_re[kFftN], t_fft_im[kFftN];
@@ -388,6 +463,11 @@ int fft_entry(spu_context* ctx, Stats& st, bool real_in)
 {
     if (!g_mode || st.off) return 0;
     const uint32_t re_at = ls_word(ctx, kFftRePtr) & SPU_LS_MASK, im_at = ls_word(ctx, kFftImPtr) & SPU_LS_MASK;
+    if (g_mode == 2 && re_at + 4 * kFftN <= SPU_LS_SIZE && im_at + 4 * kFftN <= SPU_LS_SIZE &&
+        silent(ls(ctx, re_at), kFftN) && (real_in || silent(ls(ctx, im_at), kFftN))) {
+        if (real_in) memset(ls(ctx, im_at), 0, 4 * kFftN);   /* not read, but an output */
+        return 1;
+    }
     float* const re = t_fft_re; float* const im = t_fft_im;
     fft_load(ctx, re_at, im_at, re, im);
     if (real_in) std::memset(im, 0, sizeof t_fft_im);
