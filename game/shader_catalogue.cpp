@@ -239,8 +239,11 @@ bool parse_material(const std::vector<uint8_t>& b, std::vector<Technique>* out)
 }
 
 struct Param { uint32_t name, flags, sampler; std::string tex; };
+/* How a mesh is lit, by what its vertices carry. */
+enum class Lighting { None, Ambient, Ibl, Lightmap, Vertex };
 struct Instance {
     std::string material;
+    uint32_t lighting = 0;   /* its meshes', a bit each */
     uint32_t flags, factors, afunc, aref;
     std::vector<Param> params;
 };
@@ -282,6 +285,33 @@ bool parse_model(const std::vector<uint8_t>& b, std::vector<Instance>* out)
         }
         out->push_back(std::move(in));
     }
+    /* The meshes: a list at +0x20 (+0x1C of them), each with its submeshes'
+     * list at +0x18 (u16 +0x10 of them); a submesh's material is at +0 and
+     * its vertex format at +0x38: a count (u8), then from +4 an attribute's
+     * id (as an effect's inputs) every 8 bytes. */
+    constexpr uint32_t kLightmapUv = 0x26A7B665u, kVertexLight = 0x1AAF7631u;
+    const uint32_t nm = be32(&b[0x1C]), ml = be32(&b[0x20]);
+    if (nm > 65536 || !ok(ml, 4ull * nm)) return false;
+    for (uint32_t i = 0; i < nm; i++) {
+        const uint32_t m = be32(&b[ml + 4 * i]);
+        if (!ok(m, 0x1C)) return false;
+        const uint32_t ns = be16(&b[m + 0x10]), sl = be32(&b[m + 0x18]);
+        if (!ok(sl, 4ull * ns)) return false;
+        for (uint32_t k = 0; k < ns; k++) {
+            const uint32_t s = be32(&b[sl + 4 * k]);
+            if (!ok(s, 0x3C)) return false;
+            const uint32_t mat = be32(&b[s]), vf = be32(&b[s + 0x38]);
+            if (mat >= out->size() || !ok(vf, 4) || !ok(vf, 4 + 8ull * b[vf])) return false;
+            Lighting l = Lighting::Ambient;
+            for (uint32_t a = 0; a < b[vf]; a++) {
+                const uint32_t id = be32(&b[vf + 4 + 8 * a]);
+                if (id == kLightmapUv) l = Lighting::Lightmap;
+                else if (id == kVertexLight && l != Lighting::Lightmap) l = Lighting::Vertex;
+            }
+            (*out)[mat].lighting |= 1u << (int)l;
+        }
+    }
+    for (Instance& in : *out) if (!in.lighting) in.lighting = 1u << (int)Lighting::Ambient;   /* on no mesh (12 on the disc) */
     return true;
 }
 
@@ -303,7 +333,7 @@ Gtf parse_gtf(const std::vector<uint8_t>& b)
  * are drawn with it into the scene, everything reflected (RigidBody) into the
  * reflection maps. */
 enum class Kind { None, Lit, ShadowToAlpha, SunOcclusion, Plain, Reflection };
-struct Pass { Kind kind = Kind::None; CataloguePasses tier = CataloguePasses::Race; };
+struct Pass { Kind kind = Kind::None; Lighting lit = Lighting::None; bool zone = false, spots = false, shadow = false, term = false; };
 std::unordered_map<uint32_t, Pass> pass_kinds()
 {
     std::unordered_map<uint32_t, Pass> m;
@@ -319,13 +349,44 @@ std::unordered_map<uint32_t, Pass> pass_kinds()
             const std::string n = std::string(a) + b + cc + s + mm + sp + sv;
             if (n.empty()) continue;
             m[crc_key(n)] = { !strcmp(a, "HalfBright") ? Kind::Lit : !strcmp(a, "ShadowToAlpha") ? Kind::ShadowToAlpha : Kind::None,
-                                 !*b ? CataloguePasses::Race
-                                 : !strcmp(cc, "Ambient") && !*mm && !strcmp(sp, "Spot0") ? CataloguePasses::Zone : CataloguePasses::ZoneRest };
+                                 !strcmp(cc, "Ambient") ? Lighting::Ambient : !strcmp(cc, "IBL") ? Lighting::Ibl : !strcmp(cc, "IleLightmap") ? Lighting::Lightmap
+                                 : !strcmp(cc, "IleVertex") ? Lighting::Vertex : Lighting::None,
+                                 *b != 0, strcmp(sp, "Spot0") != 0, *mm != 0, !strcmp(sv, "SVC1") };
         }
-    m[crc_key("Ambient")] = { Kind::Plain, CataloguePasses::Race };
-    m[crc_key("SunOcclusionLightmap")] = { Kind::SunOcclusion, CataloguePasses::Race };
-    m[crc_key("SunOcclusionVertex")] = { Kind::SunOcclusion, CataloguePasses::Race };
+    m[crc_key("Ambient")] = { Kind::Plain, Lighting::Ambient };
+    m[crc_key("SunOcclusionLightmap")] = { Kind::SunOcclusion, Lighting::Lightmap };
+    m[crc_key("SunOcclusionVertex")] = { Kind::SunOcclusion, Lighting::Vertex };
     return m;
+}
+
+/* What decides a draw's pass (docs/RENDERER.md): the tier of the pipeline a
+ * material instance would have in a pass. gpu: with the light term computed
+ * in the shader. */
+enum class Family { Other, Static, Quake, Rigid, Trail };
+CataloguePasses tier_of(const std::string& model, uint32_t lighting, Family f, const Pass& p, bool gpu)
+{
+    using T = CataloguePasses;
+    if (p.kind == Kind::Plain) return f == Family::Trail || f == Family::Rigid ? T::Race : T::Never;
+    const CatalogueGroup g = hdfury_catalogue_group(model);
+    const bool track = g == CatalogueGroup::Track, ship = model.compare(0, 11, "data/ships/") == 0;
+    const bool lit = lighting >> (int)p.lit & 1u;   /* the way its mesh is */
+    if (p.kind == Kind::SunOcclusion) return track && (f == Family::Static || f == Family::Quake) && lit ? T::Race : T::Never;
+    /* the dynamic lights (SVC1) are the light term's: a draw has both or
+     * neither. The pass without the shader's term is a fallback. */
+    if (gpu && !p.term) return T::Never;
+    const bool fallback = p.term && !gpu;
+    T t = T::Never;
+    if (p.zone) {   /* lit simply, whatever the mesh has */
+        if (p.lit == Lighting::Ambient && !p.spots && !p.shadow) t = T::Zone;
+    } else if (track && f == Family::Rigid && p.kind == Kind::ShadowToAlpha) {   /* its moving parts, in shadow */
+        if (p.lit == Lighting::Ambient && !p.spots && !p.shadow) t = T::Race;
+    } else if (track && f != Family::Rigid) {
+        if (lit) t = !p.spots && !p.shadow ? T::Race : f == Family::Static ? T::Rare : T::Never;
+    } else if (f == Family::Rigid && p.kind == Kind::Lit && !p.spots) {
+        if (p.lit == Lighting::Ambient) t = !p.shadow || ship ? T::Race : T::Never;
+        else if (p.lit == Lighting::Ibl) t = ship ? T::Race : T::Never;
+    }
+    return t != T::Never && fallback ? T::Rare : t;
 }
 
 /* The palette's textures by name: a binding the file leaves open (0xFFFF)
@@ -343,9 +404,9 @@ struct PaletteTex { const char* name; uint32_t index; PalKind kind; };
 const PaletteTex kPaletteTex[] = {
     { "paraboloidReflectionTex", 0x08, PalKind::Paraboloid }, { "paraboloidIblTex", 0x09, PalKind::Paraboloid },
     { "directionalLight0ShadowTex", 0x11, PalKind::Depth }, { "directionalLight0LightmapTex", 0x12, PalKind::OneChannel },
-    { "textureSpot0Tex", 0x18, PalKind::Depth }, { "textureSpot0ShadowTex", 0x19, PalKind::OneChannel },
-    { "textureSpot1Tex", 0x1E, PalKind::Depth }, { "textureSpot1ShadowTex", 0x1F, PalKind::OneChannel },
-    { "textureSpot2Tex", 0x24, PalKind::Depth }, { "textureSpot2ShadowTex", 0x25, PalKind::OneChannel },
+    { "textureSpot0Tex", 0x18, PalKind::Colour }, { "textureSpot0ShadowTex", 0x19, PalKind::Depth },
+    { "textureSpot1Tex", 0x1E, PalKind::Colour }, { "textureSpot1ShadowTex", 0x1F, PalKind::Depth },
+    { "textureSpot2Tex", 0x24, PalKind::Colour }, { "textureSpot2ShadowTex", 0x25, PalKind::Depth },
     { "shadowMapTex", 0x29, PalKind::Depth },
     { "screenSpaceRefractionTex", 0x32, PalKind::Linear }, { "screenSpaceReflectionTex", 0x33, PalKind::Linear },
     { "zoneTexInner", 0x3C, PalKind::Linear }, { "zoneTexOuter", 0x3D, PalKind::Linear },
@@ -525,7 +586,8 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
     auto read = [&](const std::string& n, uint64_t max = ~0ull) { return ar.read(n, max); };
 
     const auto kinds = pass_kinds();
-    const uint32_t family_trail = crc_key("StaticUncompressed"), family_rigid = crc_key("RigidBody");
+    const uint32_t family_trail = crc_key("StaticUncompressed"), family_rigid = crc_key("RigidBody"), family_static = crc_key("Static"),
+                   family_quake = crc_key("StaticQuake");
     std::unordered_map<uint32_t, uint32_t> palette;   /* name key -> palette entry */
     for (const PaletteTex& p : kPaletteTex) palette[crc_key(p.name)] = p.index;
     auto pal_kind = [](uint32_t idx) { for (const PaletteTex& p : kPaletteTex) if (p.index == idx) return p.kind; return PalKind::Colour; };
@@ -576,9 +638,17 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
             for (const Technique& t : mit->second) {
                 const auto kit = kinds.find(t.pass);
                 Kind k = kit == kinds.end() ? Kind::None : kit->second.kind;
+                const Family fam = t.family == family_static ? Family::Static : t.family == family_quake ? Family::Quake
+                                   : t.family == family_rigid ? Family::Rigid : t.family == family_trail ? Family::Trail : Family::Other;
                 if (k == Kind::Plain) k = t.family == family_trail ? Kind::Lit : t.family == family_rigid ? Kind::Reflection : Kind::None;
                 if (k == Kind::None) { S.skipped++; continue; }
-                if (passes != CataloguePasses::All && kit->second.tier != passes) continue;
+                /* which of its two forms (below) are wanted */
+                bool form[2];
+                for (int v = 0; v < 2; v++) {
+                    const CataloguePasses tier = tier_of(mn, in.lighting, fam, kit->second, v == 1);
+                    form[v] = passes == CataloguePasses::All ? log || tier != CataloguePasses::Never : tier == passes;
+                }
+                if (!form[0] && !form[1]) continue;
                 /* the light term's slot, if the effect has the attribute it arrives in */
                 uint32_t term = 0xFFu;
                 for (const auto& [attr, slot] : t.inputs) if (attr == kTermAttr && slot < 16) term = slot;
@@ -659,7 +729,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                      * HDFURY_NATIVE_GPU_TERM=0: not worth building ahead. */
                     for (int variant = 0; variant < 2; variant++) {
                         const bool gpu = variant == 1;
-                        if (gpu && term == 0xFFu) continue;
+                        if (!form[variant] || (gpu && term == 0xFFu)) continue;
                         const uint64_t vkey = key * 31u + (gpu ? 2u : 1u);
                         /* HDFURY_CATALOGUE_LOG: each pipeline with every model and pass it is for */
                         auto note = [&](uint64_t pipe) {
