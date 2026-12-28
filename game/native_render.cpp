@@ -1294,9 +1294,28 @@ bool arena_alloc(uint64_t n, VkBuffer* buf, uint64_t* off, uint8_t** p)
     return true;
 }
 
+/* What a draw's attribute slots hold: each one's array and format. A mesh is
+ * drawn by several techniques, and two that use the same slots can have
+ * different attributes in them (a ship's shadow on the track has the texture
+ * coordinates one slot down from the lit pass). */
+uint64_t slot_contents(const Record& r, uint32_t mask)
+{
+    const uint32_t* regs = rsx_draw_engine_state()->regs;
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t s = 0; s < 16; s++) {
+        if (!(mask >> s & 1u) || s == r.term_slot) continue;   /* the light term is not stored */
+        const uint32_t fmt = regs[(0x1740u >> 2) + s];
+        uint32_t at = 0;
+        if (r.arr_mask >> s & 1u) at = r.arr[s];
+        else if (!r.arr_mask && (fmt & 0xF0u)) at = regs[(0x1680u >> 2) + s];
+        h = (h ^ at) * 1099511628211ull;
+        h = (h ^ fmt) * 1099511628211ull;
+    }
+    return h;
+}
 const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
 {
-    const uint64_t key = ((uint64_t)r.pos_ea << 32 | r.idx_ea) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)layout.mask << 8 | layout.count);
+    const uint64_t key = (((uint64_t)r.pos_ea << 32 | r.idx_ea) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)layout.mask << 8 | layout.count)) * 31u ^ slot_contents(r, layout.mask);
     auto it = g_wmeshes.find(key);
     if (it != g_wmeshes.end()) {
         WMesh& m = it->second;

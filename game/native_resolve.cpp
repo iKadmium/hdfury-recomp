@@ -570,6 +570,7 @@ void ns_apply(const Resolved& r)
         uint32_t& reg = g_ns->regs[i];
         if (reg == v) continue;
         reg = v;
+        if (m >= 0x1740 && m < 0x1780) continue;       /* the walker has it already (formats_now) */
         if (g_rtouch[i] != g_tgen) { g_rtouch[i] = g_tgen; g_treg.push_back((uint16_t)i); }
         if (m == 0x1EA0) vp = true;                    /* the program's start */
         if (m == 0x1EE0 || m == 0x1FF4) vc = true;     /* in the transform block: point state, outputs */
@@ -577,6 +578,16 @@ void ns_apply(const Resolved& r)
     if (vp) g_ns_gen[0]++;
     if (vc) g_ns_gen[1]++;
     g_nst.ns_apply += tick() - t0;
+}
+/* The vertex inputs a draw's effect turns off, given to the walker at the
+ * draw's marker even when lazy: the Edge builder's words after it set the
+ * formats of the mesh's own, so given later they turned those off too, and a
+ * mesh first fetched then kept (0, 0, 0, 1) for its lightmap coordinates. */
+void formats_now(const Resolved& r)
+{
+    const rsx_dispatch* w = rsx_draw_engine_state();
+    for (auto& [m, v] : r.regs)
+        if (m >= 0x1740 && m < 0x1780 && w->regs[(m >> 2) & 0x7FF] != v) put(m, v);
 }
 void ns_check()
 {
@@ -619,6 +630,7 @@ extern "C" void hdfury_resolve_apply_at(uint32_t id, int last)
         ns_sync();
         if (g_ns_on) { g_ns_on = false; g_nst.broken++; }
     } else if (g_ns_on && lazy()) {   /* kept here; the walker given it later */
+        formats_now(r);
         ns_apply(r);
         g_behind = true;
         g_nst.lazy++;
