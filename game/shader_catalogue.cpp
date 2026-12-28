@@ -23,6 +23,7 @@
 #include <miniz.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <mutex>
@@ -168,13 +169,14 @@ struct Archives {
         return arcs[it->second.first]->read(arcs[it->second.first]->ents[it->second.second], max);
     }
     /* The file whose data holds byte `off` of archive dataNN, or nullptr. */
-    const std::string* file_at(int nn, uint64_t off) const
+    const std::string* file_at(int nn, uint64_t off, bool* start = nullptr) const   /* start: at the file's first byte */
     {
         for (size_t i = 0; i < numbers.size(); i++) {
             if (numbers[i] != nn) continue;
             const auto& st = starts[i];
             auto it = std::upper_bound(st.begin(), st.end(), std::make_pair(off, std::string("\xff")));
             if (it == st.begin()) return nullptr;
+            if (start) *start = std::prev(it)->first == off;
             return &std::prev(it)->second;
         }
         return nullptr;
@@ -773,6 +775,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
 extern "C" unsigned long long hdfury_native_world_draws(void);
 extern "C" void ppu_fs_set_read_observer(void (*fn)(const char* path, uint64_t offset, uint64_t bytes));
 namespace {
+std::atomic<unsigned> g_tracks_read{0};
 std::mutex g_watch_mu;
 Archives* g_watch_ar;
 std::vector<std::string> g_watch_models;
@@ -789,8 +792,10 @@ void on_read(const char* path, uint64_t offset, uint64_t bytes)
     (void)p;
     std::unique_lock<std::mutex> lk(g_watch_mu);
     if (!g_watch_ar) return;
-    const std::string* f = g_watch_ar->file_at((d[4] - '0') * 10 + (d[5] - '0'), offset);
+    bool start = false;
+    const std::string* f = g_watch_ar->file_at((d[4] - '0') * 10 + (d[5] - '0'), offset, &start);
     if (!f || f->size() < 9 || f->compare(f->size() - 9, 9, ".rcsmodel") != 0) return;
+    if (start && f->size() > 15 && f->compare(f->size() - 15, 15, "/track.rcsmodel") == 0) g_tracks_read++;
     const std::string model = *f;
     const bool first = g_watch_seen.insert(model).second;
     if (first) g_watch_models.push_back(model);
@@ -801,6 +806,8 @@ void on_read(const char* path, uint64_t offset, uint64_t bytes)
     if (hook) hook(model);   /* on the reading thread: it may hold the read (shader_job.cpp) */
 }
 }  // namespace
+
+extern "C" unsigned hdfury_tracks_read(void) { return g_tracks_read.load(); }
 
 bool hdfury_catalogue_watch(const std::string& usrdir, std::function<void(const std::string&)> hook)
 {

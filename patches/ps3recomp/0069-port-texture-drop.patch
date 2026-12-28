@@ -1,0 +1,28 @@
+A texture a port uploaded through rsx_draw_engine_texture_upload can be let go
+of (rsx_draw_engine_texture_drop).
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -5369,6 +5369,12 @@
+     if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
+     return eng_texture_upload(location, offset, fmt, w, h, levels, pitch, cube, remap, depth ? depth : 1u, into);
+ }
++/* local patch: the port is done with a texture of its own (the backend
++ * destroys it once no submitted work uses it). */
++void rsx_draw_engine_texture_drop(u32 handle)
++{
++    if (handle && g.be && g.be->texture_release) g.be->texture_release(g.be->user, handle);
++}
+ int rsx_draw_engine_texture_range(u32 location, u32 offset, u32 fmt, u32 w, u32 h, u32 levels, u32 pitch,
+                                   int cube, u32 depth, u32* ea, u32* len)
+ {
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -497,6 +497,7 @@
+  * for writes; 0 when there is none. */
+ u32 rsx_draw_engine_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h, u32 levels, u32 pitch,
+                                    int cube, u32 remap, u32 depth, u32 into);
++void rsx_draw_engine_texture_drop(u32 handle);
+ int rsx_draw_engine_texture_range(u32 location, u32 offset, u32 fmt, u32 w, u32 h, u32 levels, u32 pitch,
+                                   int cube, u32 depth, u32* ea, u32* len);
+ /* The constant blocks an engine draw binds for the current state: VPConst

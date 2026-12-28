@@ -1,0 +1,42 @@
+The object table counted by kind (rsx_vk_native_objects), and in the message
+when it is full.
+
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2884,6 +2884,13 @@
+  * device is picked, the 4096 Vulkan guarantees before. */
+ static u32 vk_max_dim(void) { return s_vk.max_dim ? s_vk.max_dim : 4096u; }
+ 
++/* The engine's objects by kind: free, colour targets, depth targets,
++ * textures (a port's own among them), views (local patch). */
++void rsx_vk_native_objects(u32 n[5])
++{
++    memset(n, 0, 5 * sizeof n[0]);
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) n[s_eobj[i].kind]++;
++}
+ static u32 vk_eng_alloc(void)
+ {
+     /* Hand out slots round-robin rather than lowest-first, so a handle the
+@@ -2897,7 +2904,11 @@
+             return i;
+         }
+     }
+-    VK_LOG("engine: object table full (%d)\n", VK_ENG_MAX_OBJ);
++    {   /* what fills it (local patch) */
++        u32 n[5];
++        rsx_vk_native_objects(n);
++        VK_LOG("engine: object table full (%d): %u colour targets, %u depth, %u textures, %u views\n", VK_ENG_MAX_OBJ, n[1], n[2], n[3], n[4]);
++    }
+     return 0;
+ }
+ 
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -213,6 +213,7 @@
+  * view destroyed i-th (a ring of the last 256): anything a port caches that
+  * names one (descriptor sets, framebuffers) is stale. Batches in flight may
+  * still use such objects: let them finish before freeing any. */
++void rsx_vk_native_objects(u32 n[5]);   /* the object table by kind: free, colour, depth, texture, view */
+ u32 rsx_vk_native_generation(void);
+ VkImageView rsx_vk_native_dead_view(u32 i);
+ /* The guest's pixel counter and native passes: _arm before each pass begins

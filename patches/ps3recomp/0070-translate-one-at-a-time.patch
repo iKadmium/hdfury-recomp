@@ -1,0 +1,37 @@
+Translating programs: one at a time, whichever thread asks. The decompilers
+build their text in static buffers, and only rsx_engine_translate_state (a
+port on another thread) took a lock: a port and the engine translating at once
+mixed two programs.
+
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2897,6 +2897,12 @@
+     int vi = 1, fi = 1;
+     u32 nconst = 0;
+     u32 dbz_bit = 0;
++    /* One at a time (local patch): the decompilers build a program's text in
++     * static buffers, and a port may translate on a thread of its own
++     * (rsx_engine_translate_state) while the engine does here. Unlocked, each
++     * could take the other's half-written program. */
++    static volatile int lock;
++    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) { }
+     if (in->fixed) {
+         snprintf(vs, vs_size, "%s", kEngFixedVS);
+         snprintf(ps, ps_size, "%s", kEngFixedPS);
+@@ -2943,6 +2949,7 @@
+             }
+         }
+     }
++    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+     *vi_out = vi; *fi_out = fi; *nconst_out = nconst; *dbz_bit_out = dbz_bit;
+ }
+ 
+@@ -5307,7 +5314,7 @@
+                                const u8* fp, u32 fp_size, u32 rt_count, int volumes,
+                                rsx_engine_state_translation* out)
+ {
+-    static volatile int lock;   /* the decompilers keep settings between calls */
++    static volatile int lock;   /* callers of this, one at a time (fpc below); tr_generate has its own */
+     while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) { }
+     int rc = -1;
+     rsx_dsp_texture tex[RSX_DSP_NUM_TEXTURES];
