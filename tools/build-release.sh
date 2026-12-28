@@ -83,6 +83,7 @@ root=$PWD   # the repository: /workspace in the dev container, the checkout on t
 for p in "$@"; do
     stage=$(mktemp -d)
     cp LICENSE README.md "$stage/"
+    python3 tools/third-party-notices.py "${p%%-*}" "$stage/THIRD-PARTY-NOTICES.txt"
     printf "hdfury-recomp %s\ncommit %s\ntarget %s\n" "$name" "$sha" "$p" > "$stage/BUILD.txt"
     pkg=hdfury-recomp-$name-${p%-release}
     case $p in

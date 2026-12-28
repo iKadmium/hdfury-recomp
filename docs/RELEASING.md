@@ -26,7 +26,9 @@ use; `HDFURY_RELEASE_DIR` names another (absolute paths like
 the script refuses a clone with uncommitted changes.
 
 What it makes, for Windows x64, Linux x64 and Linux arm64: the game and
-`hdfury-setup`, stripped, with LICENSE, README and BUILD.txt (the commit):
+`hdfury-setup`, stripped, with LICENSE, README, BUILD.txt (the commit) and
+THIRD-PARTY-NOTICES.txt (`tools/third-party-notices.py`: the licences of the
+libraries in that package; the APK has it and LICENSE in its assets):
 `hdfury-recomp-<tag>-windows-x64.zip`, and `hdfury-recomp-<tag>-linux-x64.AppImage`
 and `-linux-arm64.AppImage` (tools/make-appimage.sh), plus `SHA256SUMS`.
 

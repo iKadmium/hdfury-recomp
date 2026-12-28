@@ -115,6 +115,8 @@ Shown at start once the data is there.
 - **Settings**.
 - **About**: version, licences (GPL-3.0, the libraries), where the data and
   saves are.
+- **Credits**: one page, who made this possible and what for
+  (`screens/credits.rml`; the README has the same list). Back returns.
 - **Quit** (desktop only; Android leaves through the system).
 
 ### 3. Settings

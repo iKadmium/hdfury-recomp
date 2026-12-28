@@ -45,6 +45,9 @@ jobs:
       - name: Make checkout writable
         run: chmod -R a+rwX .
 
+      - name: Third-party notices are complete
+        run: python3 tools/third-party-notices.py --check
+
       - name: Configure
         run: tools/dev.sh cmake --preset ${{ matrix.preset }}
 

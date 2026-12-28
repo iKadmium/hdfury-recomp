@@ -98,6 +98,19 @@ body.touch .f.on .small { color: #a3b0c2; }
 .glyph.key { background-color: transparent; color: #e9eef5; border: 2dp #a3b0c2; border-radius: 6dp; line-height: 30dp; }
 body.touch .glyph { display: none; }
 
+.hint.f.on, body.touch .hint.f.on { background-color: transparent; color: #e9eef5; }
+
+/* Credits: who, and what for */
+.credits { display: flex; flex-direction: row; margin-top: 6dp; }
+.credits .col { flex: 1 1 0; margin-right: 40dp; }
+.cr { margin-bottom: 14dp; }
+.cr .who { display: block; font-family: "Chakra Petch"; font-weight: 600; font-size: 24dp; line-height: 1.2; }
+.cr .what { display: block; font-size: 20dp; line-height: 1.25; color: #a3b0c2; }
+.cr.lead { margin-bottom: 26dp; }
+.cr.lead .who { font-size: 32dp; color: #f4b740; }
+.cr.lead .what { font-size: 22dp; }
+.fine { font-size: 20dp; color: #a3b0c2; }
+
 /* the menu over the game: the frame dimmed, a panel on the left */
 body.overlay { background-color: #0b101799; flex-direction: row; }
 .panel {

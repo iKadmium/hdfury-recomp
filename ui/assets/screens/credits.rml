@@ -1,0 +1,35 @@
+<rml>
+<head>
+    <title>Credits</title>
+    <link type="text/rcss" href="menus.rcss"/>
+</head>
+<!-- The README's "Credits" has the same list: change both. -->
+<body>
+    <div class="content">
+        <div class="eyebrow">CREDITS</div>
+        <div class="title">Made possible by</div>
+        <div class="credits">
+            <div class="col">
+                <div class="cr lead"><span class="who">Studio Liverpool</span><span class="what">WipEout HD and Fury, the game itself</span></div>
+                <div class="cr lead"><span class="who">ps3recomp</span><span class="what">By Ned Heller and contributors: our foundation</span></div>
+                <div class="cr lead"><span class="who">RPCS3</span><span class="what">The PS3 emulator we check ourselves against</span></div>
+                <div class="cr lead"><span class="who">Jesse Higginson</span><span class="what">Chief AI Wrangler. Makes demands, throws tokens at Claude until the work gets done, then says "Yes please"</span></div>
+                <div class="fine">Not made or endorsed by Sony.<br/>This port is free software (GPL 3). Its source, and every licence: github.com/iKadmium/hdfury-recomp</div>
+            </div>
+            <div class="col">
+                <div class="cr"><span class="who">SDL</span><span class="what">The window, controllers and sound</span></div>
+                <div class="cr"><span class="who">RmlUi and FreeType</span><span class="what">These menus and their text</span></div>
+                <div class="cr"><span class="who">glslang and SPIRV-Tools</span><span class="what">Building the shaders</span></div>
+                <div class="cr"><span class="who">minimp3</span><span class="what">Playing the music</span></div>
+                <div class="cr"><span class="who">FFmpeg and PPSSPP</span><span class="what">The ATRAC3 sound decoder</span></div>
+                <div class="cr"><span class="who">Mbed TLS, miniz and stb</span><span class="what">Reading the game's files</span></div>
+                <div class="cr"><span class="who">Braille Institute, Cadson Demak</span><span class="what">The fonts</span></div>
+            </div>
+        </div>
+    </div>
+    <div class="hints">
+        <span class="left"></span>
+        <div class="hint f" id="back"><span class="glyph" id="glyph-back">B</span><span>Back</span></div>
+    </div>
+</body>
+</rml>

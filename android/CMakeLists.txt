@@ -93,6 +93,8 @@ set_property(TARGET hdfury-debug-keystore PROPERTY OUTPUT "${_keystore}")
 set(_work "${CMAKE_CURRENT_BINARY_DIR}/intermediates/apk")
 set(_unaligned "${CMAKE_CURRENT_BINARY_DIR}/intermediates/hdfury-unaligned.apk")
 file(MAKE_DIRECTORY "${_work}")
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+file(GLOB _licenses CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/packaging/licenses/*.txt")
 add_custom_command(
     OUTPUT "${_unaligned}"
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_work}/lib"
@@ -102,8 +104,13 @@ add_custom_command(
     COMMAND "${CMAKE_STRIP}" --strip-debug -o "${_work}/lib/${ANDROID_ABI}/libmain.so" "$<TARGET_FILE:hdfury>"
     COMMAND SdlAndroid::zip -q -j "${_unaligned}" "${_work}/classes.dex"
     COMMAND SdlAndroid::zip -q "${_unaligned}" "lib/${ANDROID_ABI}/libmain.so"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_work}/assets"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_SOURCE_DIR}/LICENSE" "${_work}/assets/LICENSE"
+    COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/third-party-notices.py" android "${_work}/assets/THIRD-PARTY-NOTICES.txt"
+    COMMAND SdlAndroid::zip -q "${_unaligned}" "assets/LICENSE" "assets/THIRD-PARTY-NOTICES.txt"
     WORKING_DIRECTORY "${_work}"
     DEPENDS hdfury "$<TARGET_FILE:hdfury>" "${_dexdir}/classes.dex" "$<TARGET_PROPERTY:hdfury-apk-linked,OUTPUT>"
+        "${CMAKE_SOURCE_DIR}/tools/third-party-notices.py" ${_licenses}
     VERBATIM)
 add_custom_target(hdfury-apk-unaligned DEPENDS "${_unaligned}")
 add_dependencies(hdfury-apk-unaligned hdfury-dex hdfury-apk-linked)
