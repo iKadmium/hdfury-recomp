@@ -286,9 +286,19 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
     open_gamepads(m.nav);
 
     SettingsScreen settings;
+    Rml::ElementDocument* credits = nullptr;   /* the credits page, while open */
     LauncherChoice choice = LauncherChoice::Quit;
+    auto close_credits = [&] {
+        m.nav.detach();
+        credits->Close();
+        credits = nullptr;
+        doc->Show();
+        m.nav.attach(doc);
+        m.nav.set_focus(2);   /* back on Credits */
+    };
 
-    /* The screen on top gets the action: Settings when open, else the launcher. */
+    /* The screen on top gets the action: Settings or Credits when open, else
+     * the launcher. */
     auto apply = [&](Action a) {
         if (a == Action::None) return;
         if (settings.is_open()) {
@@ -298,6 +308,10 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
                 m.nav.attach(doc);
                 m.nav.set_focus(1);   /* back on Settings */
             }
+            return;
+        }
+        if (credits) {   /* one page: any way of leaving it leaves it */
+            if (a == Action::Back || a == Action::Confirm) close_credits();
             return;
         }
         switch (a) {
@@ -312,6 +326,16 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
         if (settings.is_open() || m.nav.picked.empty()) return false;
         const std::string picked = m.nav.picked;
         m.nav.picked.clear();
+        if (credits) { close_credits(); return false; }   /* Back, clicked */
+        if (picked == "credits") {
+            if ((credits = m.ctx->LoadDocument("screens/credits.rml"))) {
+                m.nav.detach();
+                doc->Hide();
+                credits->Show();
+                m.nav.attach(credits);
+            }
+            return false;
+        }
         if (picked != "settings") {
             choice = picked == "play" ? LauncherChoice::Play : LauncherChoice::Quit;
             return true;
@@ -338,6 +362,7 @@ LauncherChoice Shell::run_launcher(const LauncherInfo& info)
     if (!loop([&]() -> FocusList& { return settings.is_open() ? settings.nav : m.nav; }, apply, frame)) choice = LauncherChoice::Quit;
     settings.close();
     m.nav.detach();
+    if (credits) credits->Close();
     doc->Close();
     return choice;
 }

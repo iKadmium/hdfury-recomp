@@ -20,6 +20,7 @@ data and building it are covered in the top-level README, under "Getting started
 | `release.sh` | Builds a release on the build machine over SSH and publishes it on GitHub. |
 | `build-release.sh` | Builds the release packages locally (`release.sh` runs it remotely). |
 | `make-appimage.sh` | Packages a Linux build as an AppImage. |
+| `third-party-notices.py` | Writes a package's THIRD-PARTY-NOTICES.txt. Add new libraries here, in the README's Credits and in the Credits page. |
 
 ## Build helpers (called by CMake)
 
