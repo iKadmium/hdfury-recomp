@@ -838,9 +838,10 @@ two reasons, both in the draw engine:
   them packed. Particles are a few pixels across, so they nearly always use
   those levels (patch 0075).
 
-Mean brightness over 60 captures, a second apart: 28.6 in RPCS3, 28.2 here
-(9.3 with patch 0073 alone). The ship's path is random, so compare many
-captures, not pairs.
+Mean brightness over 60 captures, a second apart: 9.3 with patch 0073 alone,
+28.2 and 24.6 with both; RPCS3 with "Write Color Buffers" on, 34.9 and 35.7.
+It looks the same but may still be somewhat dimmer. The ship's path is random,
+so compare many captures, not pairs.
 
 Decoding 220,000 vertices a frame cost 8 to 15 ms on the laptop, so a very
 large draw whose arrays nobody has written since (the write watch says) is kept
