@@ -306,7 +306,7 @@ set(HDFURY_SOURCES
     ms_dsp_overlays.cpp
     ms_dsp_native.cpp
     ms_mixer_native.cpp
-    dynres.cpp
+    scene_width.cpp
     frame_timeline.cpp
     frame_map.cpp
     native_capture.cpp
@@ -369,7 +369,7 @@ target_link_libraries(hdfury PRIVATE hdfury_lifted)
 # func_X_lifted; game code defines func_X and calls func_X_lifted for what it
 # does not handle. Only the defining chunks recompile when this list changes.
 set(HDFURY_PPU_OWNED
-    003AC430    # did the last flip keep up (dynres.cpp: HDFURY_DYNRES)
+    003AC430    # did the last flip keep up (scene_width.cpp)
     003A6880    # Edge submission builder (edge_submit.cpp)
     0004DF2C    # ship reflection maps from light probes (light_probes.cpp)
     00479C50    # the Wws job queue barrier: a batch returned (light_probes.cpp)
