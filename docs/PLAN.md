@@ -761,6 +761,21 @@ to **02.51**) into native executables, built on
        180% against 6.1/8.1 lifted at 165% (the clock fell, so that pair
        overstates it). Still open: whether WipEout ever applies a
        non-flat per-voice response (filtering or reverb) in that domain.
+       Not working on silence (2026-12-28, branch audio/mixer-cheaper). In a
+       race 85% of the forward FFTs and 64% of the output ones had nothing but
+       zeros in, and so did 68% of the compressor's calls and up to half of
+       the equaliser's: each is now recognised, and only its state kept up.
+       Also native: a voice added into a channel (four copies of one loop,
+       0xF728/10578/11FE0/122D0; nothing to do at gain 0, which with stereo
+       output most are), the reverb's aux return, and the plugins' entry
+       calls (three stored words, ~3.5 us each interpreted). Fills are one
+       memset. Shadow: mix 1.1e-7 over 1.26M calls; aux return and para EQ
+       exact; entries 300,000 of 300,000. Old and new switched every 2 s
+       within one race, the mixer thread's own cycles (AUDIO_ROUND_LOG, patch
+       0077): 37% and 27% fewer in two races. Wall time per round, or two
+       separate races, told nothing: the laptop's clock moved by more. The
+       profile is flat now; the largest is the reverb, 3% of the thread's
+       time.
        Tried and dropped: waiting for a late block while the device queue has
        slack. The mixer is short on throughput, not jittery, so waiting only
        drained the queue and traded gaps for device underruns.

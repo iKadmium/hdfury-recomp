@@ -174,6 +174,29 @@ inline float fnms(float a, float b, float c) { return g_exact ? sum2(-((double)f
  * As the plugin does it, the whole buffer (nch channels of n, planar) runs as
  * ONE stream -- channel 1 starts from channel 0's tail -- and only the history
  * at the end of channel 0 is kept for the next block. In place is fine. */
+/* n floats of local store, all zero bits? Most buses carry nothing most of
+ * the time: an effect with no sound in and none remembered has none out. */
+bool ls_silent(const spu_context* c, uint32_t a, uint32_t n)
+{
+    if (a + 4 * n > SPU_LS_SIZE) return false;
+    const uint8_t* p = c->ls + a;
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint32_t w[16], any = 0;
+        memcpy(w, p + 4 * i, sizeof w);
+        for (int k = 0; k < 16; k++) any |= w[k];
+        if (any) return false;
+    }
+    for (; i < n; i++) if (ls32(c, a + 4 * i)) return false;
+    return true;
+}
+/* Biquad k at blk remembers nothing (its last two inputs and outputs)? */
+bool biquad_quiet(uint32_t blk, uint32_t k)
+{
+    const uint32_t h = blk + 8u * k;
+    return vmf(h + 0xC0) == 0 && vmf(h + 0xC4) == 0 && vmf(h + 0x100) == 0 && vmf(h + 0x104) == 0;
+}
+
 void biquad_core(const float* in, float* out, uint32_t blk, uint32_t k, uint32_t n, uint32_t nch)
 {
     const uint32_t co = blk + 12u * k, h = blk + 8u * k;
@@ -238,6 +261,11 @@ void para_eq(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, 
     uint32_t n, nch; shape(c, mctx, &n, &nch);
     const uint32_t blk = ls32(c, params) + 384u * (uint32_t)(idx >> 1), sub = 4u * (uint32_t)(idx & 1);
     const uint32_t bands = ls32(c, params + 4 + 4 * (uint32_t)idx);
+    if (ls_silent(c, in, nch * n)) {
+        bool quiet = true;
+        for (uint32_t k = 0; k < 4; k++) if (bands & (1u << k)) quiet &= biquad_quiet(blk, sub + k);
+        if (quiet) { memset(out, 0, 4 * nch * n); *n_out = nch * n; return; }
+    }
     load_in(c, in, out, nch * n);
     for (uint32_t k = 0; k < 4; k++)
         if (bands & (1u << k)) biquad_core(out, out, blk, sub + k, n, nch);
@@ -303,7 +331,9 @@ void mcomp_gain(const spu_context* c, uint32_t in, uint32_t params, uint32_t mct
     vmf_put_if(rec + 32, g);
     vmf_put_if(rec + 36, gm);
     const int32_t lo = (int32_t)vm32(rec + 4), hi = (int32_t)vm32(rec + 8);
-    for (uint32_t i = 0; i < 1024; i++) {
+    const bool quiet = ls_silent(c, in, 1024);
+    if (quiet) memset(out, 0, 4096);
+    for (uint32_t i = 0; i < 1024 && !quiet; i++) {
         const int32_t label = (int32_t)(16 * (i >> 5) + ((i >> 1) & 1));
         const float x = lsf(c, in + 4 * i);
         out[i] = (label >= lo && label <= hi) ? x * gm : x;
@@ -323,9 +353,16 @@ void mcomp_level(const spu_context* c, uint32_t in, uint32_t params, uint32_t mc
     if (variant == 1) {
         const int32_t lo = (int32_t)vm32(rec + 4), hi = (int32_t)vm32(rec + 8);
         float acc[4] = { 0, 0, 0, 0 };
-        for (uint32_t i = 0; i < 1024; i++) {
+        const bool quiet = ls_silent(c, in, 1024);
+        if (quiet) memset(out, 0, 4096);
+        for (uint32_t i = 0; i < 1024 && !quiet; i++) {
             const float x = lsf(c, in + 4 * i);
             out[i] = x;
+            if ((i & 31) == 0 && ((int32_t)(i >> 1) > hi || (int32_t)(i >> 1) + 23 < lo)) {   /* a step of none of its bins */
+                for (uint32_t k = 1; k < 32; k++) out[i + k] = lsf(c, in + 4 * (i + k));
+                i += 31;
+                continue;
+            }
             /* The bin each sample counts as, as the plugin's software-pipelined
              * loop labels them: 32 samples (16 complex bins) per step, but from
              * the second step on, its last 16 samples carry the next step's
@@ -352,12 +389,66 @@ void mcomp1(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, f
 void mcomp2(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out) { mcomp_level(c, in, params, mctx, out, n_out, 2); }
 
 struct Plugin { uint32_t hdr[4]; uint32_t process; const char* name; void (*fn)(const spu_context*, uint32_t, uint32_t, uint32_t, float*, uint32_t*); };
+/* aux return: a bus gets back what the voices sent it. params: its block in
+ * main memory -- a slot buffer's address at +20 and a gain at +52, a word a
+ * channel. out = in * gain + slot, and the slot is left cleared for the next
+ * round (its first count samples; the plugin's DMA is 4 KB in, count out).
+ * r6 is the plugin's copy of the slot; the mixer's context counts the bytes
+ * moved, in at +32 and out at +36. */
+void aux_return(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+{
+    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
+    const uint32_t blk = ls32(c, params), count = ls32(c, mctx + 44), slot = vm32(blk + 20 + 4 * (uint32_t)idx);
+    const uint32_t copy = c->gpr[6]._u32[0] & (SPU_LS_SIZE - 1), n = (((count >> 2) + 15u) & ~15u) * 4u;
+    if ((int32_t)count < 4 || n > 1024 || !slot || (slot & 15) || copy + 4096 > SPU_LS_SIZE) { *n_out = ~0u; return; }
+    const float gain = vmf(blk + 52 + 4 * (uint32_t)idx);
+    for (uint32_t i = 0; i < n; i++) out[i] = rv::fma(lsf(c, in + 4 * i), gain, vmf(slot + 4 * i));
+    *n_out = n;
+    if (!g_commit_state) return;
+    uint8_t* const ls = const_cast<uint8_t*>(c->ls);
+    memcpy(ls + copy, vm_base + slot, 4096);
+    memset(ls + copy, 0, 4 * n);
+    memcpy(vm_base + slot, ls + copy, 4 * count);
+    auto add = [&](uint32_t a, uint32_t v) { v += ls32(c, a); ls[a] = (uint8_t)(v >> 24); ls[a + 1] = (uint8_t)(v >> 16); ls[a + 2] = (uint8_t)(v >> 8); ls[a + 3] = (uint8_t)v; };
+    add(mctx + 32, 128 + 4096);
+    add(mctx + 36, 4 * count);
+}
+
+/* A plugin's entry: three words at r3 for the mixer, its functions' addresses
+ * (none, or an empty one) and 1. Two compilations of the same few
+ * instructions, called before nearly every process call; known by their code,
+ * which has the process function's place in an ila. */
+int entry_hook(spu_context* ctx)
+{
+    const uint32_t pc = ctx->pc;
+    if (pc + 0x60 > SPU_LS_SIZE) return 0;
+    auto w = [&](uint32_t k) { return ls32(ctx, pc + 4 * k); };
+    const uint32_t first = w(0);
+    uint32_t none, at;
+    if (first == 0x40800010u) {
+        if (w(1) != 0x3400018Fu || w(4) != 0x42005413u || w(5) != 0x33000092u || (w(6) & 0xFE00007Fu) != 0x4200000Du ||
+            w(12) != 0x080489CFu || w(21) != 0x28820184u || w(22) != 0x35000000u) return 0;
+        none = 0; at = pc + 0x18 - 0xA8;
+    } else if (first == 0x42005014u) {
+        if (w(1) != 0x33000093u || w(2) != 0x42004812u || w(3) != 0x3400018Fu || (w(6) & 0xFE00007Fu) != 0x4200000Du ||
+            w(8) != 0x0804CA4Fu || w(22) != 0x28820184u || w(23) != 0x35000000u) return 0;
+        at = pc + 8 - 0xA0; none = at + 0x90;
+    } else return 0;
+    const uint32_t to = ctx->gpr[3]._u32[0] & (SPU_LS_SIZE - 1), process = at + (w(6) >> 7 & 0x3FFFFu);
+    if ((to & 3) || to + 12 > SPU_LS_SIZE) return 0;
+    const uint32_t v[3] = { none, process, 1 };
+    for (int k = 0; k < 3; k++) for (int b = 0; b < 4; b++) ctx->ls[to + 4 * k + b] = (uint8_t)(v[k] >> (24 - 8 * b));
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+    return 1;
+}
+
 const Plugin kPlugins[] = {
     { { 0x423A8402u, 0x43429882u, 0x43554102u, 0x422E2382u }, 0x70,  "softclip", softclip },
     { { 0x4247C002u, 0x43C3EA82u, 0x43C75102u, 0x43589F82u }, 0x350, "filter",   filter },
     { { 0x420B6202u, 0x42CDF482u, 0x42F11F02u, 0x424FC782u }, 0x358, "para_eq",  para_eq },
     { { 0x42805002u, 0x43B75282u, 0x42C06D02u, 0x422D9B82u }, 0xA98, "mcomp",    mcomp1 },
     { { 0x420FFA02u, 0x43DFEE82u, 0x42EB9902u, 0x425B0F82u }, 0xAF0, "mcomp2",   mcomp2 },
+    { { 0x432D0A02u, 0x42ED1682u, 0x43BD2B02u, 0x42352582u }, 0x70,  "aux_return", aux_return },
 };
 
 /* Shadow comparison: the native result waits until the plugin has run. */
@@ -969,6 +1060,7 @@ int native_hook(spu_context* ctx)
     }
     if (pc < kSlot || pc >= kSlotEnd) return 0;
     static const char* only = getenv("HDFURY_MSDSP_ONLY");   /* comma list of plugin names */
+    if (g_mode == 2 && !only && entry_hook(ctx)) return 1;
     FtzScope ftz;
     if (g_mode && (!only || strstr(only, "reverb")) && rvb_hook(ctx)) return 1;
     if (g_mode && (!only || strstr(only, "aux_send")) && aux_hook(ctx)) return 1;

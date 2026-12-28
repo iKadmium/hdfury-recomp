@@ -1,0 +1,24 @@
+AUDIO_ROUND_LOG also gives the CPU cycles the mixer thread itself used in the
+round: its wall time counts whatever ran in its place too, and says little
+about a change to the mixer.
+
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -1518,12 +1518,16 @@
+     /* AUDIO_ROUND_LOG=1: every round of task 0 (enter time and how long it
+      * ran), on the QPC microsecond timeline cellAudio's late blocks use. */
+     static _Thread_local unsigned long long s_round_exit_us;
++    static _Thread_local unsigned long long s_round_cycles;   /* the thread's own: not what others took from it */
+     { static int on = -1; if (on < 0) on = getenv("AUDIO_ROUND_LOG") ? 1 : 0;
+       { static int st = -1; if (st < 0) st = getenv("PS3_SAMPLE_TASK") ? 1 : 0;
+         if (st && taskId == 0) g_samp_task_tid = GetCurrentThreadId(); }
+       if (on && taskId == 0) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
+         const unsigned long long us = (unsigned long long)(t.QuadPart / (f.QuadPart / 1000000));
+-        fprintf(stderr, "[round] %llu ts=%08X ran %llu%c", us, taskset_ea, s_round_exit_us ? us - s_round_exit_us : 0ull, 10); } }
++        ULONG64 cyc = 0; QueryThreadCycleTime(GetCurrentThread(), &cyc);
++        fprintf(stderr, "[round] %llu ts=%08X ran %llu kcycles %llu%c", us, taskset_ea, s_round_exit_us ? us - s_round_exit_us : 0ull,
++                s_round_cycles ? (unsigned long long)(cyc - s_round_cycles) / 1000 : 0ull, 10);
++        s_round_cycles = cyc; } }
+ #endif
+     { extern unsigned long long ps3_ms_now(void);
+       unsigned long long _now = ps3_ms_now();
