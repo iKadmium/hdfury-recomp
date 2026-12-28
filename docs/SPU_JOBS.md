@@ -294,8 +294,28 @@ MP3's stereo layer is 0.50-0.52 of the standard downmix of the jobs' 5.1,
 hence the gain. The LibMP3 workload no longer runs.
 
 Seen on the way (both decoders): the game decodes ~41.7 frames a second in
-the menus (real time) but ~15-20 a second in a race, apparently paced by its
-frame rate -- not yet looked into (HDFURY_MP3_STATS=1).
+the menus (real time) but ~15-20 a second in a race (HDFURY_MP3_STATS=1): the
+mixer short of CPU, see Races below.
+
+**Stereo and surround files (2026-12-28).** The game has two MP3s of every
+tune, `*_stereo` and `*_surround`, and plays the one for the audio output it is
+told of. It was told of 5.1, so it played the surround ones, and the native
+decoder their stereo layer with a gain by ear. That is another mix: the HD
+menu's does not line up with the stereo file (best correlation 0.35, within
+0.2 s) and is 8 dB quieter before the gain (issue #76, "HD menu music is the
+wrong mix"). The game is now told of stereo only (patch 0076, `cellAudioOut_host_stereo_only`; `HDFURY_SURROUND=1`
+for before). A stereo stream has 2 channels a frame (count 2304) and needs no
+gain: `HDFURY_MP3=shadow` against the game's own jobs, level 1.000,
+correlation 1.0000. The menus' mix (`AUDIO_WAV`) against the files: the Fury
+menu 1.00, the HD menu 0.94 to 1.00.
+
+**Races** play the tune straight through, in order; the game does not pick
+parts of it (its "Music effects" option, on by default, may filter it). What is heard is the
+mixer missing deadlines when the CPU is slow: the tune stops for each late
+block and goes on from there. On the laptop with its clock at 47%, at about
+34 fps: 21 frames a second decoded instead of 41.7. The same race held to
+30 fps, with the CPU that frees: 34 to 42. The menu at 30 fps: 41.7, none
+late. So it follows the CPU, not the frame rate.
 
 ## LightProbes: each ship's reflection map (native, game/light_probes.cpp)
 

@@ -6,16 +6,19 @@
  *   guest 0x005C1500  feed(stream, data, size <= 8192): MP3 bytes in; the
  *                     stream record (132 bytes) gets +0x8 = size, +0xC = 0.
  *   guest 0x005C13C8  decode_frame(stream, pcm, &count, &pos): one MP3 frame
- *                     out, through a "LibMP3 stereo job" (55 KB SPU module)
- *                     and a "LibMP3 surround job" (105 KB): 1152 samples of
- *                     6 channels, big-endian float, count = 6912; pos = the
- *                     record's +0xC; returns 1 when the fed chunk is used up
- *                     (feed more), else 0.
- * The music is 192 kbps 48 kHz joint-stereo MP3; the surround job rebuilds
- * 5.1 from MP3 Surround side data (channels 0/1 front left/right, 2 centre,
- * 3 LFE, 4/5 surrounds). The host plays stereo, so the native path writes
- * the decoded left/right into channels 0/1 and silence into the rest (true
- * 5.1 would need the MP3 Surround reconstruction: later, if ever).
+ *                     out, through a "LibMP3 stereo job" (55 KB SPU module):
+ *                     1152 samples of 2 channels, big-endian float, count =
+ *                     2304; pos = the record's +0xC; returns 1 when the fed
+ *                     chunk is used up (feed more), else 0. For a surround
+ *                     stream (the record's byte +1) a "LibMP3 surround job"
+ *                     (105 KB) follows: 6 channels, count = 6912.
+ * The game has two files of every tune, 48 kHz joint-stereo MP3: a stereo
+ * one, and a surround one whose 5.1 the surround job rebuilds from MP3
+ * Surround side data (channels 0/1 front left/right, 2 centre, 3 LFE, 4/5
+ * surrounds). It plays the one for the system it is told of: here stereo
+ * (main.cpp, cellAudioOut_host_stereo_only). With HDFURY_SURROUND=1 it plays
+ * the surround files, and the native path writes their stereo layer, another
+ * mix than the stereo file's, into channels 0/1 and silence into the rest.
  *
  * HDFURY_MP3=native (default) | shadow | 0:
  *   native  decode here; the jobs never run.
@@ -26,10 +29,10 @@
  *   0       the game's jobs only.
  * HDFURY_MP3_LOG=<n>: log the first n feeds and decodes.
  * HDFURY_MP3_STATS=1: decode calls per second, every 5 s, in any mode. Real
- * time is 41.7 (1152-sample frames at 48 kHz): the menus run at that; in a
- * race the game decodes ~15-20 a second, with its own jobs as natively --
- * its music loop seems paced by the game's frame rate.
- * HDFURY_MP3_GAIN=<x>: the output gain (default 1.96, below).
+ * time is 41.7 (1152-sample frames at 48 kHz). Less in a race is the mixer
+ * missing its deadlines on a slow CPU (AUDIO_RATE's late blocks), heard as
+ * gaps; it is not tied to the frame rate (docs/SPU_JOBS.md).
+ * HDFURY_MP3_GAIN=<x>: a surround stream's output gain (default 1.96, below).
  *
  * minimp3 (CC0) is vendored in external/minimp3 (see its README.md).
  */
@@ -84,7 +87,7 @@ constexpr int kStreams = 8;
 constexpr int kFrame = 1152;
 constexpr int kOutCh = 6;
 
-/* The MP3's stereo layer is ~0.51 of the level a stereo listener got from
+/* A surround file's stereo layer is ~0.51 of the level a stereo listener got from
  * the jobs' 5.1 through the standard downmix (front + 0.707 centre + 0.707
  * surround), steady across tracks (shadow mode measured 0.50-0.52); the gain
  * puts the music back where it was against the sound effects.
@@ -120,6 +123,9 @@ uint32_t record_of(ppu_context* ctx, uint32_t idx)
     return be32(be32(t - 0x7FFCu)) + idx * 132u;
 }
 
+/* The channels a frame is asked for in: 6 of a surround stream, else 2. */
+int channels_of(uint32_t rec) { return vm_base[rec + 1] ? kOutCh : 2; }
+
 /* One frame from the stream's bytes: samples per channel (0 when it needs
  * more input), into s.pcm; channels in *ch. */
 int decode_one(Stream& s, int* ch)
@@ -146,17 +152,17 @@ void feed_bytes(Stream& s, uint32_t data, uint32_t size)
     s.used = 0;
 }
 
-void shadow_compare(Stream& s, uint32_t pcm, int n, int ch, int idx)
+void shadow_compare(Stream& s, uint32_t pcm, int n, int ch, int idx, int out)
 {
     for (int i = 0; i < n; i++) {
         const float nl = s.pcm[i * ch], nr = s.pcm[i * ch + (ch > 1)];
-        const float jl = bef(pcm + 4u * (uint32_t)(i * kOutCh)), jr = bef(pcm + 4u * (uint32_t)(i * kOutCh + 1));
+        const float jl = bef(pcm + 4u * (uint32_t)(i * out)), jr = bef(pcm + 4u * (uint32_t)(i * out + 1));
         s.s_nn += (double)nl * nl + (double)nr * nr;
         s.s_jj += (double)jl * jl + (double)jr * jr;
         s.s_nj += (double)nl * jl + (double)nr * jr;
         s.nat.push_back(nl); s.job.push_back(jl);
-        float c[kOutCh];
-        for (int k = 0; k < kOutCh; k++) c[k] = bef(pcm + 4u * (uint32_t)(i * kOutCh + k));
+        float c[kOutCh] = {};
+        for (int k = 0; k < out; k++) c[k] = bef(pcm + 4u * (uint32_t)(i * out + k));
         /* what a stereo listener gets from the 5.1: the standard downmix (LFE
          * dropped), and the one this port's cellAudio applies */
         const double il = c[0] + 0.707 * c[2] + 0.707 * c[4], ir = c[1] + 0.707 * c[2] + 0.707 * c[5];
@@ -238,7 +244,8 @@ void (func_005C13C8)(ppu_context* ctx)
         std::lock_guard<std::mutex> g(g_lock);
         int ch = 2;
         const int n = decode_one(g_s[idx], &ch);
-        if (n && be32(pcount) == (uint32_t)(n * kOutCh)) shadow_compare(g_s[idx], pcm, n, ch, (int)idx);
+        const int out = channels_of(rec);
+        if (n && be32(pcount) == (uint32_t)(n * out)) shadow_compare(g_s[idx], pcm, n, ch, (int)idx, out);
         return;
     }
     /* native */
@@ -250,12 +257,13 @@ void (func_005C13C8)(ppu_context* ctx)
     std::lock_guard<std::mutex> g(g_lock);
     Stream& s = g_s[idx];
     int ch = 2;
-    const int n = decode_one(s, &ch);
+    const int n = decode_one(s, &ch), out = channels_of(rec);
+    const float gain = out == 2 ? 1.0f : out_gain();
     for (int i = 0; i < n; i++) {
         const float l = s.pcm[i * ch], r = s.pcm[i * ch + (ch > 1)];
-        const uint32_t o = pcm + 4u * (uint32_t)(i * kOutCh);
-        wrf(o, l * out_gain()); wrf(o + 4, r * out_gain());
-        for (int c = 2; c < kOutCh; c++) wrf(o + 4u * (uint32_t)c, 0.0f);
+        const uint32_t o = pcm + 4u * (uint32_t)(i * out);
+        wrf(o, l * gain); wrf(o + 4, r * gain);
+        for (int c = 2; c < out; c++) wrf(o + 4u * (uint32_t)c, 0.0f);
     }
     /* The record as LibMP3 leaves it: +0xC how much of the chunk is used,
      * +0x10 frames decoded; ask for more input once this chunk cannot hold
@@ -265,10 +273,10 @@ void (func_005C13C8)(ppu_context* ctx)
     const uint32_t used = s.used < size ? s.used : size;
     wr32(rec + 0xC, (n && left >= 1441) ? used : size);
     wr32(rec + 0x10, be32(rec + 0x10) + 1);
-    wr32(pcount, (uint32_t)(n * kOutCh));
+    wr32(pcount, (uint32_t)(n * out));
     wr32(ppos, be32(rec + 0xC));
     ctx->gpr[3] = be32(rec + 0xC) >= size ? 1u : 0u;
     if (log_left(1))
-        fprintf(stderr, "[mp3] native decode stream %u: %d samples x %d ch, %zu bytes left -> %d\n", idx, n, ch, left,
+        fprintf(stderr, "[mp3] native decode stream %u: %d samples x %d ch, out %d, %zu bytes left -> %d\n", idx, n, ch, out, left,
                 (int)ctx->gpr[3]);
 }
