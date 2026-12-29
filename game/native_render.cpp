@@ -42,6 +42,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include "draw_timing.h"
 #include "ppu_recomp.h"
 #include "rsx_dispatch.h"
 #include "rsx_draw_engine.h"
@@ -1107,9 +1108,8 @@ std::vector<uint8_t> g_staging;
 
 /* The native texture for unit u (handle; 0 if it cannot be made), or -1 if it
  * is surface-backed. */
-uint64_t now_ns() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 uint64_t g_mk_mesh_ns, g_mk_tex_ns, g_tsec[6];
-#define TICK(i) do { const uint64_t tn_ = now_ns(); g_tsec[i] += tn_ - tq; tq = tn_; } while (0)
+#define TICK(i) do { const uint64_t tn_ = draw_ns(); g_tsec[i] += tn_ - tq; tq = tn_; } while (0)
 /* Decoded by the engine's own upload (detiled; cubes and volumes too), and
  * kept current as the engine keeps its own: the guest range is write-watched
  * (hashed if the watch refuses it), checked once a frame while in use, and a
@@ -1177,7 +1177,7 @@ long long native_texture(const rsx_dsp_texture& t)
         }
         return n.handle;
     }
-    struct T { uint64_t t = now_ns(); ~T() { const uint64_t d = now_ns() - t; g_mk_tex_ns += d; g_c_tex.add(d); } } timer;
+    struct T { uint64_t t = clk_ns(); ~T() { const uint64_t d = clk_ns() - t; g_mk_tex_ns += d; g_c_tex.add(d); } } timer;
     NTex& n = g_ntex[k];
     if (!rsx_draw_engine_texture_range(t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
                                        (int)t.cubemap, depth, &n.ea, &n.len)) { g_ntex_fail++; return 0; }
@@ -1332,7 +1332,7 @@ const WMesh* world_mesh(const Record& r, const rsx_vertex_layout_plan& layout)
         }
         return m.ok ? &m : nullptr;
     }
-    struct T { uint64_t t = now_ns(); ~T() { const uint64_t d = now_ns() - t; g_mk_mesh_ns += d; g_c_mesh.add(d); } } timer;
+    struct T { uint64_t t = clk_ns(); ~T() { const uint64_t d = clk_ns() - t; g_mk_mesh_ns += d; g_c_mesh.add(d); } } timer;
     WMesh& m = g_wmeshes[key];
     if (!r.nidx || !layout.count || !layout.stride) { g_wmesh_fail++; return nullptr; }
     uint32_t maxi = 0;
@@ -2331,7 +2331,7 @@ int world_draw(const rsx_engine_native_draw* d, const Record& r, const Variant& 
     }
     const NPipe& np = v.np;
     sync_views();
-    uint64_t tq = now_ns();
+    uint64_t tq = draw_ns();
     const WMesh* m = world_mesh(r, v.layout);
     if (!m) { g_wd_mesh++; return 0; }
 
@@ -2882,7 +2882,9 @@ int native_draw_inner(const rsx_engine_native_draw* d)
     }
     if (g_mode == 5) {           /* world: main-scene Edge draws natively */
         static auto next = std::chrono::steady_clock::now();
-        if (std::chrono::steady_clock::now() >= next) {
+        static unsigned next_flip = ~0u;   /* the clock once a frame, not every draw */
+        const unsigned flip = cellGcm_flip_request_count();
+        if (flip != next_flip && (next_flip = flip, std::chrono::steady_clock::now() >= next)) {
             next += std::chrono::seconds(5);
             fprintf(stderr, "[native] %llu world draws native in %llu passes; declined: no variant %llu, state %llu, "
                     "texture %llu, mesh %llu, constants %llu, targets %llu; %zu sets (%llu view drops, %llu sets freed), %zu meshes, %zu textures (%llu refreshed, %llu rehashed unchanged, %llu unwatched); terms: walker's %llu (slow %llu), edge records built %llu, failed %llu, moved %llu\n",
@@ -2907,7 +2909,7 @@ int native_draw_inner(const rsx_engine_native_draw* d)
                 g_closes.clear(); f0 = f;
             }
             /* walker time per second, by part (making meshes and textures within mesh and textures) */
-            fprintf(stderr, "[native] world ms/s: mesh %.1f (making %.1f), textures %.1f (making %.1f), constants %.1f, "
+            if (draw_timing()) fprintf(stderr, "[native] world ms/s: mesh %.1f (making %.1f), textures %.1f (making %.1f), constants %.1f, "
                     "term %.1f, set %.1f, record %.1f\n",
                     g_tsec[0] / 5e6, g_mk_mesh_ns / 5e6, g_tsec[1] / 5e6, g_mk_tex_ns / 5e6, g_tsec[2] / 5e6,
                     g_tsec[3] / 5e6, g_tsec[4] / 5e6, g_tsec[5] / 5e6);
@@ -2918,15 +2920,15 @@ int native_draw_inner(const rsx_engine_native_draw* d)
                                          snprintf(p, 64, "%.0f (%llu, %.1f)", k.ns / 1e6, (unsigned long long)k.n, k.worst / 1e6); return p; };
             fprintf(stderr, "[native] first use ms: translate %s, spirv %s, pipeline %s, mesh %s\n",
                     c(g_c_tr), c(g_c_spv), c(g_c_pipe), c(g_c_mesh));
-            fprintf(stderr, "[native] first use ms: edge %s, texture %s; worst world hook %.1f ms\n",
-                    c(g_c_edge), c(g_c_tex), g_c_draw.worst / 1e6);
+            fprintf(stderr, "[native] first use ms: edge %s, texture %s\n", c(g_c_edge), c(g_c_tex));
+            if (draw_timing()) fprintf(stderr, "[native] worst world hook %.1f ms\n", g_c_draw.worst / 1e6);
         }
         if (!id) { rest_census(d, id); return 0; }
         static const bool shadows = !(getenv("HDFURY_NATIVE_SHADOW") && *getenv("HDFURY_NATIVE_SHADOW") == '0');   /* 0: the engine's (A/B) */
         if (d->sf->color_target == 0 && shadows) goto shadow;
         if (d->sf->color_target == 0) return 0;
         const Record r = g_rec[id & (kRecords - 1)];
-        struct T0 { uint64_t t = clk_ns(); ~T0() { g_c_draw.add(clk_ns() - t); } } timer0;
+        struct T0 { uint64_t t = draw_ns(); ~T0() { g_c_draw.add(draw_ns() - t); } } timer0;
         const Variant* v = material(d, r);
         if (!v) { g_wd_no_var++; rest_census(d, id); return 0; }
         const int drawn = world_draw(d, r, *v);

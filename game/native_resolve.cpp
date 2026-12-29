@@ -41,8 +41,11 @@
 #include <set>
 #include <vector>
 
+#include "draw_timing.h"
 #include "ppu_recomp.h"
 #include "rsx_dispatch.h"
+
+extern "C" unsigned cellGcm_flip_request_count(void);
 
 extern "C" const rsx_dispatch* rsx_draw_engine_state(void);   /* patch 0040 */
 extern "C" uint64_t rsx_fp_structure_key(const uint8_t* ucode, uint32_t max_bytes, uint64_t seed);   /* patch 0038 */
@@ -416,7 +419,6 @@ NTally g_nt;
 std::atomic<unsigned long long> g_ns_resolve{0}, g_ns_output{0};
 unsigned long long g_ns_inject;
 std::atomic<unsigned long long> g_ns_game[4], g_n_game[4];   /* opcodes 0x1C, 0x1D: the game's calls; then the same, native */
-inline uint64_t tick() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 std::map<uint32_t, unsigned long long> g_unknown;   /* redirected output the resolver does not account for, by method */
 std::atomic<unsigned long long> g_out_words{0}, g_unknown_n{0};
 std::mutex g_unknown_mu;
@@ -507,7 +509,7 @@ void touched_clear()
 void ns_sync()
 {
     if (!g_behind) return;
-    const uint64_t t0 = tick();
+    const uint64_t t0 = draw_ns();
     const rsx_dispatch* w = rsx_draw_engine_state();
     g_nst.syncs++;
     for (uint32_t i = g_tvp_lo; i < g_tvp_hi;) {
@@ -532,11 +534,11 @@ void ns_sync()
     }
     touched_clear();
     g_behind = false;
-    g_ns_inject += tick() - t0;
+    g_ns_inject += draw_ns() - t0;
 }
 void ns_begin(const rsx_dispatch* w)
 {
-    const uint64_t t0 = tick();
+    const uint64_t t0 = draw_ns();
     if (!g_ns) {
         g_ns = (rsx_dispatch*)calloc(1, sizeof *g_ns);
         memcpy(g_ns->regs, w->regs, sizeof g_ns->regs);
@@ -549,11 +551,11 @@ void ns_begin(const rsx_dispatch* w)
     touched_clear();
     g_ns_on = true;
     g_nst.streams++;
-    g_nst.ns_begin += tick() - t0;
+    g_nst.ns_begin += draw_ns() - t0;
 }
 void ns_apply(const Resolved& r)
 {
-    const uint64_t t0 = tick();
+    const uint64_t t0 = draw_ns();
     for (const auto& c : r.consts)
         for (uint32_t k = 0; k < c.count && c.reg + k < RSX_DSP_NUM_CONSTANTS; k++) {
             memcpy(g_ns->constants[c.reg + k], &r.values[c.first + 4 * k], 16);
@@ -577,7 +579,7 @@ void ns_apply(const Resolved& r)
     }
     if (vp) g_ns_gen[0]++;
     if (vc) g_ns_gen[1]++;
-    g_nst.ns_apply += tick() - t0;
+    g_nst.ns_apply += draw_ns() - t0;
 }
 /* The vertex inputs a draw's effect turns off, given to the walker at the
  * draw's marker even when lazy: the Edge builder's words after it set the
@@ -636,17 +638,21 @@ extern "C" void hdfury_resolve_apply_at(uint32_t id, int last)
         g_nst.lazy++;
         if (last) { g_nst.at_last++; ns_sync(); }
     } else {
-        const uint64_t t0 = tick(); inject(r); g_ns_inject += tick() - t0;
+        const uint64_t t0 = draw_ns(); inject(r); g_ns_inject += draw_ns() - t0;
         if (g_ns_on) ns_apply(r);
     }
-    if (due()) {
+    static unsigned due_flip = ~0u;   /* the clock once a frame, not every draw */
+    const unsigned flip = cellGcm_flip_request_count();
+    if (flip != due_flip && (due_flip = flip, due())) {
         const double d = (double)std::max(1ull, g_nt.draws);
-        fprintf(stderr, "[resolve] native: per draw, %.2f us resolving, %.2f us reading the game's output (PPU), %.2f us giving the walker its state\n",
-                g_ns_resolve.load() / d / 1000.0, g_ns_output.load() / d / 1000.0, g_ns_inject / d / 1000.0);
-        fprintf(stderr, "[resolve] native: the game's own calls, per draw: material (0x1C) %.2f us in %.2f calls, render state (0x1D) %.2f us in %.2f calls\n",
-                g_ns_game[0].load() / d / 1000.0, g_n_game[0].load() / d, g_ns_game[1].load() / d / 1000.0, g_n_game[1].load() / d);
-        fprintf(stderr, "[resolve] native: the same done here, per draw: material %.2f us in %.2f calls, render state %.2f us in %.2f calls\n",
-                g_ns_game[2].load() / d / 1000.0, g_n_game[2].load() / d, g_ns_game[3].load() / d / 1000.0, g_n_game[3].load() / d);
+        if (draw_timing()) {
+            fprintf(stderr, "[resolve] native: per draw, %.2f us resolving, %.2f us reading the game's output (PPU), %.2f us giving the walker its state\n",
+                    g_ns_resolve.load() / d / 1000.0, g_ns_output.load() / d / 1000.0, g_ns_inject / d / 1000.0);
+            fprintf(stderr, "[resolve] native: the game's own calls, per draw: material (0x1C) %.2f us in %.2f calls, render state (0x1D) %.2f us in %.2f calls\n",
+                    g_ns_game[0].load() / d / 1000.0, g_n_game[0].load() / d, g_ns_game[1].load() / d / 1000.0, g_n_game[1].load() / d);
+            fprintf(stderr, "[resolve] native: the same done here, per draw: material %.2f us in %.2f calls, render state %.2f us in %.2f calls\n",
+                    g_ns_game[2].load() / d / 1000.0, g_n_game[2].load() / d, g_ns_game[3].load() / d / 1000.0, g_n_game[3].load() / d);
+        }
         std::string u;
         {
             std::lock_guard<std::mutex> lk(g_unknown_mu);
@@ -658,8 +664,10 @@ extern "C" void hdfury_resolve_apply_at(uint32_t id, int last)
                 (double)g_nt.vec4 / std::max(1ull, g_nt.draws), (double)g_nt.vp / std::max(1ull, g_nt.draws),
                 (double)g_out_words.load() / std::max(1ull, g_nt.draws), g_unknown_n.load(), u.c_str());
         const double s = (double)std::max(1ull, g_nst.streams);
-        fprintf(stderr, "[resolve] state: %llu streams (%.1f draws each, %llu with one unresolved), %.2f us taking the walker's at a stream's start, "
-                "%.2f us a draw writing the resolved in\n", g_nst.streams, g_nst.draws / s, g_nst.broken, g_nst.ns_begin / s / 1000.0, g_nst.ns_apply / d / 1000.0);
+        fprintf(stderr, "[resolve] state: %llu streams (%.1f draws each, %llu with one unresolved)\n", g_nst.streams, g_nst.draws / s, g_nst.broken);
+        if (draw_timing())
+            fprintf(stderr, "[resolve] state: %.2f us taking the walker's at a stream's start, %.2f us a draw writing the resolved in\n",
+                    g_nst.ns_begin / s / 1000.0, g_nst.ns_apply / d / 1000.0);
         fprintf(stderr, "[resolve] state: %llu draws kept here, the walker given the state %llu times (%llu at a stream's last draw, "
                 "%llu on demand, %llu at a marker): %.2f registers, %.2f constants, %.2f program instructions each\n",
                 g_nst.lazy, g_nst.syncs, g_nst.at_last, g_nst.on_demand, g_nst.at_mark, (double)g_nst.sync_regs / std::max(1ull, g_nst.syncs),
@@ -686,7 +694,7 @@ extern "C" void hdfury_resolve_output(uint32_t begin, uint32_t end)
                m == 0x0310 || m == 0x0304 || m == 0x0314 || m == 0x0318 || m == 0x0308 || m == 0x030C || m == 0x0A70 || m == 0x0324 ||
                m == 0x0370;
     };
-    const uint64_t t0 = tick();
+    const uint64_t t0 = draw_ns();
     uint32_t words = 0;
     for (uint32_t pc = begin; pc < end;) {
         const uint32_t h = rd32(pc);
@@ -709,7 +717,7 @@ extern "C" void hdfury_resolve_output(uint32_t begin, uint32_t end)
         pc += 4 + 4 * count;
     }
     g_out_words += words;
-    g_ns_output += tick() - t0;
+    g_ns_output += draw_ns() - t0;
 }
 extern "C" void hdfury_resolve_game_ns(int op, uint64_t ns)
 {
@@ -751,9 +759,9 @@ extern "C" void hdfury_resolve_rcs(uint32_t Rc)
     if (!(id & 0xFFFFFFu)) id = g_next.fetch_add(1);   /* a marker's 24 bits are never 0 */
     Resolved& r = g_res[id % kRing];
     r.id = id;
-    const uint64_t t0 = tick();
+    const uint64_t t0 = draw_ns();
     resolve(r, Rc);
-    g_ns_resolve += tick() - t0;
+    g_ns_resolve += draw_ns() - t0;
     t_current = id;
 }
 extern "C" void hdfury_resolve_rcs_done(void) { t_current = 0; }

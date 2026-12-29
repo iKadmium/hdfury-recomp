@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "draw_timing.h"
 #include "ppu_recomp.h"
 
 struct spu_context;
@@ -273,9 +274,9 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
      * stream for whatever follows. */
     const bool redirect = !shadow && hdfury_resolve_native();
     auto timed = [&](void (*fn)(ppu_context*), int op) {
-        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t t0 = draw_ns();
         call_guest(ctx, fn, Rc, op == 0x30 ? 0 : 0);
-        if (!shadow) hdfury_resolve_game_ns(op, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        if (!shadow) hdfury_resolve_game_ns(op, draw_ns() - t0);
     };
     auto call_state = [&](void (*fn)(ppu_context*), uint32_t at) {
         const int op = fn == func_003A5F58 ? 0x1C : 0x1D;
@@ -284,9 +285,9 @@ bool rcs_native(ppu_context* ctx, std::vector<uint8_t>* shadow = nullptr)
         if (!redirect || at >= last_draw || !this_op) { timed(fn, op); return; }
         const uint32_t toc = (uint32_t)ctx->gpr[2];
         {   /* natively (native_resolve.cpp), when it can */
-            const auto t0 = std::chrono::steady_clock::now();
+            const uint64_t t0 = draw_ns();
             const int done = hdfury_resolve_call(op, Rc, toc);
-            if (done) { hdfury_resolve_game_ns(op | 0x100, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); return; }
+            if (done) { hdfury_resolve_game_ns(op | 0x100, draw_ns() - t0); return; }
         }
         const uint32_t real = rd32(Rc + 0x154);
         wr32(sctx, sbuf); wr32(sctx + 4, sbuf + 0x1FFFC); wr32(sctx + 8, sbuf); wr32(sctx + 12, 0);

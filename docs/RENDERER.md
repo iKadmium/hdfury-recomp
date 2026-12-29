@@ -259,7 +259,9 @@ none by more than 1/255.
 
 Cost, laptop A-B-B-A (RSX-thread work per on-time frame): engine 13.7 /
 12.4 ms, native world 11.6 / 11.5 ms. The walker's per-second split is in
-the `world ms/s` report line (textures, constants and recording lead).
+the `world ms/s` report line (textures, constants and recording lead; since
+2026-12-30 only with `HDFURY_DRAW_TIMING=1`, as the timing itself cost 7% of
+the thread on the Legion Tab).
 
 Odin (Balanced, headless, A-B-B-A, clocks equal at 2227/2246 MHz), engine
 / native world / native world / engine: 56.0 / 59.6 / 59.3 / 57.6 fps; RSX
