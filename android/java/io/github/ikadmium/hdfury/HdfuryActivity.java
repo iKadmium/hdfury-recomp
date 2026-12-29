@@ -4,6 +4,7 @@ package io.github.ikadmium.hdfury;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.UriPermission;
+import android.content.pm.ActivityInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
@@ -33,6 +34,14 @@ public class HdfuryActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
         return new String[] { "main" };
+    }
+
+    /* Landscape, either way up, whatever the window: SDL asks for an
+     * orientation of its own as it makes one (any, for a resizable window
+     * like ours), which would replace the manifest's. */
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
     }
 
     /* The folder the player picked (a content:// tree address), or null. */
