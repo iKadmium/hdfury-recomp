@@ -35,6 +35,7 @@
 /* The lifter's generated header, which declares ppu_context and the function
  * table. It comes first: everything below is written against that struct. */
 #include "ppu_recomp.h"
+#include "frame_pacing.h"
 
 /* The Win32 names -- Sleep, GetTickCount64, CreateThread, InterlockedIncrement,
  * VirtualAlloc, the scalar typedefs -- from one place. On Windows this is a
@@ -417,9 +418,16 @@ static std::atomic<int> g_menu_paused{0};
  * Frame rate limit: HDFURY_REFRESH=display), or HDFURY_VBLANK_HZ. The game
  * steps its world by the vblanks since its last frame, capped near 1/30 s
  * (docs/PLAN.md, phase 6), so a faster clock gives more frames of the same
- * real-time race. Set by the main loop once the display is known. */
+ * real-time race. Set by frame_pacing.cpp, from the main loop. */
 static std::atomic<double> g_vblank_hz{60.0};
 extern "C" void cellGcm_set_refresh_hz(double hz);   /* patch 0065: flips may complete that often */
+extern "C" void cellGcm_set_flip_min_vblanks(unsigned n);   /* patch 0080 */
+void hdfury_set_vblank(double hz, unsigned min_vblanks)   /* frame_pacing.h */
+{
+    g_vblank_hz = hz;
+    cellGcm_set_refresh_hz(hz);
+    cellGcm_set_flip_min_vblanks(min_vblanks);
+}
 extern "C" int rsx_vulkan_backend_present_again(void);
 static void vblank_clock(void*)
 {
@@ -431,14 +439,22 @@ static void vblank_clock(void*)
     HANDLE t = CreateWaitableTimerW(NULL, FALSE, NULL);   /* the compat timer is already fine-grained */
 #endif
     LARGE_INTEGER f, n; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&n);
+    /* How long before the tick to stop sleeping and spin, in seconds. Off
+     * Windows the timer is good to well under 0.1 ms, and a millisecond of
+     * spinning before each tick was a tenth of a core at 120 Hz. */
+#ifdef _WIN32
+    const double spin = 0.001;
+#else
+    const double spin = 0.0002;
+#endif
     double period = (double)f.QuadPart / g_vblank_hz.load();
     double next = (double)n.QuadPart + period;
     for (;;) {
         period = (double)f.QuadPart / g_vblank_hz.load();   /* the rate may change once (the display's) */
         QueryPerformanceCounter(&n);
         double left = next - (double)n.QuadPart;
-        if (left > f.QuadPart / 1000.0 * 1.5 && t) {   /* sleep to ~1 ms before, then spin */
-            LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((left - f.QuadPart / 1000.0) * 1e7 / f.QuadPart);
+        if (left > f.QuadPart * spin * 1.5 && t) {   /* sleep to just before, then spin */
+            LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((left - f.QuadPart * spin) * 1e7 / f.QuadPart);
             if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t, INFINITE);
         }
         do { YieldProcessor(); QueryPerformanceCounter(&n); } while ((double)n.QuadPart < next);
@@ -1151,32 +1167,7 @@ static int run_windowed(std::string eboot)
             fflush(stderr);
             _exit(0);
         }
-        /* The vblank rate, once: HDFURY_VBLANK_HZ, else the display's with
-         * HDFURY_REFRESH=display (once there is a window to ask about). */
-        static bool refresh_set = false;
-        if (!refresh_set) {
-            double hz = 0;
-            const char* vh = getenv("HDFURY_VBLANK_HZ");
-            const char* rf = getenv("HDFURY_REFRESH");
-            int nwin = 0;
-            SDL_Window** wins = nullptr;
-            if (vh && atof(vh) > 0) hz = atof(vh);
-            else if (!(rf && !strcmp(rf, "display"))) refresh_set = true;   /* 60, as on the PS3 */
-            else if ((wins = SDL_GetWindows(&nwin)) && nwin > 0) {
-                SDL_DisplayID d = SDL_GetDisplayForWindow(wins[0]);
-                if (!d) d = SDL_GetPrimaryDisplay();
-                const SDL_DisplayMode* m = d ? SDL_GetCurrentDisplayMode(d) : nullptr;
-                hz = m && m->refresh_rate > 0 ? m->refresh_rate : 60.0;
-            }
-            SDL_free(wins);
-            if (hz > 0) {
-                hz = (std::min)((std::max)(hz, 30.0), 240.0);
-                g_vblank_hz = hz;
-                cellGcm_set_refresh_hz(hz);
-                fprintf(stderr, "[vblank] %.2f Hz%s\n", hz, vh && atof(vh) > 0 ? " (HDFURY_VBLANK_HZ)" : ", the display's");
-                refresh_set = true;
-            }
-        }
+        hdfury_pacing_tick(w);   /* the vblank clock (frame_pacing.cpp) */
         /* until=<screen>: the script waits for that screen of the game's (game_screen.h) */
         if (script_at < script.size() && script[script_at].rfind("until=", 0) == 0 && hdfury_screen() == script[script_at].substr(6)) {
             fprintf(stderr, "[menus] game script: %s reached\n", script[script_at].c_str());

@@ -1,0 +1,101 @@
+cellAudio: the output thread's priority, and late blocks, off Windows
+
+On Linux and Android the thread that feeds the device ran at the priority of
+the game's own; it now asks for more. AUDIO_RATE counts the blocks the guest
+was late with there too.
+
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -16,6 +16,11 @@
+ #include "cellAudio.h"
+ #include "audio_pace.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
++#if defined(__linux__)
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -150,13 +155,13 @@
+ /* AUDIO_RATE: consumed blocks get a sentinel in channel 0 of their first and
+  * last frame (bytes 01 01 01 01: 2.4e-38 in either byte order, inaudible even
+  * if mixed into); a block read with it still there was never written: the
+- * guest's mixer was late. Counted and reported on Windows. */
++ * guest's mixer was late. */
+ #define AUDIO_SENTINEL 0x01010101u
+ static int g_audio_sentinel_on = -1;
+ #ifdef _WIN32
+ static unsigned g_audio_holes[CELL_AUDIO_PORT_MAX];   /* AUDIO_RATE: empty blocks right after a block with sound */
+-static unsigned g_audio_late[CELL_AUDIO_PORT_MAX], g_audio_partial[CELL_AUDIO_PORT_MAX];
+ #endif
++static unsigned g_audio_late[CELL_AUDIO_PORT_MAX], g_audio_partial[CELL_AUDIO_PORT_MAX];
+ static volatile int  s_mix_thread_running = 0;
+ static thread_t      s_mix_thread;
+ #ifndef _WIN32
+@@ -508,20 +513,20 @@
+         float* src = port->buffer + block_offset;
+         u32* const src_last = (u32*)&src[(CELL_AUDIO_BLOCK_SAMPLES - 1) * nch];   /* channel 0 of the last frame */
+         { static int said[CELL_AUDIO_PORT_MAX]; if (g_audio_sentinel_on && !said[p]) { said[p] = 1; fprintf(stderr, "[audio-rate] port %d: %u channels, %u blocks%c", p, nch, nblock, 10); } }
+-#ifdef _WIN32
+         /* AUDIO_RATE: the block's last sample still holds the sentinel left
+          * when it was last consumed -- the guest has not written it since:
+          * late, not silent. */
+         if (g_audio_sentinel_on && *src_last == AUDIO_SENTINEL) {
+             if (*(u32*)src == AUDIO_SENTINEL) {   /* not started */
+                 g_audio_late[p]++;
++#ifdef _WIN32
+                 static int rl = -1; if (rl < 0) rl = getenv("AUDIO_ROUND_LOG") ? 1 : 0;
+                 if (rl) { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
+                     fprintf(stderr, "[late] %llu blk %u%c", (unsigned long long)(t.QuadPart / (f.QuadPart / 1000000)), block_idx, 10); }
++#endif
+             }
+             else g_audio_partial[p]++;                             /* begun, not finished */
+         }
+-#endif
+ 
+         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
+          * vs which block the read cursor is on -- distinguishes "writer never
+@@ -583,9 +588,7 @@
+          * preventing stale PCM from replaying when a producer stalls, the
+          * cleared block is an observable consumption signal for producers. */
+         memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
+-#ifdef _WIN32
+         if (g_audio_sentinel_on) *src_last = *(u32*)src = AUDIO_SENTINEL;
+-#endif
+ 
+         /* Keep the monotonic counter for tags/timestamps, but publish the
+          * ring slot to the guest. SurMixer multiplies this value by the block
+@@ -732,6 +735,11 @@
+ {
+     (void)arg;
+     printf("[cellAudio] Mixing thread started\n");
++#if defined(__linux__)
++    /* Ahead of the game's threads, as on Windows: a few blocks are all that is
++     * queued. Android lets an app do this; elsewhere it may be refused. */
++    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -19);
++#endif
+ 
+     /* One block per guest audio period on the monotonic clock, the device's
+      * queue only guarding against the drift between its clock and ours
+@@ -782,6 +790,17 @@
+         audio_host_gain();   /* the host's volume and mute (local patch) */
+         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+         audio_notify_event_queues();
++        /* AUDIO_RATE=1: every 5 s, the blocks the guest had not written in time (each a gap in the sound). */
++        if (g_audio_sentinel_on > 0) {
++            static unsigned n; static uint64_t t0;
++            if (!t0) t0 = now_ns;
++            n++;
++            if (now_ns - t0 >= 5 * ns_per_second) {
++                fprintf(stderr, "[audio-rate] %.1f blocks/s (real time 187.5), late %u (part-written %u), %u queued\n",
++                        n * 1e9 / (double)(now_ns - t0), g_audio_late[0], g_audio_partial[0], queued_blocks);
++                n = 0; t0 = now_ns; g_audio_late[0] = g_audio_partial[0] = 0;
++            }
++        }
+         /* AUDIO_PEAK=1: the loudest sample of every second of mixed output (187.5 blocks of 256). */
+         { static int pk_on = -1; if (pk_on < 0) pk_on = getenv("AUDIO_PEAK") ? 1 : 0;
+           if (pk_on) {

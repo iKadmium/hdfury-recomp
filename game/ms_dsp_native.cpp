@@ -36,6 +36,11 @@
 #endif
 
 #include "spu_context.h"
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/resource.h>
+#include "win32_compat.h"
+#endif
 
 extern "C" int (*volatile g_spu_branch_hook)(spu_context*);
 
@@ -414,6 +419,68 @@ void aux_return(const spu_context* c, uint32_t in, uint32_t params, uint32_t mct
     add(mctx + 36, 4 * count);
 }
 
+/* Flanger (the 0x890-byte plugin at EBOOT 0x6B8580): the sound over itself, a
+ * little late, by a delay that a slow sine sweeps. The game puts it on at a
+ * Zone's zone change; interpreted it took over half a core and the mixer lost
+ * two blocks in five.
+ *
+ * 1024 samples in 16 steps of 64. Each step, with p the plugin's block in main
+ * memory (32 bytes a channel: rate, -, low, high, feedback, dry, wet):
+ *   phase += rate * 2 pi * 256 / 48000 (kept under 2 pi)
+ *   delay = 8 + 1016 * (low + (high - low) * (1 + sin(phase as it was)) / 2),
+ *           low and high held to 0..1, no sweep if low > high
+ * and each sample, over a ring of 1024:
+ *   y = the ring that far back, between samples by Catmull-Rom
+ *   ring = in + 1e-20 - feedback * y;  out = dry * in + wet * y
+ * The state after 8 steps is what is kept (the second half is the mixer's look
+ * ahead, done again next call): the ring in main memory at block + 256 + 4096 a
+ * channel, the place in it and the phase in the params' local copy at +128 and
+ * +160, a word a channel. The mixer's context counts the bytes moved. */
+void flanger(const spu_context* c, uint32_t in, uint32_t params, uint32_t mctx, float* out, uint32_t* n_out)
+{
+    int32_t idx = (int32_t)ls32(c, mctx); if (idx == -1) idx = 0;
+    const uint32_t blk = ls32(c, params), p = blk + 32u * (uint32_t)idx, ring_ea = blk + 256u + 4096u * (uint32_t)idx;
+    const uint32_t at_w = params + 128 + 4 * (uint32_t)idx, at_ph = at_w + 32;
+    if (!blk || (blk & 15) || blk >= 0xF0000000u || (uint32_t)idx > 7) { *n_out = ~0u; return; }
+    const float rate = vmf(p), p_lo = vmf(p + 8), p_hi = vmf(p + 12), feedback = vmf(p + 16), dry = vmf(p + 20), wet = vmf(p + 24);
+    const float lo = std::max(std::min(p_lo, 1.0f), 0.0f), sweep = lo > p_hi ? 0.0f : std::min(p_hi, 1.0f) - lo;
+    const float two_pi = 6.2831850f;   /* 0x40C90FDA, as the plugin has it */
+    static thread_local float ring[1024];
+    for (uint32_t i = 0; i < 1024; i++) ring[i] = vmf(ring_ea + 4 * i);
+    uint32_t w = ls32(c, at_w) & 1023u;
+    float phase = lsf(c, at_ph);
+    for (uint32_t step = 0; step < 16; step++) {
+        const float s = sinf(phase);
+        phase += rate * 0.033510316f;
+        while (phase > two_pi) phase -= two_pi;
+        const float delay = (0.5f * (1.0f + s) * sweep + lo) * 1016.0f + 8.0f;
+        const float t = 1.0f - (delay - (float)(int32_t)delay);
+        int32_t i0 = (int32_t)((float)(int32_t)w - delay);
+        if (i0 < 0) i0 += 1024;
+        for (uint32_t k = 0; k < 64; k++) {
+            const float a = ring[(uint32_t)i0 & 1023u], b = ring[(uint32_t)(i0 + 1) & 1023u];
+            const float d = ring[(uint32_t)(i0 + 2) & 1023u], e = ring[(uint32_t)(i0 + 3) & 1023u];
+            i0++;
+            const float x = lsf(c, in + 4 * (64 * step + k));
+            const float y = b + t * (0.5f * (d - a) + t * ((a - 2.5f * b + 2.0f * d - 0.5f * e) + t * (0.5f * (e - a) + 1.5f * (b - d))));
+            ring[w] = x + 1e-20f - feedback * y;
+            out[64 * step + k] = dry * x + wet * y;
+            w = (w + 1) & 1023u;
+        }
+        if (step == 7 && g_commit_state) {
+            for (uint32_t i = 0; i < 1024; i++) vmf_put(ring_ea + 4 * i, ring[i]);
+            uint8_t* const ls = const_cast<uint8_t*>(c->ls);
+            auto put = [&](uint32_t a_, uint32_t v) { for (int k = 0; k < 4; k++) ls[(a_ + k) & (SPU_LS_SIZE - 1)] = (uint8_t)(v >> (24 - 8 * k)); };
+            uint32_t ph; memcpy(&ph, &phase, 4);
+            put(at_w, w);
+            put(at_ph, ph);
+            put(mctx + 32, ls32(c, mctx + 32) + 32 + 4096);
+            put(mctx + 36, ls32(c, mctx + 36) + 4096);
+        }
+    }
+    *n_out = 1024;
+}
+
 /* A plugin's entry: three words at r3 for the mixer, its functions' addresses
  * (none, or an empty one) and 1. Two compilations of the same few
  * instructions, called before nearly every process call; known by their code,
@@ -449,6 +516,7 @@ const Plugin kPlugins[] = {
     { { 0x42805002u, 0x43B75282u, 0x42C06D02u, 0x422D9B82u }, 0xA98, "mcomp",    mcomp1 },
     { { 0x420FFA02u, 0x43DFEE82u, 0x42EB9902u, 0x425B0F82u }, 0xAF0, "mcomp2",   mcomp2 },
     { { 0x432D0A02u, 0x42ED1682u, 0x43BD2B02u, 0x42352582u }, 0x70,  "aux_return", aux_return },
+    { { 0x42E39202u, 0x42917C82u, 0x433A7B02u, 0x42440382u }, 0x350, "flanger",  flanger },
 };
 
 /* Shadow comparison: the native result waits until the plugin has run. */
@@ -1037,12 +1105,63 @@ struct FtzScope {
 };
 #endif
 
+/* The mixer's thread ahead of the game's others: it has 10-20 ms to spare, and
+ * needs most of a core for a race. On Windows main.cpp finds it by its name,
+ * which other hosts do not give it; here it raises itself. (Android lets an
+ * app do so; a Linux desktop usually does not, and it stays as it was.) */
+void raise_mixer()
+{
+#ifndef _WIN32
+    static thread_local bool done = false;
+    if (done) return;
+    done = true;
+    const char* e = getenv("HDFURY_AUDIO_PRIO");
+    if (e && *e == '0') return;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    /* and the game's thread that starts each of its rounds (names stop at 15 letters here) */
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (const dirent* t = readdir(d)) {
+            const std::string path = std::string("/proc/self/task/") + t->d_name + "/comm";
+            char name[32] = "";
+            if (FILE* f = fopen(path.c_str(), "r")) { if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f); }
+            if (!strncmp(name, "ppu Audio MS Up", 15)) setpriority(PRIO_PROCESS, (id_t)atoi(t->d_name), -10);
+        }
+        closedir(d);
+    }
+#endif
+}
+
+/* The switches, at the mixer's first call: not as the program loads, when
+ * Android's env.txt has not been read yet (main() does that). */
+bool read_switches()
+{
+    const char* m = getenv("HDFURY_MSDSP");
+    /* Native unless told otherwise: interpreted, the mixer misses its
+     * deadline and the sound breaks up even in the menus.
+     * HDFURY_MSDSP=0 (or plugin) runs the plugins; shadow compares. */
+    g_mode = !m || !*m || !strcmp(m, "native") ? 2 : !strcmp(m, "shadow") ? 1 : 0;
+    g_commit_state = g_mode == 2;
+    { const char* x = getenv("HDFURY_MSDSP_EXACT"); g_exact = g_mode == 1 || (x && *x == '1'); }
+    const char* e = getenv("HDFURY_MSDSP_TRACE");
+    if (e && *e) {
+        snprintf(g_prefix, sizeof g_prefix, "%s", e);
+        fprintf(stderr, "[msdsp] tracing plugin calls -> %s_*\n", g_prefix);
+    }
+    g_last = g_stat_last = std::chrono::steady_clock::now();
+    if (g_mode) fprintf(stderr, "[msdsp] native effects: %s%s\n", g_mode == 1 ? "shadow (compare only)" : "on",
+                        g_exact ? ", SPU-exact arithmetic" : "");
+    return true;
+}
+
 int native_hook(spu_context* ctx)
 {
+    static const bool read = read_switches();
+    (void)read;
     if ((int)ctx->image_id == 360460871) return hdfury_jm_hook(ctx);   /* the Wws job manager */
     if (g_prefix[0]) trace_hook(ctx);
     const uint32_t pc = ctx->pc;
     if ((int)ctx->image_id != kMixerImage) return 0;
+    raise_mixer();
     prof_hook(ctx);
     if (g_mode == 1) shadow_check(ctx);
     capture_after(ctx);
@@ -1109,24 +1228,6 @@ int native_hook(spu_context* ctx)
 }
 
 struct Init {
-    Init()
-    {
-        const char* m = getenv("HDFURY_MSDSP");
-        /* Native unless told otherwise: interpreted, the mixer misses its
-         * deadline and the sound breaks up even in the menus.
-         * HDFURY_MSDSP=0 (or plugin) runs the plugins; shadow compares. */
-        g_mode = !m || !*m || !strcmp(m, "native") ? 2 : !strcmp(m, "shadow") ? 1 : 0;
-        g_commit_state = g_mode == 2;
-        { const char* x = getenv("HDFURY_MSDSP_EXACT"); g_exact = g_mode == 1 || (x && *x == '1'); }
-        const char* e = getenv("HDFURY_MSDSP_TRACE");
-        if (e && *e) {
-            snprintf(g_prefix, sizeof g_prefix, "%s", e);
-            fprintf(stderr, "[msdsp] tracing plugin calls -> %s_*\n", g_prefix);
-        }
-        g_last = g_stat_last = std::chrono::steady_clock::now();
-        g_spu_branch_hook = native_hook;   /* also the job manager shortcuts (jm_native.cpp) */
-        if (g_mode) fprintf(stderr, "[msdsp] native effects: %s%s\n", g_mode == 1 ? "shadow (compare only)" : "on",
-                            g_exact ? ", SPU-exact arithmetic" : "");
-    }
+    Init() { g_spu_branch_hook = native_hook; }   /* also the job manager shortcuts (jm_native.cpp) */
 } g_init;
 }  // namespace

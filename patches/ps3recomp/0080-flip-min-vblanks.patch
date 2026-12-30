@@ -1,0 +1,37 @@
+cellGcm: frames shown for at least n vblanks
+
+For a port whose vblank clock runs at a multiple of the frame rate it wants
+(120 Hz for 60 frames a second): a late frame then waits for the next short
+vblank, not a whole 60 Hz one.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2342,6 +2342,12 @@
+  * there) and resumes once the vblank count has moved on. */
+ static int s_flip_vsync_stall = -1;
+ static volatile u32 s_flip_gate, s_flip_gate_vbl;
++/* The vblanks a frame shows for at the least (local patch): 1, or more when a
++ * port ticks its vblank faster than it wants frames. At 120 Hz with 2, frames
++ * still come at most 60 times a second, but one that is late waits for the
++ * next 1/120 s instead of the next 1/60. */
++static volatile u32 s_flip_min_vblanks = 1, s_flip_gate_opened;
++void cellGcm_set_flip_min_vblanks(unsigned n) { s_flip_min_vblanks = n ? n : 1; }
+ static int gcm_flip_vsync_stall(void)
+ {
+     if (s_flip_vsync_stall < 0) {
+@@ -2362,12 +2368,13 @@
+ {
+     g_gcm_drain_why = "early"; g_gcm_drain_bytes = 0;
+     if (s_flip_gate) {
+-        if (s_vblank_count == s_flip_gate_vbl) {
++        if (s_vblank_count == s_flip_gate_vbl || s_vblank_count - s_flip_gate_opened < s_flip_min_vblanks) {
+             g_gcm_drain_why = "gated";   /* bytes: the work waiting behind the gate */
+             g_gcm_drain_bytes = gcm_fifo_backlog(vm_read32(GCM_CONTROL_GUEST_ADDR + 0), s_fifo_getoff);
+             return;
+         }
+         s_flip_gate = 0;
++        s_flip_gate_opened = s_vblank_count;
+     }
+     { extern void (*g_rsx_zpass_poll)(void); if (g_rsx_zpass_poll) g_rsx_zpass_poll(); }
+     { extern void rsx_draw_engine_writeback(int flipped); static u32 flips;
