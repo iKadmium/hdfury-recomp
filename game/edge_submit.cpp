@@ -566,6 +566,7 @@ void edge_submit(ppu_context* ctx)
     if (g_mode == 2) { build_verify(ctx, c); return; }
     if (!c.edge_on) { func_003A6880_lifted(ctx); return; }
     build_native(ctx, c);
+    if (g_native_calls.load(std::memory_order_relaxed) & 255) return;   /* the clock now and then, not every call */
     static std::atomic<long long> last{0};
     const long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     long long l = last.load();
