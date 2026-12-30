@@ -1,0 +1,58 @@
+lift_jobmods: lift engine modules linked at 0 as well
+
+find_engine_modules took only headers whose load base is 0x4000, so a module
+linked at 0 (WipEout HD's particle job at 0x6B3000) was left to the SPU
+interpreter. The job manager loads it at 0x4000 like the rest.
+
+diff --git a/tools/lift_jobmods.py b/tools/lift_jobmods.py
+--- a/tools/lift_jobmods.py
++++ b/tools/lift_jobmods.py
+@@ -279,9 +279,13 @@
+     and everything past it fell outside the code span and ran in the SPU
+     interpreter (e.g. most of WipEout HD's Edge job f976d268e0cf). The
+     three-word pattern only occurs at the start of real code, so it seeds the
+-    span directly."""
++    span directly. In a module linked at 0 (load base 0 in its header) the
++    `ila` names the address from 0, while the lift places it at `base`."""
+     from spu_disasm import spu_decode
+     out = []
++    linked_at_0 = (raw[0x20:0x24] == bytes.fromhex("c0dec0de")
++                   and struct.unpack_from(">I", raw, 0x28)[0] == 0)
++    link = 0 if linked_at_0 else base
+     for off in range(0x30, len(raw) - 7, 4):
+         a = spu_decode(struct.unpack_from(">I", raw, off)[0], base + off)
+         if a.mnemonic != "ila":
+@@ -292,7 +296,7 @@
+             tb = int(b.operands.split(",")[-1].strip(), 16)
+         except ValueError:
+             continue
+-        if b.mnemonic == "brsl" and ta == tb == base + off + 8:
++        if b.mnemonic == "brsl" and tb == base + off + 8 and ta == link + off + 8:
+             out.append(base + off)
+     return out
+ 
+@@ -403,17 +407,19 @@
+ 
+ def find_engine_modules(elf):
+     """Job module images embedded in an engine ELF: a 16-byte aligned header
+-    with C0DEC0DE at +0x20 and the load base (0x4000) at +0x28, entry offset
+-    at +0x10 and image size at +0x14. Like extract_jobmods.py, the module is
+-    the initialised image, imageSize - 32 (the rest is bss), so a module gets
+-    the same name, and CODE_END fixup, from either source.
++    with C0DEC0DE at +0x20 and the load base at +0x28, entry offset at +0x10
++    and image size at +0x14. The load base is 0x4000, or 0 for a module linked
++    at 0: the job manager loads that at 0x4000 too, and its code works out the
++    difference itself. Like extract_jobmods.py, the module is the initialised
++    image, imageSize - 32 (the rest is bss), so a module gets the same name,
++    and CODE_END fixup, from either source.
+     Returns [(ea, raw)] sorted by EA."""
+     out = []
+     for vaddr, blob in elf_load_segments(elf):
+         at = blob.find(b"\xc0\xde\xc0\xde")
+         while at != -1:
+             h = at - 0x20
+-            if h >= 0 and h % 16 == 0 and struct.unpack_from(">I", blob, h + 0x28)[0] == BASE:
++            if h >= 0 and h % 16 == 0 and struct.unpack_from(">I", blob, h + 0x28)[0] in (0, BASE):
+                 entry_off, image = struct.unpack_from(">II", blob, h + 0x10)
+                 size = image - 32
+                 if 0x30 <= entry_off < size and image <= 0x40000 - BASE and h + size <= len(blob):

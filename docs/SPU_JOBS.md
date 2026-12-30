@@ -596,3 +596,19 @@ are capped by the display, and the race does not hold 60 either way:
 About +21%. SweepVolume (90-130 ms/s) is now its largest wait. Casts there: 8.8 us
 each. The barrier's other waits are now SweepVolume (60-100 ms/s) and
 MaintParticles (0-194).
+
+## MaintParticles' missing module (2026-12-30)
+
+The job at 0x6B3000 (5.9 KB, "not lifted" in the tables above) ran in the SPU
+interpreter: ~15% of the SPU workers' CPU time in a race on the Legion Tab.
+Its header gives load base 0 where the others give 0x4000, and lift_jobmods
+took only 0x4000; the job manager loads it at 0x4000 all the same. Patch 0078
+lifts it (jobmod_8ed13858103c, 257 functions, nothing unsupported). The
+game's main thread waits for this queue twice a frame; in frames of 25 ms or
+more that wait went from 4-6 ms to 1-2 ms. Average fps did not change
+measurably: those frames were mostly the quake's depth (docs/PLAN.md).
+
+SweepVolume, the largest of these waits on average (~75 ms/s), costs the same
+1.3-1.5 ms in slow frames as in fast ones, so it is headroom, not the dips.
+`HDFURY_TIMELINE` now records each barrier (B/b, with the workload id), and
+works on Android.

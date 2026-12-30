@@ -38,6 +38,7 @@ void func_00479C50_lifted(ppu_context* ctx);
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 void hdfury_job_barrier_passed(uint32_t queue);   /* job_submit.cpp */
 void hdfury_raymesh_barrier(uint32_t queue);      /* raymesh.cpp */
+extern "C" void hdfury_tl(char kind, uint32_t a, uint32_t b);   /* frame_timeline.cpp */
 void hdfury_raymesh_wait(uint32_t queue);         /* raymesh.cpp */
 extern "C" int hdfury_probe_request(uint32_t out, uint32_t w, uint32_t h, const uint32_t* in, const uint16_t* wt);   /* native_render.cpp */
 
@@ -242,6 +243,8 @@ void (func_00479C50)(ppu_context* ctx)
         }
     } done{ stats, stats && ctx->gpr[3] ? rd32((uint32_t)ctx->gpr[3] + 8) : 31u, bt0 };
     const uint32_t q = (uint32_t)ctx->gpr[3];
+    const uint32_t wid = q ? rd32(q + 8) : 31u;
+    hdfury_tl('B', wid, 0);
     hdfury_raymesh_wait(q);   /* native casts are this queue's jobs: done before its barrier */
     const bool lp = q && q == g_lp_queue.load() && g_lp_pending.exchange(false);
     if (q && (native_pending(q) | lp)) {
@@ -254,6 +257,7 @@ void (func_00479C50)(ppu_context* ctx)
         g_kicks++;
     }
     func_00479C50_lifted(ctx);
+    hdfury_tl('b', wid, 0);
     hdfury_job_barrier_passed(q);   /* job_submit.cpp (diagnostics) */
     hdfury_raymesh_barrier(q);      /* raymesh.cpp: check mode */
     g_need_token.store(true);

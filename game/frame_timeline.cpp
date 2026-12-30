@@ -13,6 +13,8 @@
  *           a = flip requests seen so far
  *   P / p   a present begins / ends: a = flip requests seen so far
  *   V       a vblank tick
+ *   B / b   a job queue's barrier (light_probes.cpp) entered / left: a = the
+ *           queue's workload id
  * tools/timeline.py summarizes a file per frame.
  */
 #include <atomic>
@@ -32,7 +34,6 @@ constexpr uint32_t kRing = 1u << 18;
 Ev g_ev[kRing];
 std::atomic<uint32_t> g_head{0}, g_ready[kRing];
 FILE* g_out;
-bool g_on;
 
 uint32_t tid_now()
 {
@@ -63,18 +64,21 @@ void writer()
     }
 }
 
-struct Init {
-    Init()
-    {
+/* Started by the first event, not as the program loads: on Android the
+ * switches come from env.txt, which main() reads. */
+bool timeline_on()
+{
+    static const bool on = [] {
         const char* f = getenv("HDFURY_TIMELINE");
-        if (!f || !*f) return;
+        if (!f || !*f) return false;
         g_out = fopen(f, "w");
-        if (!g_out) { fprintf(stderr, "[timeline] cannot open %s\n", f); return; }
-        g_on = true;
+        if (!g_out) { fprintf(stderr, "[timeline] cannot open %s\n", f); return false; }
         std::thread(writer).detach();
         fprintf(stderr, "[timeline] recording to %s\n", f);
-    }
-} g_init;
+        return true;
+    }();
+    return on;
+}
 
 inline uint32_t rd32(uint32_t ea)
 {
@@ -86,7 +90,7 @@ inline uint32_t rd32(uint32_t ea)
 
 extern "C" void hdfury_tl(char kind, uint32_t a, uint32_t b)
 {
-    if (!g_on) return;
+    if (!timeline_on()) return;
     const uint32_t seq = g_head.fetch_add(1, std::memory_order_relaxed);
     Ev& e = g_ev[seq & (kRing - 1)];
     e.us = now_us(); e.tid = tid_now(); e.a = a; e.b = b; e.kind = kind;
@@ -99,7 +103,7 @@ extern "C" void hdfury_tl(char kind, uint32_t a, uint32_t b)
 void func_004521C4_lifted(ppu_context* ctx);
 void (func_004521C4)(ppu_context* ctx)
 {
-    if (!g_on) { func_004521C4_lifted(ctx); return; }
+    if (!timeline_on()) { func_004521C4_lifted(ctx); return; }
     const uint32_t toc = (uint32_t)ctx->gpr[2];
     const uint32_t ctl = rd32(rd32(toc + 0xE98)), want_at = rd32(toc + 0xE90) + 0x98;
     static bool said;
