@@ -1041,7 +1041,17 @@ to **02.51**) into native executables, built on
       follow the window's display. The laptop's 120 Hz panel: 77-81 fps
       in a race at first. Left: the floor check above; the frames corrupted above
       60 flips/s (seen again at 120 Hz: a garbled HUD in a screenshot);
-      physics, collisions and AI checked at small steps. The original
+      physics, collisions and AI checked at small steps.
+      Since 2026-12-30 (game/frame_pacing.cpp): the menus always run at 60,
+      as they move by the frame and ran too fast above it. Android runs a
+      screen at 60 until asked for more, so Display asks for its fastest
+      mode. And on an Android screen with 120 Hz the 60 limit runs the clock
+      at 120 with a frame shown for two vblanks or more (patch 0080): a frame
+      of 18 ms then waits until 25 ms, not 33. Letting the walker run on past
+      a flip instead (GCM_FLIP_VSYNC_STALL=0) gives the best fps (59.7), but
+      3-5% of the game's frames then see no vblank since the last: the jitter
+      the stall is there for. Legion Tab, 1440p, a race: 58 fps with the 60
+      limit, 67 with Display at 165 Hz. The original
       decoupling plan, kept in case the floor is 1/60 s: The aim: logic at
       the rate the game was built for, rendering at the display's (120, 144
       Hz, VRR) without changing how the game plays. It's not 2008 any more.

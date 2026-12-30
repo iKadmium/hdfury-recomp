@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.util.Log;
+import android.view.Display;
 
 import org.libsdl.app.SDLActivity;
 
@@ -42,6 +43,21 @@ public class HdfuryActivity extends SDLActivity {
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    /* The display's refresh rate now, then every one it has at this
+     * resolution, in Hz (game/frame_pacing.cpp). */
+    public static float[] displayRates() {
+        final Display d = ((SDLActivity) getContext()).getDisplay();
+        final Display.Mode now = d.getMode();
+        final ArrayList<Float> all = new ArrayList<>();
+        all.add(now.getRefreshRate());
+        for (Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == now.getPhysicalWidth() && m.getPhysicalHeight() == now.getPhysicalHeight())
+                all.add(m.getRefreshRate());
+        final float[] out = new float[all.size()];
+        for (int i = 0; i < out.length; i++) out[i] = all.get(i);
+        return out;
     }
 
     /* The folder the player picked (a content:// tree address), or null. */

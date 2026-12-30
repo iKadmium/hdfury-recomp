@@ -36,6 +36,11 @@
 #endif
 
 #include "spu_context.h"
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/resource.h>
+#include "win32_compat.h"
+#endif
 
 extern "C" int (*volatile g_spu_branch_hook)(spu_context*);
 
@@ -1037,12 +1042,39 @@ struct FtzScope {
 };
 #endif
 
+/* The mixer's thread ahead of the game's others: it has 10-20 ms to spare, and
+ * needs most of a core for a race. On Windows main.cpp finds it by its name,
+ * which other hosts do not give it; here it raises itself. (Android lets an
+ * app do so; a Linux desktop usually does not, and it stays as it was.) */
+void raise_mixer()
+{
+#ifndef _WIN32
+    static thread_local bool done = false;
+    if (done) return;
+    done = true;
+    const char* e = getenv("HDFURY_AUDIO_PRIO");
+    if (e && *e == '0') return;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    /* and the game's thread that starts each of its rounds (names stop at 15 letters here) */
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (const dirent* t = readdir(d)) {
+            const std::string path = std::string("/proc/self/task/") + t->d_name + "/comm";
+            char name[32] = "";
+            if (FILE* f = fopen(path.c_str(), "r")) { if (!fgets(name, sizeof name, f)) name[0] = 0; fclose(f); }
+            if (!strncmp(name, "ppu Audio MS Up", 15)) setpriority(PRIO_PROCESS, (id_t)atoi(t->d_name), -10);
+        }
+        closedir(d);
+    }
+#endif
+}
+
 int native_hook(spu_context* ctx)
 {
     if ((int)ctx->image_id == 360460871) return hdfury_jm_hook(ctx);   /* the Wws job manager */
     if (g_prefix[0]) trace_hook(ctx);
     const uint32_t pc = ctx->pc;
     if ((int)ctx->image_id != kMixerImage) return 0;
+    raise_mixer();
     prof_hook(ctx);
     if (g_mode == 1) shadow_check(ctx);
     capture_after(ctx);

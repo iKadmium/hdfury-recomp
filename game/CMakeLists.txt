@@ -316,6 +316,7 @@ set(HDFURY_SOURCES
     ms_dsp_native.cpp
     ms_mixer_native.cpp
     scene_width.cpp
+    frame_pacing.cpp
     frame_timeline.cpp
     frame_map.cpp
     native_capture.cpp
@@ -348,7 +349,7 @@ if(ANDROID)
     # SDL is linked in statically: keep its JNI entry point (it registers the
     # Java activity's native methods) and SDL_main exported from the library.
     target_link_options(hdfury PRIVATE -Wl,--undefined=JNI_OnLoad)
-    target_link_libraries(hdfury PRIVATE android log)
+    target_link_libraries(hdfury PRIVATE android nativewindow log)
 else()
     add_executable(hdfury ${HDFURY_SOURCES})
 endif()
