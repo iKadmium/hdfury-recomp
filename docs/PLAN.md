@@ -670,6 +670,12 @@ to **02.51**) into native executables, built on
        frames there are mid-quake races too (a wave can still be on screen
        with the counter at 0): in a normal race the engine drained for it
        only 0-6 times a second, so it is not a per-frame cost outside quakes.
+       - On the Legion Tab (Adreno 750, system driver) none of that ran until
+         2026-12-30: the driver failed to build the compute pipeline
+         (VK_ERROR_UNKNOWN), so every quake took the old way. Its compiler
+         takes `((d >> 8) & 255) | ((d & 255) << 8)` for a byte swap and
+         fails to link it, in any shader; the same with `+` builds
+         (patch 0079). Forced quakes: ~45 GPU drains/s to none.
        - Glslang's HLSL front end here ignores [[vk::image_format]] (an
          RGBA8 storage image comes out Rgba32f) and maps a plain
          [[vk::push_constant]] struct into a uniform block at binding 0; the

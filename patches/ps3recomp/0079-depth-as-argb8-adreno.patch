@@ -1,0 +1,52 @@
+Vulkan: a depth-as-A8R8G8B8 shader that Qualcomm's compiler takes
+
+The Adreno 750's driver failed to build the compute pipeline: it mistakes the
+texel's packing for a byte swap. The engine then took the depth through guest
+memory, a full GPU drain and a 1920x1080 readback, all through every quake.
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -4139,7 +4139,10 @@
+  * read back the whole target, converted it on the CPU and uploaded it again:
+  * the renderer thread's time per frame roughly halved with it gone.
+  * Batched mode only (its descriptor set comes from the batch's pool); 0
+- * sends the engine the old way. */
++ * sends the engine the old way.
++ * The texel's bytes are added, not or'ed: Qualcomm's compiler (Adreno 750,
++ * driver 0x802fa031) takes ((d >> 8) & 255) | ((d & 255) << 8) for a byte
++ * swap and then fails to link it (VK_ERROR_UNKNOWN). */
+ static const char k_d2c_hlsl[] =
+     "[[vk::binding(0)]] RWStructuredBuffer<uint> buf;\n"
+     "struct P { uint w; uint h; };\n"
+@@ -4151,7 +4154,7 @@
+     "    const uint i = id.y * pc.w + id.x;\n"
+     "    const float z = saturate(asfloat(buf[i]));\n"
+     "    const uint d = (uint)(z * 16777215.0 + 0.5);\n"
+-    "    buf[i] = ((d >> 8) & 255u) | ((d & 255u) << 8) | ((d >> 16) << 24);\n"
++    "    buf[i] = ((d >> 8) & 255u) + (d & 255u) * 256u + (d >> 16) * 16777216u;\n"
+     "}\n";
+ static VkDescriptorPool vk_eb_pool(void);   /* the open batch's descriptor pool */
+ static struct { int state; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; vk_buffer st; } s_d2c;
+@@ -4175,6 +4178,7 @@
+     VkDescriptorSetLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 1, .pBindings = b };
+     VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
++    VkResult r = VK_SUCCESS;
+     int ok = pvkCreateDescriptorSetLayout(s_vk.device, &li, NULL, &s_d2c.dsl) == VK_SUCCESS;
+     if (ok) {
+         VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+@@ -4187,10 +4191,11 @@
+             .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main" },
+             .layout = s_d2c.pl };
+-        ok = pvkCreateComputePipelines(s_vk.device, VK_NULL_HANDLE, 1, &ci, NULL, &s_d2c.pipe) == VK_SUCCESS;
++        r = pvkCreateComputePipelines(s_vk.device, VK_NULL_HANDLE, 1, &ci, NULL, &s_d2c.pipe);
++        ok = r == VK_SUCCESS;
+     }
+     pvkDestroyShaderModule(s_vk.device, mod, NULL);
+-    if (!ok) { VK_LOG("depth-as-argb8: pipeline creation failed\n"); return 0; }
++    if (!ok) { VK_LOG("depth-as-argb8: pipeline creation failed (%d)\n", (int)r); return 0; }
+     s_d2c.state = 1;
+     VK_LOG("depth-as-argb8: depth read as A8R8G8B8 converted on the GPU\n");
+     return 1;
