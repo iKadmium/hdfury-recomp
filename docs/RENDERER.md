@@ -787,12 +787,25 @@ from +4).
 
 So the catalogue has 7,900 pipelines, not 26,900 (`tier_of`,
 shader_catalogue.cpp): 2,500 for every ordinary race, 2,100 for Zone, and a
-rare tier (a track's spot lights and shadow map, the fallback form). They hold
+rare tier (a track's shadow map, its spot lights on what has no baked light,
+the fallback form). They hold
 all that the laptop's play so far drew of the old catalogue. From cold, on the
 laptop: straight into a race, about 45 s of loading before, 10-15 s now,
 9 pipelines of 270 missed either way; "Everything" 17 min before, 4 now.
 
 Still missed: a few draws of mirrored meshes (front faces culled).
+
+**The spot lights (2026-12-30).** They were all in the rare tier at first, as
+the tracks looked at then drew none. Anulpha Pass does: from cold, 6.6 s of
+SPIR-V and 3 s of the driver's time in the race, one second of it at 2 fps
+(Legion Tab). Of its 640 rare pipelines the race drew 47, every one a static
+mesh with baked light (IleLightmap, IleVertex) under Spot1 or Spot2, with no
+shadow map and not the fallback form; those are in the race's tier now, about
+90 a track like this one. The record of what is built (shaders-done.txt) also
+says which translator and which picture shape it was built with: programs that
+read the pixel position have the shape's scales built in when the picture is
+not at the game's own size, so another resolution needed some built again,
+and was not getting them.
 
 **A long session (2026-12-28).** After several races the world pass left
 millions of draws to the engine. The backend has 2,048 objects (targets,

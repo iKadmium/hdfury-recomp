@@ -29,6 +29,8 @@
 #include "game_screen.h"
 
 #include "hdfury/ui/settings.h"
+#include "rsx_render_scale.h"
+#include "rsx_shader_spirv.h"
 #include "rsx_vk_pipeline_list.h"
 #include "rsx_vulkan_backend.h"
 
@@ -104,8 +106,16 @@ std::string device_key(const rsx_vkpl_device& d)
     props(d.physical_device, &p);
     char uuid[2 * VK_UUID_SIZE + 1];
     for (int i = 0; i < VK_UUID_SIZE; i++) snprintf(uuid + 2 * i, 3, "%02x", p.pipelineCacheUUID[i]);
-    char key[256];
-    snprintf(key, sizeof key, "hdfury-shaders %u %04x:%04x %08x %s", kCatalogueVersion, p.vendorID, p.deviceID, p.driverVersion, uuid);
+    /* And what else the shaders are made of: the translator (its cache starts
+     * again with another), and the picture's shape against the game's when it
+     * is not drawn at the game's own size, which programs that read the pixel
+     * position have built in (rsx_fp_decompiler.c, _rsx_wpos). */
+    const float sx = rsx_render_scale_x(), sy = rsx_render_scale_y();
+    char shape[32] = "own";
+    if (sx != 1.0f || sy != 1.0f) snprintf(shape, sizeof shape, "%.9g", (double)(sx / sy));
+    char key[320];
+    snprintf(key, sizeof key, "hdfury-shaders %u %04x:%04x %08x %s %.24s %s", kCatalogueVersion, p.vendorID, p.deviceID, p.driverVersion, uuid,
+             rsx_hlsl_to_spirv_translator(), shape);
     return key;
 }
 
@@ -120,7 +130,7 @@ void load_record_locked(const rsx_vkpl_device& d)
     g_record_key = device_key(d);
     std::ifstream in(g_record_path);
     std::string line;
-    if (!std::getline(in, line) || line != g_record_key) return;   /* another GPU, driver or catalogue: from the start */
+    if (!std::getline(in, line) || line != g_record_key) return;   /* another GPU, driver, catalogue, translator or shape: from the start */
     while (std::getline(in, line))
         if (!line.empty()) g_done.insert(line);
     std::printf("[shaders] %zu models built already (%s)\n", g_done.size(), g_record_path.c_str());
