@@ -400,10 +400,11 @@ CataloguePasses tier_of(const std::string& model, const std::string& material, u
     } else if (track && f == Family::Rigid && p.kind == Kind::ShadowToAlpha) {   /* its moving parts, in shadow */
         if (p.lit == Lighting::Ambient && !p.spots && !p.shadow) t = T::Race;
     } else if (track && f != Family::Rigid) {
-        /* A track's own spot lights fall on what has baked light: Anulpha Pass
-         * draws dozens of these in its first lap, and none on Ambient ones. */
+        /* A track's own spot lights: on what has baked light (Anulpha Pass
+         * draws dozens in its first lap), quakes included, and on some lit
+         * plainly (Ubermall's signs). */
         const bool baked = p.lit == Lighting::Lightmap || p.lit == Lighting::Vertex;
-        const bool race = !p.shadow && (!p.spots || (baked && (f == Family::Static || f == Family::Quake)));
+        const bool race = !p.shadow && (!p.spots || f == Family::Static || (baked && f == Family::Quake));
         if (lit) t = race ? T::Race : f == Family::Static ? T::Rare : T::Never;
         /* in a Zone event the pads keep their ordinary pass, lit simply */
         else if (race && f == Family::Static && p.kind == Kind::Lit && p.lit == Lighting::Ambient
