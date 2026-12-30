@@ -383,7 +383,11 @@ CataloguePasses tier_of(const std::string& model, uint32_t lighting, Family f, c
     } else if (track && f == Family::Rigid && p.kind == Kind::ShadowToAlpha) {   /* its moving parts, in shadow */
         if (p.lit == Lighting::Ambient && !p.spots && !p.shadow) t = T::Race;
     } else if (track && f != Family::Rigid) {
-        if (lit) t = !p.spots && !p.shadow ? T::Race : f == Family::Static ? T::Rare : T::Never;
+        /* A track's own spot lights fall on what has baked light: Anulpha Pass
+         * draws dozens of these in its first lap, and none on Ambient ones. */
+        const bool baked = p.lit == Lighting::Lightmap || p.lit == Lighting::Vertex;
+        const bool race = !p.shadow && (!p.spots || (baked && f == Family::Static));
+        if (lit) t = race ? T::Race : f == Family::Static ? T::Rare : T::Never;
     } else if (f == Family::Rigid && p.kind == Kind::Lit && !p.spots) {
         if (p.lit == Lighting::Ambient) t = !p.shadow || ship ? T::Race : T::Never;
         else if (p.lit == Lighting::Ibl) t = ship ? T::Race : T::Never;

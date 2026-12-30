@@ -23,7 +23,7 @@ struct ShaderCatalogueStats {
  * race (the front end, HUD, weapons, effects, ship damage...). */
 /* Changes whenever the pipelines the catalogue describes would: what was
  * built with an older one is built again (shader_job.cpp). */
-constexpr unsigned kCatalogueVersion = 6;
+constexpr unsigned kCatalogueVersion = 7;
 
 enum class CatalogueGroup { Shared, Track, Ship };
 CatalogueGroup hdfury_catalogue_group(const std::string& model);
@@ -32,8 +32,8 @@ CatalogueGroup hdfury_catalogue_group(const std::string& model);
  * technique for every pass, but its mesh and what the model is decide the few
  * it is drawn in (tier_of in the .cpp; docs/RENDERER.md, "What decides a
  * draw's pass"): Race, those any event draws; Zone, those a Zone event draws
- * instead; Rare, a draw's fallback forms and a track's spot lights and shadow
- * map, seen now and then. All: these three. The rest were never seen drawn
+ * instead; Rare, a draw's fallback forms, a track's shadow map, and its spot
+ * lights on what has no baked light. All: these three. The rest were never seen drawn
  * and are in none (HDFURY_CATALOGUE_LOG has All include them, to check). */
 enum class CataloguePasses { All, Race, Zone, Rare, Never };
 

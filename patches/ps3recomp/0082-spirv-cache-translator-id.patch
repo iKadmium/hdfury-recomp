@@ -1,0 +1,77 @@
+SPIR-V cache: known by the translator's hash, not its compile time
+
+Each build of the port threw every cached translation away. The name is there
+to ask for too, for a port that keeps a record of what it has cached.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -401,6 +401,14 @@
+         set(PS3RECOMP_SPIRV_TRANSLATION ON)
+         message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
+                        "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
++        # What its cached translations are good for: this very translator (local
++        # patch; the file's compile time threw every cache away at each build).
++        file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp" _spirv_id)
++        string(SUBSTRING "${_spirv_id}" 0 20 _spirv_id)
++        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++                     "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp")
++        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
++                     APPEND PROPERTY COMPILE_DEFINITIONS "PS3RECOMP_SPIRV_TRANSLATOR=\"${_spirv_id}\"")
+         # SPIRV-Tools' performance passes over the translated SPIR-V (local
+         # patch), on every platform: smaller SPIR-V and shorter driver
+         # compiles, and Qualcomm's driver compiler crashes on some of
+diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
+--- a/libs/video/rsx_shader_spirv.cpp
++++ b/libs/video/rsx_shader_spirv.cpp
+@@ -140,10 +140,20 @@
+ 
+ const u32 kCacheFormat = 1;
+ const u32 kCacheMagic = 0x56505352u;   /* "RSPV" */
+-/* This file's compile time stands for translate()'s options and the binding
+- * contract in rsx_shader_spirv.h: when either changes, this file is rebuilt,
+- * and the files an older build wrote become misses. */
++/* This file's hash (CMakeLists.txt; its compile time without one) stands for
++ * translate()'s options and the binding contract in rsx_shader_spirv.h: when
++ * the file changes, the files an older build wrote become misses. "o" for the
++ * SPIRV-Tools passes, which are a build option. */
++#if defined(PS3RECOMP_SPIRV_OPT)
++#define TRANSLATOR_OPT "o"
++#else
++#define TRANSLATOR_OPT "-"
++#endif
++#if defined(PS3RECOMP_SPIRV_TRANSLATOR)
++const char kTranslatorBuild[24] = PS3RECOMP_SPIRV_TRANSLATOR TRANSLATOR_OPT;
++#else
+ const char kTranslatorBuild[24] = __DATE__ " " __TIME__;
++#endif
+ 
+ struct Cache {
+     std::mutex lock;
+@@ -319,8 +329,12 @@
+     c.stats = {};
+ }
+ 
++extern "C" const char* rsx_hlsl_to_spirv_translator(void) { return kTranslatorBuild; }
++
+ #else /* !PS3RECOMP_HAVE_SPIRV_TRANSLATION */
+ 
++extern "C" const char* rsx_hlsl_to_spirv_translator(void) { return "none"; }
++
+ extern "C" int rsx_hlsl_to_spirv_available(void) { return 0; }
+ 
+ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
+diff --git a/libs/video/rsx_shader_spirv.h b/libs/video/rsx_shader_spirv.h
+--- a/libs/video/rsx_shader_spirv.h
++++ b/libs/video/rsx_shader_spirv.h
+@@ -72,6 +72,10 @@
+  * PS3RECOMP_SPIRV_CACHE again on the next request. Disk files stay. */
+ void rsx_hlsl_to_spirv_cache_reset(void);
+ 
++/* Names the translator: cached translations are kept for as long as it is
++ * the same, so whoever keeps a record of what is cached should note it. */
++const char* rsx_hlsl_to_spirv_translator(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
