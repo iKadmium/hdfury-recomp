@@ -875,6 +875,37 @@ NPipe build_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool g
     return np;
 }
 
+/* The materials' pipelines by what they are made of. Each material, in each of
+ * its passes, asks for its own, and most ask for one that is there: of the
+ * 1,400 to 2,200 a cold race used to make, over 80% were copies, each its
+ * modules and the driver's time again, many in one frame as scenery comes
+ * into view. new_track lets go of them. */
+std::unordered_map<uint64_t, NPipe> g_shared_pipes;
+unsigned long long g_np_shared;
+NPipe shared_pipeline(const rsx_engine_translation& t, uint32_t term_attr, bool gpu)
+{
+    rsx_vk_native_pstate S;
+    memset(&S, 0, sizeof S);
+    if (rsx_vk_native_pipeline_state(&t.rs, t.rt_fmt, t.rt_count, &S) != 0) return NPipe{};
+    uint64_t h = 1469598103934665603ull;
+    auto words = [&](const void* p, size_t n) {
+        const uint8_t* b = (const uint8_t*)p;
+        for (; n >= 8; n -= 8, b += 8) { uint64_t w; memcpy(&w, b, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+        uint64_t w = n;
+        memcpy(&w, b, n);
+        h = (h ^ w ^ (uint64_t)n << 56) * 0x9E3779B97F4A7C15ull; h ^= h >> 32;
+    };
+    words(t.vs_hlsl, strlen(t.vs_hlsl));
+    words(t.ps_hlsl, strlen(t.ps_hlsl));
+    words(&S, sizeof S);
+    const uint32_t rest[4] = { t.layout.mask, t.layout.stride, term_attr, gpu ? 1u : 0u };
+    words(rest, sizeof rest);
+    if (const auto it = g_shared_pipes.find(h); it != g_shared_pipes.end()) { g_np_shared++; return it->second; }
+    const NPipe np = build_pipeline(t, term_attr, gpu);
+    if (np.pipe) { g_shared_pipes.emplace(h, np); g_np_built++; }
+    return np;
+}
+
 /* The active vertex program's identity, recomputed only after the game has
  * written program words (the method observer flags it). */
 
@@ -1079,10 +1110,10 @@ const Variant* material(const rsx_engine_native_draw* d, const Record& r)
       if (tr != 0) { g_mat_fail_tr++; return nullptr; } }
     g_mat_engine_keys[t.key]++;
     pass_targets_dump(r, sf, t, gpu);
-    Variant v{ vp, rs, build_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey, tech, stale_check_on() ? active_fp() : 0, 0 };
+    Variant v{ vp, rs, shared_pipeline(t, r.term_slot, gpu), t.tex_used, t.layout, tkey, tech, stale_check_on() ? active_fp() : 0, 0 };
     if (stale_check_on()) vp_check(r.res);
     if (count) { world_mesh(r, t.layout); resolve_textures(t.tex_used); }
-    if (v.np.pipe) { g_np_built++; m.ok = true; g_mat_ok++; } else g_np_failed++;
+    if (v.np.pipe) { m.ok = true; g_mat_ok++; } else g_np_failed++;
     m.variants.push_back(v);
     return m.variants.back().np.pipe ? &m.variants.back() : nullptr;
 }
@@ -1509,9 +1540,9 @@ void material_report()
     const auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::seconds(10)) return;
     last = now;
-    fprintf(stderr, "[materials] %zu identities; native pipelines built %llu, failed %llu, not translated %llu; "
+    fprintf(stderr, "[materials] %zu identities; native pipelines built %llu, shared %llu, failed %llu, not translated %llu; "
             "%zu engine classes; per-draw check: %llu hits, %llu misses\n",
-            g_mats.size(), g_np_built, g_np_failed, g_mat_fail_tr, g_mat_engine_keys.size(), g_var_hits, g_var_misses);
+            g_mats.size(), g_np_built, g_np_shared, g_np_failed, g_mat_fail_tr, g_mat_engine_keys.size(), g_var_hits, g_var_misses);
     texture_report();
 }
 
@@ -1700,9 +1731,8 @@ void new_track()
     for (Chunk& c : g_chunks) { c.due = frame + 8; g_old_chunks.push_back(c); }
     g_chunks.clear();
     g_chunk = 0;
-    for (auto& [id, m] : g_mats)
-        for (const Variant& v : m.variants)
-            if (v.np.pipe) g_dead.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, frame + 8, v.np.pipe });
+    for (const auto& [h, np] : g_shared_pipes) g_dead.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, frame + 8, np.pipe });
+    g_shared_pipes.clear();
     g_mats.clear();
     g_track_drops++;
     fprintf(stderr, "[native] a new track: %zu meshes, %u textures, %zu materials let go of\n", meshes, textures, mats);
