@@ -1,0 +1,229 @@
+Vulkan backend: reset the recording buffers on a thread of their own
+
+Resetting a command buffer took 1 ms of every frame of the drawing thread on
+an Adreno 750 (Qualcomm's driver), the same by buffer or by pool. Each slot's
+buffer gets a pool to itself, and off Windows a thread resets it once the GPU
+is done with it. PS3RECOMP_VK_RESET_THREAD=0 does it on the drawing thread.
+
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -72,6 +72,9 @@
+ #include <dlfcn.h>
+ #endif
+ #include "rsx_vk_thread.h"
++#ifdef __linux__
++#include <sys/prctl.h>
++#endif
+ #include "rsx_vk_overlay.h"   /* a port's menus over the frame (local patch) */
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -96,7 +99,7 @@
+     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
+     X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) X(vkUnmapMemory) \
+     X(vkInvalidateMappedMemoryRanges) \
+-    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) \
++    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
+     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) \
+     X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkQueueSubmit) \
+     X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) \
+@@ -221,6 +224,7 @@
+ 
+     vk_buffer        readback;
+     VkCommandPool    pool;
++    VkCommandPool    cmd_pool;   /* the one s_vk.cmd is from (local patch) */
+     VkCommandBuffer  cmd;
+     VkFence          fence;
+ 
+@@ -751,11 +755,18 @@
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+ }
+ 
++/* Each recording buffer has a pool to itself (s_vk.cmd_pool), reset before it
++ * is recorded again. Off Windows a thread of its own does that as soon as the
++ * GPU is done with it: 1 ms of every frame on an Adreno 750, whether by
++ * buffer or by pool, on the thread that decides the frame rate. Nonzero: this
++ * pool has been reset already. PS3RECOMP_VK_RESET_THREAD=0: always here. */
++static int vk_reset_taken(void);
++
+ static int vk_begin(void)
+ {
+     VK_NATIVE_CLOSE();   /* a port's open native pass ends first (local patch) */
+     if (s_eb_pending) vk_eng_flush();
+-    VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
++    if (!vk_reset_taken()) VK_CHECK(pvkResetCommandPool(s_vk.device, s_vk.cmd_pool, 0), "vkResetCommandPool");
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+     VK_CHECK(pvkBeginCommandBuffer(s_vk.cmd, &bi), "vkBeginCommandBuffer");
+@@ -5637,12 +5648,94 @@
+         vk_buffer        vb, ib, ub, sb;
+         VkDescriptorPool pool;
+         VkCommandBuffer  cmd;
++        VkCommandPool    cpool;     /* its own (slot 0: s_vk.pool) */
+         VkFence          fence;
+         int              busy;
+         unsigned long long gen;     /* generation of its last submission */
+     } slot[4];
+ } s_eb = { .on = -1 };
+ 
++/* The slots' pools, reset ahead of their next use. A slot is the thread's
++ * from its submission (vk_reset_give) until vk_begin has it back
++ * (vk_reset_taken), and vk_begin comes before anything else touches the
++ * slot's buffer, pool or fence but to wait. */
++#ifndef _WIN32
++static struct {
++    pthread_mutex_t mu;
++    pthread_cond_t  cv;
++    pthread_t       th;
++    int             running, stop;
++    u8              given[4], done[4];
++} s_rst = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
++
++static void* vk_reset_main(void* arg)
++{
++    (void)arg;
++#ifdef __linux__
++    prctl(PR_SET_NAME, "vk reset", 0, 0, 0);   /* else it goes by its maker's */
++#endif
++    pthread_mutex_lock(&s_rst.mu);
++    for (u32 k = 0;;) {      /* in the order they are submitted */
++        while (!s_rst.stop && !(s_rst.given[k] && !s_rst.done[k])) pthread_cond_wait(&s_rst.cv, &s_rst.mu);
++        if (s_rst.stop) break;
++        pthread_mutex_unlock(&s_rst.mu);
++        const int ok = pvkWaitForFences(s_vk.device, 1, &s_eb.slot[k].fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
++                       pvkResetCommandPool(s_vk.device, s_eb.slot[k].cpool, 0) == VK_SUCCESS;
++        pthread_mutex_lock(&s_rst.mu);
++        s_rst.done[k] = ok ? 1 : 2;   /* 2: left to vk_begin, which reports it */
++        pthread_cond_broadcast(&s_rst.cv);
++        k = (k + 1) % s_eb.nslots;
++    }
++    pthread_mutex_unlock(&s_rst.mu);
++    return NULL;
++}
++static void vk_reset_start(void)
++{
++    const char* e = getenv("PS3RECOMP_VK_RESET_THREAD");
++    if (s_rst.running || s_eb.nslots < 2 || (e && *e == '0')) return;
++    s_rst.stop = 0;
++    memset(s_rst.given, 0, sizeof s_rst.given); memset(s_rst.done, 0, sizeof s_rst.done);
++    s_rst.running = pthread_create(&s_rst.th, NULL, vk_reset_main, NULL) == 0;
++}
++static void vk_reset_stop(void)   /* the slots are drained: it waits on nothing */
++{
++    if (!s_rst.running) return;
++    pthread_mutex_lock(&s_rst.mu);
++    s_rst.stop = 1;
++    pthread_cond_broadcast(&s_rst.cv);
++    pthread_mutex_unlock(&s_rst.mu);
++    pthread_join(s_rst.th, NULL);
++    s_rst.running = 0;
++}
++static void vk_reset_give(u32 k)
++{
++    if (!s_rst.running) return;
++    pthread_mutex_lock(&s_rst.mu);
++    s_rst.given[k] = 1; s_rst.done[k] = 0;
++    pthread_cond_broadcast(&s_rst.cv);
++    pthread_mutex_unlock(&s_rst.mu);
++}
++static int vk_reset_taken(void)
++{
++    const u32 k = s_eb.cur;
++    if (!s_rst.running || s_vk.cmd != s_eb.slot[k].cmd) return 0;
++    pthread_mutex_lock(&s_rst.mu);
++    int did = 0;
++    if (s_rst.given[k]) {
++        while (!s_rst.done[k]) pthread_cond_wait(&s_rst.cv, &s_rst.mu);
++        did = s_rst.done[k] == 1;
++        s_rst.given[k] = s_rst.done[k] = 0;
++    }
++    pthread_mutex_unlock(&s_rst.mu);
++    return did;
++}
++#else
++static void vk_reset_start(void) {}
++static void vk_reset_stop(void) {}
++static void vk_reset_give(u32 k) { (void)k; }
++static int  vk_reset_taken(void) { return 0; }
++#endif
++
+ static int vk_eb_on(void)
+ {
+     if (s_eb.on >= 0) return s_eb.on;
+@@ -5675,8 +5768,15 @@
+     s_eb.sb_cap = VK_EB_SB_BYTES / s_eb.nslots < (32u << 20) ? (32u << 20) : VK_EB_SB_BYTES / s_eb.nslots;
+     s_eb.base_cmd = s_vk.cmd;
+     for (u32 k = 0; k < s_eb.nslots; k++) {
++        VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++                                        .queueFamilyIndex = s_vk.queue_family };
++        if (k == 0) s_eb.slot[0].cpool = s_vk.pool;
++        else if (pvkCreateCommandPool(s_vk.device, &cpi, NULL, &s_eb.slot[k].cpool) != VK_SUCCESS) {
++            VK_LOG("draw batching: no command pool, staying off\n");
++            return 0;
++        }
+         VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+-                                            .commandPool = s_vk.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++                                            .commandPool = s_eb.slot[k].cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                             .commandBufferCount = 1 };
+         VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+         if (vk_create_host_buffer(&s_eb.slot[k].vb, s_eb.vb_cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) || !s_eb.slot[k].vb.coherent ||
+@@ -5696,6 +5796,7 @@
+     s_eb.pool = s_eb.slot[0].pool;
+     VK_LOG("draw batching: on (up to %u draws per submission, %u in flight)\n", s_eb.max_draws, s_eb.nslots);
+     s_eb.on = 1;
++    vk_reset_start();
+     return 1;
+ }
+ 
+@@ -5704,6 +5805,7 @@
+ static void vk_eb_release(void)
+ {
+     vk_eb_drain();
++    vk_reset_stop();
+     for (u32 k = 0; k < 4; k++) {
+         vk_destroy_buffer(&s_eb.slot[k].vb);
+         vk_destroy_buffer(&s_eb.slot[k].ib);
+@@ -5711,9 +5813,9 @@
+         vk_destroy_buffer(&s_eb.slot[k].sb);
+         if (s_eb.slot[k].pool) pvkDestroyDescriptorPool(s_vk.device, s_eb.slot[k].pool, NULL);
+         if (s_eb.slot[k].fence) pvkDestroyFence(s_vk.device, s_eb.slot[k].fence, NULL);
+-        /* Slot command buffers go with the pool at shutdown. */
++        if (k > 0 && s_eb.slot[k].cpool) pvkDestroyCommandPool(s_vk.device, s_eb.slot[k].cpool, NULL);   /* and its buffer */
+     }
+-    if (s_eb.base_cmd) s_vk.cmd = s_eb.base_cmd;
++    if (s_eb.base_cmd) { s_vk.cmd = s_eb.base_cmd; s_vk.cmd_pool = s_vk.pool; }
+     memset(&s_eb, 0, sizeof s_eb);
+     s_eb.on = -1;
+ }
+@@ -5879,6 +5981,7 @@
+     pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0);
+     s_eb.sets = 0;
+     s_vk.cmd = s_eb.slot[k].cmd;
++    s_vk.cmd_pool = s_eb.slot[k].cpool;
+ }
+ 
+ /* Wait for every submitted batch (the open one is not submitted). */
+@@ -5915,6 +6018,7 @@
+         if (vk_queue_submit(&si, s_eb.slot[k].fence) != VK_SUCCESS) return;
+         s_eb.slot[k].busy = 1;
+         s_eb.slot[k].gen = ++s_gen_sub;
++        vk_reset_give(k);
+         vk_eb_enter_slot((k + 1) % s_eb.nslots);
+         if ((++s_eb.flushes & 0x3FFFu) == 0)
+             VK_LOG("draw batching: %llu draws in %llu submissions\n", s_eb.draws, s_eb.flushes);
+@@ -6678,12 +6782,15 @@
+     VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                     .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                     .queueFamilyIndex = s_vk.queue_family };
++    pci.flags = 0;   /* this one is reset as a whole */
+     VK_CHECK(pvkCreateCommandPool(s_vk.device, &pci, NULL, &s_vk.pool), "vkCreateCommandPool");
++    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;   /* the others reset their buffers */
+     VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                         .commandPool = s_vk.pool,
+                                         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                         .commandBufferCount = 1 };
+     VK_CHECK(pvkAllocateCommandBuffers(s_vk.device, &cai, &s_vk.cmd), "vkAllocateCommandBuffers");
++    s_vk.cmd_pool = s_vk.pool;
+     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+     VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_vk.fence), "vkCreateFence");
+     /* The present's own (see vk_state). */
