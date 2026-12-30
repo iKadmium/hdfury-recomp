@@ -842,8 +842,8 @@ to **02.51**) into native executables, built on
        function. Code loaded at run time isn't lifted, so all of it is
        interpreted.
        - The race chain: window A = aux_send 0x37000, aux_return 0x37A00,
-         filter 0x37E80, an I3DL2 front end 0x38400 (which loads and runs the
-         10 KB I3DL2 reverb as window B), para_eq 0x38D00, softclip 0x39400;
+         filter 0x37E80, a flanger 0x38400 (first taken for a front end of
+         the 10 KB I3DL2 reverb, which is window B; native since 2026-12-30), para_eq 0x38D00, softclip 0x39400;
          window C = multi_compressor. The reverb is the hot part.
        - Every process call is (r3 in, r4 out, r5 params, r6 state, r7 mixer
          context); params begin with their main-memory address (the game

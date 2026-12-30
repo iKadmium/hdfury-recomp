@@ -59,7 +59,17 @@ diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
  
          /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
           * vs which block the read cursor is on -- distinguishes "writer never
-@@ -732,6 +737,11 @@
+@@ -583,9 +588,7 @@
+          * preventing stale PCM from replaying when a producer stalls, the
+          * cleared block is an observable consumption signal for producers. */
+         memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
+-#ifdef _WIN32
+         if (g_audio_sentinel_on) *src_last = *(u32*)src = AUDIO_SENTINEL;
+-#endif
+ 
+         /* Keep the monotonic counter for tags/timestamps, but publish the
+          * ring slot to the guest. SurMixer multiplies this value by the block
+@@ -732,6 +735,11 @@
  {
      (void)arg;
      printf("[cellAudio] Mixing thread started\n");
@@ -71,7 +81,7 @@ diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
  
      /* One block per guest audio period on the monotonic clock, the device's
       * queue only guarding against the drift between its clock and ours
-@@ -782,6 +792,17 @@
+@@ -782,6 +790,17 @@
          audio_host_gain();   /* the host's volume and mute (local patch) */
          audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
          audio_notify_event_queues();
