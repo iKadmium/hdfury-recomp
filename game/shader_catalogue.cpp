@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -140,6 +141,7 @@ struct Archives {
     std::vector<std::unique_ptr<Psarc>> arcs;
     std::vector<int> numbers;                                             /* dataNN.psarc's NN, per archive */
     std::unordered_map<std::string, std::pair<size_t, size_t>> files;   /* name -> (archive, entry) */
+    std::unordered_map<std::string, std::vector<std::pair<size_t, size_t>>> copies;   /* the other copies of a name that is in several archives */
     std::vector<std::vector<std::pair<uint64_t, std::string>>> starts;  /* per archive: (data offset, name), sorted */
 
     bool open(const std::string& usrdir)
@@ -152,7 +154,8 @@ struct Archives {
             if (!a->open(usrdir + name, &names)) { if (i >= 10) break; continue; }
             std::vector<std::pair<uint64_t, std::string>> st;
             for (size_t k = 1; k < a->ents.size() && k - 1 < names.size(); k++) {
-                files[names[k - 1]] = { arcs.size(), k };
+                const std::pair<size_t, size_t> at{ arcs.size(), k };
+                if (const auto [f, first] = files.emplace(names[k - 1], at); !first) { copies[names[k - 1]].push_back(f->second); f->second = at; }
                 st.push_back({ a->ents[k].off, names[k - 1] });
             }
             std::sort(st.begin(), st.end());
@@ -167,6 +170,19 @@ struct Archives {
         const auto it = files.find(n);
         if (it == files.end()) return {};
         return arcs[it->second.first]->read(arcs[it->second.first]->ents[it->second.second], max);
+    }
+    /* Every copy: some 20 models and materials are in two archives and differ
+     * (hd_muzzleflash's in data00 is the one a race draws, not data02's). */
+    std::vector<std::vector<uint8_t>> read_all(const std::string& n) const
+    {
+        std::vector<std::vector<uint8_t>> out;
+        out.push_back(read(n));
+        if (const auto it = copies.find(n); it != copies.end())
+            for (const auto& [a, e] : it->second) {
+                std::vector<uint8_t> b = arcs[a]->read(arcs[a]->ents[e]);
+                if (std::find(out.begin(), out.end(), b) == out.end()) out.push_back(std::move(b));
+            }
+        return out;
     }
     /* The file whose data holds byte `off` of archive dataNN, or nullptr. */
     const std::string* file_at(int nn, uint64_t off, bool* start = nullptr) const   /* start: at the file's first byte */
@@ -365,10 +381,11 @@ std::unordered_map<uint32_t, Pass> pass_kinds()
  * material instance would have in a pass. gpu: with the light term computed
  * in the shader. */
 enum class Family { Other, Static, Quake, Rigid, Trail };
-CataloguePasses tier_of(const std::string& model, uint32_t lighting, Family f, const Pass& p, bool gpu)
+CataloguePasses tier_of(const std::string& model, const std::string& material, uint32_t lighting, Family f, const Pass& p, bool gpu)
 {
     using T = CataloguePasses;
-    if (p.kind == Kind::Plain) return f == Family::Trail || f == Family::Rigid ? T::Race : T::Never;
+    if (p.kind == Kind::Plain)   /* the billboards are reflected by their Static technique too */
+        return f == Family::Trail || f == Family::Rigid || (f == Family::Static && model.compare(0, 16, "data/billboards/") == 0) ? T::Race : T::Never;
     const CatalogueGroup g = hdfury_catalogue_group(model);
     const bool track = g == CatalogueGroup::Track, ship = model.compare(0, 11, "data/ships/") == 0;
     const bool lit = lighting >> (int)p.lit & 1u;   /* the way its mesh is */
@@ -386,9 +403,14 @@ CataloguePasses tier_of(const std::string& model, uint32_t lighting, Family f, c
         /* A track's own spot lights fall on what has baked light: Anulpha Pass
          * draws dozens of these in its first lap, and none on Ambient ones. */
         const bool baked = p.lit == Lighting::Lightmap || p.lit == Lighting::Vertex;
-        const bool race = !p.shadow && (!p.spots || (baked && f == Family::Static));
+        const bool race = !p.shadow && (!p.spots || (baked && (f == Family::Static || f == Family::Quake)));
         if (lit) t = race ? T::Race : f == Family::Static ? T::Rare : T::Never;
-    } else if (f == Family::Rigid && p.kind == Kind::Lit && !p.spots) {
+        /* in a Zone event the pads keep their ordinary pass, lit simply */
+        else if (race && f == Family::Static && p.kind == Kind::Lit && p.lit == Lighting::Ambient
+                 && (material.find("/speedup_material.") != std::string::npos || material.find("/weapon_pads.") != std::string::npos)) t = T::Zone;
+    } else if (f == Family::Rigid && p.kind == Kind::Lit && p.spots) {   /* a ship in a track's spot lights: always with its shadow */
+        if (ship && p.shadow && (p.lit == Lighting::Ambient || p.lit == Lighting::Ibl)) t = T::Race;
+    } else if (f == Family::Rigid && p.kind == Kind::Lit) {
         if (p.lit == Lighting::Ambient) t = !p.shadow || ship ? T::Race : T::Never;
         else if (p.lit == Lighting::Ibl) t = ship ? T::Race : T::Never;
     }
@@ -497,13 +519,25 @@ const TexWords kPalDepth = { { 0x00100000u, 0x0001B229u, 0x60030303u, 0x80078000
 const TexWords kPalOneChannel = { { 0x00100000u, 0x0001A129u, 0x60030303u, 0x80078000u, 0x0000A9FFu, 0x02022000u, 512u << 16 | 512u, 0 }, 0x00100200u };
 const TexWords kPalColour = { { 0x00100000u, 0x00018529u, 0x60730303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
 const TexWords kPalLinear = { { 0x00100000u, 0x00018529u, 0x60030303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
-const TexWords kPalParaboloid[3] = {
+/* (the last: a picture from a file, not gamma, which the medals reflect) */
+const TexWords kPalParaboloid[4] = {
     kPalColour,
     { { 0x00100000u, 0x000A8629u, 0x60710101u, 0x80078000u, 0x0000AAE4u, 0x02063E80u, 512u << 16 | 256u, 0 }, 0x00100000u },
     { { 0x00100000u, 0x0001A52Au, 0x60730303u, 0x80078000u, 0x0000AAE4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u },
+    { { 0x00100000u, 0x00018629u, 0x60010101u, 0x80078000u, 0x0000AAE4u, 0x02063E80u, 256u << 16 | 128u, 0 }, 0x00100000u },
 };
-/* a billboard: the game swaps these at runtime, with texture objects of its
- * own (as a race binds them) */
+/* a track's billboard: the game swaps these at runtime, with texture objects
+ * of its own (as a race binds them). Where it does not, and on the billboards'
+ * own models, the file's texture is drawn: a material with one has both. */
+bool swapped_texture(const std::string& tex)
+{
+    if (tex.compare(0, 18, "data/environments/") != 0) return false;
+    const std::string n = tex.substr(tex.rfind('/') + 1);
+    size_t i = 9;
+    if (n.compare(0, 9, "billboard") != 0) return false;
+    while (i < n.size() && (isdigit((unsigned char)n[i]) || n[i] == '_')) i++;
+    return n.compare(i, std::string::npos, ".gtf") == 0;
+}
 const TexWords kBillboard = { { 0x00100000u, 0x0001A429u, 0x60010101u, 0x80078000u, 0x0000A9E4u, 0x02062000u, 512u << 16 | 256u, 0 }, 0x00100000u };
 
 /* a texture loaded from a .gtf, with the binding's sampler word folded in */
@@ -630,7 +664,14 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
     for (const std::string& mn : models) {
         if (cancel && cancel()) break;
         std::vector<Instance> insts;
-        if (!parse_model(read(mn), &insts)) { S.bad_files++; continue; }
+        bool parsed = false;
+        for (const std::vector<uint8_t>& b : ar.read_all(mn)) {
+            std::vector<Instance> more;
+            if (!parse_model(b, &more)) continue;
+            parsed = true;
+            insts.insert(insts.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+        }
+        if (!parsed) { S.bad_files++; continue; }
         S.models++;
         for (const Instance& in : insts) {
             if (cancel && cancel()) break;
@@ -638,7 +679,11 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
             auto mit = mats.find(in.material);
             if (mit == mats.end()) {
                 std::vector<Technique> ts;
-                if (!parse_material(read(in.material), &ts)) { S.bad_files++; ts.clear(); }
+                for (const std::vector<uint8_t>& b : ar.read_all(in.material)) {
+                    std::vector<Technique> more;
+                    if (!parse_material(b, &more)) { S.bad_files++; continue; }
+                    ts.insert(ts.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+                }
                 mit = mats.emplace(in.material, std::move(ts)).first;
             }
             for (const Technique& t : mit->second) {
@@ -646,12 +691,14 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                 Kind k = kit == kinds.end() ? Kind::None : kit->second.kind;
                 const Family fam = t.family == family_static ? Family::Static : t.family == family_quake ? Family::Quake
                                    : t.family == family_rigid ? Family::Rigid : t.family == family_trail ? Family::Trail : Family::Other;
-                if (k == Kind::Plain) k = t.family == family_trail ? Kind::Lit : t.family == family_rigid ? Kind::Reflection : Kind::None;
+                if (k == Kind::Plain)
+                    k = t.family == family_trail ? Kind::Lit
+                        : t.family == family_rigid || (t.family == family_static && mn.compare(0, 16, "data/billboards/") == 0) ? Kind::Reflection : Kind::None;
                 if (k == Kind::None) { S.skipped++; continue; }
                 /* which of its two forms (below) are wanted */
                 bool form[2];
                 for (int v = 0; v < 2; v++) {
-                    const CataloguePasses tier = tier_of(mn, in.lighting, fam, kit->second, v == 1);
+                    const CataloguePasses tier = tier_of(mn, in.material, in.lighting, fam, kit->second, v == 1);
                     form[v] = passes == CataloguePasses::All ? log || tier != CataloguePasses::Never : tier == passes;
                 }
                 if (!form[0] && !form[1]) continue;
@@ -661,6 +708,7 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                 /* the bindings as loaded: open ones by name */
                 std::vector<uint16_t> bound(t.binds.size());
                 bool para = false;   /* a reflection map: one of three layouts */
+                bool swaps = false;  /* a billboard: as its file has it, and as the game swaps it */
                 for (size_t i = 0; i < t.binds.size(); i++) {
                     uint16_t a = t.binds[i].first;
                     if (a == 0xFFFFu && i < t.names.size()) {
@@ -671,8 +719,12 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                     }
                     bound[i] = a;
                     if (i >= t.nv && (t.binds[i].second & 0x8000u) && (a & 0xC000u) == 0xC000u && pal_kind(a & 0x3FFFu) == PalKind::Paraboloid) para = true;
+                    if (i >= t.nv && (t.binds[i].second & 0x8000u) && a < in.params.size() && swapped_texture(in.params[a].tex)) swaps = true;
                 }
-                for (int pv = 0; pv < (para ? 3 : 1); pv++) {
+                const int npv = !para ? 1 : mn.compare(0, 17, "data/fe/trophies/") == 0 ? 4 : 3;
+                for (int form_of = 0; form_of < npv * (swaps ? 2 : 1); form_of++) {
+                    const int pv = form_of % npv;
+                    const bool as_swapped = form_of >= npv;
                     /* the registers this draw sets */
                     rsx_dispatch_init(st.get(), nullptr);
                     put_surface(st.get(), k);
@@ -703,7 +755,16 @@ bool hdfury_shader_catalogue(const std::string& usrdir, const std::function<bool
                             if ((a & 0x3FFFu) < in.params.size()) {
                                 const Param& p = in.params[a & 0x3FFFu];
                                 flags = p.flags; s = p.sampler;
-                                billboard = p.tex.find("billboard") != std::string::npos;
+                                /* a file has one texture object, and each binding writes its
+                                 * sampler there: a file bound twice (6 materials, a normal map
+                                 * drawn as colour too) is sampled both times as the last says */
+                                if (!p.tex.empty())
+                                    for (size_t j = i + 1; j < t.binds.size(); j++) {
+                                        if (!(t.binds[j].second & 0x8000u) || (bound[j] & 0xC000u)) continue;
+                                        const size_t q = bound[j] & 0x3FFFu;
+                                        if (q < in.params.size() && in.params[q].tex == p.tex) { flags = in.params[q].flags; s = in.params[q].sampler; }
+                                    }
+                                billboard = as_swapped && swapped_texture(p.tex);
                                 if (!p.tex.empty() && !billboard) {
                                     auto git = gtfs.find(p.tex);
                                     if (git == gtfs.end()) git = gtfs.emplace(p.tex, parse_gtf(read(p.tex, 64))).first;

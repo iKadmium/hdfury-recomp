@@ -2064,7 +2064,7 @@ struct ProbeArr {
 ProbeArr g_pa[2];
 struct ProbeOut { VkImage img = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE; uint32_t w = 0, h = 0; };
 std::unordered_map<uint32_t, ProbeOut> g_po;
-struct {
+struct ProbeGpu {
     bool ready = false, failed = false;
     VkRenderPass pass = VK_NULL_HANDLE; VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -2119,30 +2119,19 @@ void to_general(VkCommandBuffer cb, VkImage img, uint32_t layers)
     g_vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
 }
 
-bool probe_init(const rsx_vk_native_ctx* c)
+/* The blend's pipeline and what it is made with: apart, so that the shader
+ * catalogue can describe it (hdfury_native_catalogue_own). */
+bool probe_pipeline(ProbeGpu& g)
 {
-    if (g_pg.ready || g_pg.failed) return g_pg.ready;
-    g_pg.failed = true;
-    if (!nvk_init(c)) return false;
-    auto gdpa = (PFN_vkGetDeviceProcAddr)c->get_instance_proc(c->instance, "vkGetDeviceProcAddr");
-    g_pg.CmdCopyBufferToImage = (PFN_vkCmdCopyBufferToImage)gdpa(c->device, "vkCmdCopyBufferToImage");
-    if (!g_pg.CmdCopyBufferToImage) return false;
-    VkDeviceMemory smem; void* sp = nullptr;
-    if (rsx_vk_native_host_buffer(kProbeStaging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &g_pg.staging, &smem, &sp)) return false;
-    g_pg.sp = (uint8_t*)sp;
     /* binding 16: the HLSL compiler puts texture registers there (the engine's units 16 + u) */
     VkDescriptorSetLayoutBinding b{ 16, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     li.bindingCount = 1; li.pBindings = &b;
-    if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_pg.dsl) != VK_SUCCESS) return false;
+    if (g_nvk.CreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g.dsl) != VK_SUCCESS) return false;
     VkPushConstantRange pcr{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 };
     VkPipelineLayoutCreateInfo pli{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-    pli.setLayoutCount = 1; pli.pSetLayouts = &g_pg.dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
-    if (g_vk.CreatePipelineLayout(g_vk.dev, &pli, nullptr, &g_pg.pl) != VK_SUCCESS) return false;
-    VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 };
-    VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpi.maxSets = 2; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
-    if (g_nvk.CreateDescriptorPool(g_vk.dev, &dpi, nullptr, &g_pg.pool) != VK_SUCCESS) return false;
+    pli.setLayoutCount = 1; pli.pSetLayouts = &g.dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
+    if (g_vk.CreatePipelineLayout(g_vk.dev, &pli, nullptr, &g.pl) != VK_SUCCESS) return false;
     VkAttachmentDescription ad{};
     ad.format = VK_FORMAT_R8G8B8A8_UNORM; ad.samples = VK_SAMPLE_COUNT_1_BIT;
     ad.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2152,7 +2141,7 @@ bool probe_init(const rsx_vk_native_ctx* c)
     VkSubpassDescription sd{}; sd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sd.colorAttachmentCount = 1; sd.pColorAttachments = &ar;
     VkRenderPassCreateInfo rpi{ VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
     rpi.attachmentCount = 1; rpi.pAttachments = &ad; rpi.subpassCount = 1; rpi.pSubpasses = &sd;
-    if (g_vk.CreateRenderPass(g_vk.dev, &rpi, nullptr, &g_pg.pass) != VK_SUCCESS) return false;
+    if (g_vk.CreateRenderPass(g_vk.dev, &rpi, nullptr, &g.pass) != VK_SUCCESS) return false;
     VkShaderModule vs = module_from(kProbeVS, RSX_SHADER_STAGE_VERTEX), fs = module_from(kProbePS, RSX_SHADER_STAGE_FRAGMENT);
     if (!vs || !fs) { fprintf(stderr, "[native] reflection map shaders did not compile\n"); return false; }
     VkPipelineShaderStageCreateInfo st[2] = { { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO }, { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO } };
@@ -2178,10 +2167,29 @@ bool probe_init(const rsx_vk_native_ctx* c)
     gi.pRasterizationState = &rs; gi.pMultisampleState = &ms; gi.pColorBlendState = &cb; gi.pDynamicState = &ds;
     VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
     gi.pDepthStencilState = &dss;   /* (no depth attachment, but a driver here wants one) */
-    gi.layout = g_pg.pl; gi.renderPass = g_pg.pass;
-    { const VkResult pr = g_vk.CreateGraphicsPipelines(g_vk.dev, g_vk.cache, 1, &gi, nullptr, &g_pg.pipe);
+    gi.layout = g.pl; gi.renderPass = g.pass;
+    { const VkResult pr = g_vk.CreateGraphicsPipelines(g_vk.dev, g_vk.cache, 1, &gi, nullptr, &g.pipe);
       rsx_vulkan_backend_pipeline_cache_built();
       if (pr != VK_SUCCESS) return false; }
+    return true;
+}
+
+bool probe_init(const rsx_vk_native_ctx* c)
+{
+    if (g_pg.ready || g_pg.failed) return g_pg.ready;
+    g_pg.failed = true;
+    if (!nvk_init(c)) return false;
+    auto gdpa = (PFN_vkGetDeviceProcAddr)c->get_instance_proc(c->instance, "vkGetDeviceProcAddr");
+    g_pg.CmdCopyBufferToImage = (PFN_vkCmdCopyBufferToImage)gdpa(c->device, "vkCmdCopyBufferToImage");
+    if (!g_pg.CmdCopyBufferToImage) return false;
+    VkDeviceMemory smem; void* sp = nullptr;
+    if (rsx_vk_native_host_buffer(kProbeStaging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &g_pg.staging, &smem, &sp)) return false;
+    g_pg.sp = (uint8_t*)sp;
+    if (!probe_pipeline(g_pg)) return false;
+    VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 };
+    VkDescriptorPoolCreateInfo dpi{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 2; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (g_nvk.CreateDescriptorPool(g_vk.dev, &dpi, nullptr, &g_pg.pool) != VK_SUCCESS) return false;
     g_pg.ready = true; g_pg.failed = false;
     return true;
 }
@@ -3224,8 +3232,7 @@ extern "C" const void* hdfury_native_catalogue_end(size_t* size, unsigned* pipel
 
 /* The port's own pipelines: the shadow maps' (as the game draws them: depth
  * LESS or equal, front faces culled, with and without depth writes) and the
- * edge smoothing's. (The reflection maps' blend makes images and buffers as
- * it starts, so it is left to its first use.) */
+ * edge smoothing's and the reflection maps' blend. */
 extern "C" void hdfury_native_catalogue_own(void)
 {
     rsx_be_render_state rs{};
@@ -3243,6 +3250,8 @@ extern "C" void hdfury_native_catalogue_own(void)
     c.color_format = S.color_format;
     aa_init(&c);
     t_aa = &g_aa_live;
+    ProbeGpu probe;
+    probe_pipeline(probe);
 }
 
 /* World draws the native renderer has made so far (diagnostics: has a

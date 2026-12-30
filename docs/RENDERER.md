@@ -807,6 +807,27 @@ read the pixel position have the shape's scales built in when the picture is
 not at the game's own size, so another resolution needed some built again,
 and was not getting them.
 
+**The rest of them (2026-12-30).** What a cold race still built over 2 ms, each
+with its cause (Legion Tab, 18 on Anulpha Pass):
+- ships in a track's spot lights (RigidBody, IBL or Ambient, with the shadow
+  map): in the race's tier;
+- StaticQuake meshes under Spot1+: likewise, as the Static ones are;
+- some files are in two of the disc's archives and differ (hd_muzzleflash's
+  material: a race draws data00's): both copies are described;
+- a texture file has one object, and each binding writes its sampler words
+  there. A file bound twice with different ones (Vineta K's water, a glass) is
+  sampled both times as the last binding says;
+- textures the game swaps while running (a track's billboardN): described as
+  the file has them and as the game sets them;
+- the medals reflect a picture from a file, not a race's reflection map: a
+  fourth layout of it, for them;
+- billboards are reflected by their Static technique too;
+- in a Zone event the pads keep their ordinary Ambient pass: in the Zone tier;
+- the reflection maps' blend is described with the port's own pipelines.
+After it, in 95 s from cold at 1440p, Vineta K and Anulpha Pass build nothing
+over 5 ms. Left: one draw of a Zone event's first frame that the engine makes
+itself (its layout is not the native renderer's, so it is in no list), 12 ms.
+
 **A long session (2026-12-28).** After several races the world pass left
 millions of draws to the engine. The backend has 2,048 objects (targets,
 textures, views); when none was left no texture could be made, and one that
