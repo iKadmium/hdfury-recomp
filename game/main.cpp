@@ -320,6 +320,7 @@ static ULONGLONG g_present_ms_total = 0;
 static volatile LONGLONG g_last_present_qpc;
 
 extern "C" void hdfury_tl(char kind, uint32_t a, uint32_t b);   /* frame_timeline.cpp */
+void hdfury_jm_trace_start();   /* jm_trace.cpp */
 extern "C" const char* volatile g_gcm_drain_why;   /* the last drain pass: why it stopped */
 extern "C" volatile uint32_t g_gcm_drain_bytes;    /* and how far it got */
 /* A drain pass, on the frame timeline. */
@@ -1023,6 +1024,7 @@ static void boot_thread(void*)
 #ifdef _WIN32
     SetThreadDescription(GetCurrentThread(), L"ppu boot");
 #endif
+    hdfury_jm_trace_start();
     /* the shaders: built ahead of their first use, never during a race */
     if (const char* root = getenv("PS3_VFS_ROOT"); root && *root)
         hdfury_shader_job_start(std::string(root) + "/PS3_GAME/USRDIR", [](unsigned done, unsigned total, bool quiet) {
