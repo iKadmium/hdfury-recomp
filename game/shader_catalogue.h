@@ -23,7 +23,7 @@ struct ShaderCatalogueStats {
  * race (the front end, HUD, weapons, effects, ship damage...). */
 /* Changes whenever the pipelines the catalogue describes would: what was
  * built with an older one is built again (shader_job.cpp). */
-constexpr unsigned kCatalogueVersion = 8;
+constexpr unsigned kCatalogueVersion = 9;
 
 enum class CatalogueGroup { Shared, Track, Ship };
 CatalogueGroup hdfury_catalogue_group(const std::string& model);

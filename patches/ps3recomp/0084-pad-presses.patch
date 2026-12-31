@@ -1,0 +1,43 @@
+cellPad: count the presses the game is handed
+
+For the host to know of one, whatever it came from: the port stops holding
+a demo's load for its shaders when a button is pressed.
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -870,6 +870,9 @@
+  * were fixed.) These used to be redeclared here with a 64-bit address
+  * parameter, which conflicts with the header now that it is included. */
+ 
++static volatile unsigned s_presses;   /* local patch */
++unsigned cellPad_presses(void) { return s_presses; }
++
+ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+ {
+     { static int _once = 0;
+@@ -1211,6 +1214,12 @@
+      * attack firing once.
+      *
+      * PAD_ALWAYS_CHANGE=1 restores the old always-a-packet behaviour. */
++    if (port_no < CELL_MAX_PADS) {   /* presses, whatever they came from (local patch) */
++        static u16 was[CELL_MAX_PADS];
++        const u16 now = (u16)((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF) | (data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8);
++        if (now & ~was[port_no]) s_presses++;
++        was[port_no] = now;
++    }
+     {
+         unsigned int ea = (unsigned int)(uintptr_t)data_guest;
+         vm_write32((unsigned long long)ea + 0, (unsigned int)data->len);   /* len (s32) */
+diff --git a/libs/input/cellPad.h b/libs/input/cellPad.h
+--- a/libs/input/cellPad.h
++++ b/libs/input/cellPad.h
+@@ -182,6 +182,8 @@
+ /* Host side (local patch): buttons (CELL_PAD_CTRL_* bits) never reported to
+  * the game -- the host keeps them for itself (Select opens the port's menu). */
+ void cellPad_mask_buttons(unsigned mask);
++/* Host side (local patch): how many button presses the game has been handed. */
++unsigned cellPad_presses(void);
+ /* Host side (local patch): 0 keeps every pad's motors still (the Vibration setting). */
+ void cellPad_rumble_enable(int on);
+ 

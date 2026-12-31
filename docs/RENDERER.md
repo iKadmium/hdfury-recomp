@@ -828,6 +828,21 @@ After it, in 95 s from cold at 1440p, Vineta K and Anulpha Pass build nothing
 over 5 ms. Left: one draw of a Zone event's first frame that the engine makes
 itself (its layout is not the native renderer's, so it is in no list), 12 ms.
 
+**Shared pipelines, and the demos (2026-12-31).** A material asked for a
+pipeline of its own in each pass, and over 80% of the 1,400 to 2,200 a cold
+race made while running were copies of one it had: they are shared now, by
+what they are made of (`shared_pipeline`, native_render.cpp), until the next
+track. Anulpha Pass, Legion Tab: 6,678 builds and 607 ms to some 350 and
+100 ms. The title's demos count as races: held for their shaders like one, and
+let go at the first button (the game leaves a demo only once it has loaded).
+They showed that a track's spot lights fall on plainly lit meshes too
+(Ubermall's signs): in the race's tier now, 4 to 66 pipelines a track.
+
+Resetting a command buffer is 1 ms of every frame in Qualcomm's driver, by
+buffer or by pool; off Windows a thread of its own does it (patch 0083). The
+drawing thread is that much shorter; no change in fps could be told from the
+races' own spread (57.2 and 59.1 with, 61.8 and 52.3 without).
+
 **A long session (2026-12-28).** After several races the world pass left
 millions of draws to the engine. The backend has 2,048 objects (targets,
 textures, views); when none was left no texture could be made, and one that

@@ -10,7 +10,8 @@
  *    to be a Zone event: it loads that mode's own models). Every model a race uses is read before its
  *    first frame (hdfury_catalogue_watch); the read waits until the model's
  *    pipelines are built, so the loading screen is held a little longer
- *    instead of the race compiling them as it goes. First, always.
+ *    instead of the race compiling them as it goes. First, always. The
+ *    title's demos are held the same way, until a button is pressed.
  *  - In the menus, the rest, a batch of models at a time, the likeliest to
  *    be wanted first (rank_of): what every race shares; with Settings'
  *    "Everything" the ships and the tracks; the front end; the other modes'
@@ -302,7 +303,19 @@ void run()
                 std::lock_guard<std::mutex> lk(g_mu);
                 for (const std::string& m : hold) if (is_other_tier(m)) g_hold.push_back(m);
             }
-            const Build b = build(want, hw > 2 ? hw - 1 : 1, hold_done, &hold_total, false, [] { return false; });
+            const Build b = build(want, hw > 2 ? hw - 1 : 1, hold_done, &hold_total, false, hdfury_demo_leaving);
+            if (b.cancelled) {   /* a button, in a demo: the game leaves it once it has loaded, so no more of this */
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    g_hold.clear();
+                }
+                g_cv.notify_all();
+                hold_total = hold_done = 0;
+                report(0, 0, false);
+                std::printf("[shaders] loading: stopped, the demo is being left\n");
+                std::fflush(stdout);
+                continue;
+            }
             hold_done += b.described;
             report(hold_done, hold_total, false);
             shown = true;
@@ -361,7 +374,7 @@ void run()
  * race (the menus' loads are the plan's: nobody waits for them there). */
 void on_model(const std::string& m)
 {
-    if (!hdfury_racing()) return;
+    if (!hdfury_racing() || hdfury_demo_leaving()) return;
     rsx_vkpl_device dev{};
     if (rsx_vk_build_device(&dev) != 0) return;   /* no device yet (booting): nothing to build on */
     std::unique_lock<std::mutex> lk(g_mu);
@@ -378,7 +391,9 @@ void on_model(const std::string& m)
     if (need.empty()) return;
     g_hold.insert(g_hold.end(), need.begin(), need.end());
     g_cv.notify_all();
-    g_cv.wait_for(lk, kHoldAtMost, [&] { return std::all_of(need.begin(), need.end(), [](const std::string& n) { return is_done_locked(n); }); });
+    const auto until = Clock::now() + kHoldAtMost;
+    while (Clock::now() < until && !hdfury_demo_leaving() &&
+           !g_cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return std::all_of(need.begin(), need.end(), [](const std::string& n) { return is_done_locked(n); }); })) {}
 }
 }  // namespace
 
