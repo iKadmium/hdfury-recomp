@@ -25,7 +25,7 @@ to **02.51**) into native executables, built on
 0. **Toolchain** ✅ Dev container, cross-compile toolchain, ps3recomp runtime
    builds for Windows and Linux, Vulkan smoke test passes (Windows on host GPU,
    Linux on lavapipe).
-1. **Game files** ✅ (Since replaced by `hdfury-setup`; README.) `tools/prepare-game.sh` extracted the disc, installed the patch
+1. **Game files** ✅ (Since replaced by `hdfury-setup`; PLAYING.md.) `tools/prepare-game.sh` extracted the disc, installed the patch
    chain and decrypted the 02.51 EBOOT to `data/elf/EBOOT.elf` (7,309 functions,
    355 firmware imports, 18 embedded SPU programs). `DFEngine.sprx`
    (DoubleFusion in-game ads) is not used by 02.51.
@@ -1104,12 +1104,12 @@ to **02.51**) into native executables, built on
    the input is the user's decrypted ISO (leaning; other PS3 recomps also
    take an extracted folder, or an encrypted Redump image with its .dkey);
    Linux releases as AppImage (x86-64 and ARM64), Windows as a zip.
-   - Done: the game finds its data root without arguments (README,
-     "Running"; game/data_paths.cpp): $HDFURY_DATA, data/ next to the
+   - Done: the game finds its data root without arguments (PLAYING.md;
+     game/data_paths.cpp): $HDFURY_DATA, data/ next to the
      executable or the AppImage, then the per-user data directory.
    - **The setup tool** (`hdfury-setup`; plan, 2026-12-12). No Docker, no
      RPCS3: Windows, Linux and Android. In: the user's decrypted ISO. Out: a
-     data root (README, "Running"). Decided: it embeds the publicly known
+     data root (PLAYING.md). Decided: it embeds the publicly known
      PS3 keys as data, as the other PS3 ports do (the package key, the NPDRM
      free-licence key, the SELF key table); every format is implemented from
      its published description (PSDevWiki, ECMA-119), nothing copied (RPCS3,
@@ -1166,7 +1166,7 @@ to **02.51**) into native executables, built on
      Later: Redump images (encrypted, with the user's per-disc key: no
      shared keys), and reading the disc straight from the ISO at run time
      instead of extracting it (2.2 GB less on a phone).
-   - Done: saves and trophies in their own folder (README, "Saves"; game/
+   - Done: saves and trophies in their own folder (PLAYING.md, "Saves and trophies"; game/
      data_paths.cpp; patch 0051 adds $PS3_SAVEDATA_DIR, the save
      directories straight in it): Windows Saved Games\hdfury-recomp, Linux
      ~/.local/share/hdfury-recomp/saves, $HDFURY_SAVES to override; the old

@@ -2,7 +2,7 @@
 # Copy the Windows build out of the Docker build volume and run it on the host.
 #   tools/run-windows.sh [preset]
 # Default preset: windows-x64-release. The game data is the data root in data/
-# (hdfury-setup install --out data; README, "Getting started"). Output goes to out/<preset>/.
+# (hdfury-setup install --out data; docs/BUILDING.md). Output goes to out/<preset>/.
 #
 # Useful environment (prefix the command, e.g. HDFURY_WATCHDOG=60 tools/run-windows.sh):
 #   HDFURY_WATCHDOG=<s>[,<s>...]    report where every guest thread is parked

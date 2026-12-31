@@ -116,7 +116,7 @@ Shown at start once the data is there.
 - **About**: version, licences (GPL-3.0, the libraries), where the data and
   saves are.
 - **Credits**: one page, who made this possible and what for
-  (`screens/credits.rml`; the README has the same list). Back returns.
+  (`screens/credits.rml`; CREDITS.md has the same list). Back returns.
 - **Quit** (desktop only; Android leaves through the system).
 
 ### 3. Settings
@@ -184,7 +184,7 @@ built with.
 
 The save folder is a setting on every platform (default: Windows
 `Saved Games\hdfury-recomp`, Linux `~/.local/share/hdfury-recomp/saves`,
-see the README). On Android the player can choose a folder in shared storage
+see PLAYING.md). On Android the player can choose a folder in shared storage
 with the system folder picker (Storage Access Framework); the game keeps
 working copies in its own storage, reads in newer versions at start and writes
 each save out as it is made (docs/PLAN.md). Changing the folder offers to copy
@@ -264,7 +264,7 @@ Built (`ui/`, patches 0052 and 0053, `patches/SDL/0001`):
 
 Settings (2026-12-13): tabs, setting rows (choices, toggles, a slider), the
 description panel and the timed display-mode confirm, from the launcher and
-from the menu over the game; every row does something (README, "Settings"):
+from the menu over the game; every row does something (PLAYING.md, "Settings"):
 resolution, display mode, edge smoothing, vibration, button prompts, swap
 confirm and back, volume, the save folder, skip intro, start in. Left for
 later, until something stands behind them: Control style (Original, Modern,
@@ -283,7 +283,7 @@ in at start, changes written out every few seconds and when the app leaves the
 screen, the newer side winning when both changed, nothing deleted.
 
 First run (2026-12-18; `ui/src/first_run.cpp`): the game starts in it when
-no data root is complete (README, "Running"), and installs into
+no data root is complete (PLAYING.md), and installs into
 `$HDFURY_DATA` or the per-user data directory. Welcome, the disc check (wrong
 game, encrypted, not a PS3 disc and unreadable each say so), the updates
 (downloaded from Sony, with each package, the speed and the time left; or a

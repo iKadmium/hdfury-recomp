@@ -3,7 +3,7 @@
     <title>Credits</title>
     <link type="text/rcss" href="menus.rcss"/>
 </head>
-<!-- The README's "Credits" has the same list: change both. -->
+<!-- docs/CREDITS.md has the same list: change both. -->
 <body>
     <div class="content">
         <div class="eyebrow">CREDITS</div>

@@ -8,7 +8,7 @@
 #
 # The texts come from the libraries' own files in external/ (at the versions
 # the build uses) and, for what is not a submodule, from packaging/licenses/.
-# Adding a library: add it to COMPONENTS here and to the README's Credits.
+# Adding a library: add it to COMPONENTS here and to docs/CREDITS.md.
 import os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
