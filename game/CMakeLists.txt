@@ -457,6 +457,10 @@ endif()
 set_target_properties(hdfury PROPERTIES LINKER_LANGUAGE CXX)
 if(WIN32)
     target_link_libraries(hdfury PRIVATE dbghelp user32 gdi32 winmm)
+    enable_language(RC)
+    target_sources(hdfury PRIVATE "${CMAKE_SOURCE_DIR}/packaging/windows/hdfury.rc")   # the icon
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/packaging/windows/hdfury.rc" PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/packaging/windows/hdfury.ico")
 endif()
 
 # Flags. clang-cl reports CMAKE_CXX_COMPILER_ID Clang with an MSVC front end;

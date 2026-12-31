@@ -20,6 +20,7 @@
     <!-- extractNativeLibs: libmain.so is large and compresses well, so the APK
          stores it compressed and the installer unpacks it. -->
     <application
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
         android:allowBackup="false"

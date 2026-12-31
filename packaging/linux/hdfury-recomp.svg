@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <!-- hdfury-recomp's own icon (no game art): the menus' ground and accent,
-       two chevrons pointing ahead. -->
-  <rect x="8" y="8" width="240" height="240" rx="52" fill="#0b1017"/>
-  <rect x="8" y="8" width="240" height="240" rx="52" fill="none" stroke="#223042" stroke-width="6"/>
-  <path d="M64 168 L128 104 L192 168" fill="none" stroke="#f4b740" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M84 120 L128 76 L172 120" fill="none" stroke="#e9eef5" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill-rule="evenodd">
+  <!-- The RE of the project's logo (no game art). -->
+  <rect x="4" y="4" width="248" height="248" rx="52" fill="#000"/>
+  <g transform="translate(128 128) scale(0.19619) translate(-642 -516.5)">
+    <path fill="#f00" d="M107 698 286 335H695C735 335 760 351 751 391C747 413 732 442 702 506C680 554 656 572 615 572H533L644 698H479L372 575H306L251 698ZM376 422 346 488H570L601 422Z"/>
+    <path fill="#00f5fa" d="M760 335H1177L1135 430H758C774 390 785 363 760 335ZM744 465H1122L1081 561H695C714 534 729 499 744 465ZM578 593H1069L1023 698H670Z"/>
+  </g>
 </svg>
