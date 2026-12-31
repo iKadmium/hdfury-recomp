@@ -1,0 +1,53 @@
+cellSpursReadyCountStore: stored atomically, without the scheduler's lock
+
+A job queue stores the count once a job, and each store queued for the lock
+with the workers the last one had woken. WipEout HD in a burst of particles:
+30 sleeps and 4 ms of the main thread every frame.
+PS3RECOMP_SPURS_READY_FAST=0 is as before.
+
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2449,11 +2449,42 @@
+     ReleaseSRWLockExclusive(&s_workload_registry_lock);
+ }
+ 
++/* PS3RECOMP_SPURS_READY_FAST=0 turns this off (hdfury-recomp local patch).
++ *
++ * A ready count is stored as the PPU stores it: atomically on its line, with
++ * no lock of ours. A job queue stores it once a job, and under the instance's
++ * lock each store queued with every worker the last one had woken: in a burst
++ * of 30 jobs a frame the game's main thread slept 30 times, 4 ms.
++ *
++ * The store is made even when the count is there already: a policy module that
++ * runs dry puts 0 there with a store-conditional, and it is this write that
++ * makes that fail and look again. Only the wake is spared then: the count as
++ * it stands was announced before, a worker that finishes looks at it for
++ * itself, and the coordinator's timed pass is behind both. Nonzero: stored. */
++static int spurs_ready_store_fast(u32 ea, u32 wid, u32 value)
++{
++    static int s_on = -1;
++    if (s_on < 0) { const char* e = getenv("PS3RECOMP_SPURS_READY_FAST"); s_on = !(e && *e == '0'); }
++    if (!s_on) return 0;
++    struct SpursInst* si = spurs_inst_find(ea);
++    if (!si || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE) || si->stopping || si->starting) return 0;
++    if (!s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea) return 0;
++    spu_lockline_lock();
++    const u8 previous = vm_base[ea + wkl_ready_off(wid)];
++    vm_base[ea + wkl_ready_off(wid)] = (u8)value;
++    s_workloads[wid].readyCount = value;
++    ef_line_end(ea);
++    if (previous != (u8)value && value && !__atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL))
++        WakeAllConditionVariable(&si->wake);
++    return 1;
++}
++
+ s32 cellSpursReadyCountStore(CellSpurs* spurs, CellSpursWorkloadId wid,
+                              u32 value)
+ {
+     if (!spurs) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
+     if (wid >= SPURS_MAX_WID) return CELL_SPURS_CORE_ERROR_INVAL;
++    if (spurs_ready_store_fast((u32)(uintptr_t)spurs, wid, value)) return CELL_OK;
+     struct SpursInst* si;
+     s32 rc = spurs_api_lock((u32)(uintptr_t)spurs, &si);
+     if (rc) return rc;

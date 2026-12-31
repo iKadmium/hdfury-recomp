@@ -639,9 +639,35 @@ The main thread spins in the barrier, so its shorter waits are also some 45 ms
 less of its CPU time a second. The frame rate is mostly the drawing thread's,
 and did not move by more than races differ.
 
-Not explained: a stretch of 1-2 s at ~30 fps in some races (three of six with
-four workers, one of six with one, none of four earlier with one), in which
-the main thread's own code takes three times as long while the jobs, the
-drawing thread and the clocks are as usual. No profile has caught one yet.
-Submitting costs the same either way (~3 ms/s in the wake-up).
-Nor is it shaders: 5 to 43 ms of building in those seconds.
+### The slow seconds after an explosion
+
+Some races had 1-2 s at 30-40 fps, more of them with four workers. Filmed and
+profiled (screenrecord beside simpleperf, its --trace-offcpu for the sleeps),
+they are weapon effects: a hit or a blast close by, and the main thread, not
+the renderer, is late. Per frame in one of them, against the rest of its race:
+running 17.4 ms against 13.2 (the game's own particle code, 2-3 ms of it), and
+asleep 4.2 ms against 0.8 on one lock of ours, 30 times a frame.
+
+Each submit stores the queue's ready count (cellSpursReadyCountStore). That
+took the scheduler's lock and woke every worker, and they all wanted the same
+lock as the next submit came. Now (patch 0085) the store is atomic on its
+line, with no lock, and wakes the coordinator only if the count changed; and a
+dispatch wakes the one worker it is for (PS3RECOMP_SPURS_WORKER_WAKE=1). The
+store itself must stay even when the count is there already: a job manager
+that runs dry clears it with a store-conditional, and the write is what makes
+that fail and look again.
+
+Legion Tab, 1440p, Anulpha Pass, 62 s of race, three races each, old and new
+in turn, all with four workers:
+
+| | fps | p99 frame, ms | Frames over 25 ms | Worst 2 s, fps |
+|---|---|---|---|---|
+| Every pickup a Quake, old | 56.9 | 28.3 | 90 | 47, 30, 31 |
+| new | 61.9 | 23.5 | 15 | 48, 39, 48 |
+| Ordinary, old | 59.4 | 27.0 | 80 | 42, 38, 46 |
+| new | 63.6 | 23.7 | 15 | 49, 50, 48 |
+
+(Measured with --trace-offcpu running the old way looks worse than it is, 45-50
+fps: the trace costs something at every sleep.) What is left of those seconds
+is the game's particle code on its main thread (0x0036807C and 0x0037A7D4,
+0x0035D07C, 0x00387B5C below it).

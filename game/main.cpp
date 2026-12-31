@@ -1411,6 +1411,9 @@ int main(int argc, char** argv)
      * hole, the PPU waited for a reference value behind it, and the game froze.
      * (The game runs that race flawlessly on RPCS3-based emulators.) */
     if (!getenv("SPURS_IDLE_PROBE")) set_env("SPURS_IDLE_PROBE", "0");
+    /* A dispatch wakes the worker it is for, not all of them: the others
+     * queued for the scheduler's lock, found nothing and slept again. */
+    if (!getenv("PS3RECOMP_SPURS_WORKER_WAKE")) set_env("PS3RECOMP_SPURS_WORKER_WAKE", "1");
     /* Sub-millisecond usleeps wait on a high-resolution timer instead of
      * spinning to their deadline (ps3recomp's PS3_USLEEP_WAIT_US, opt-in
      * upstream). LoadingScreenThread polls with 30 us sleeps all race long
