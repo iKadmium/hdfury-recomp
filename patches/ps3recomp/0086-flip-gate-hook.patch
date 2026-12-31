@@ -1,0 +1,27 @@
+cellGcm: tell a port that the walker holds at a flip
+
+So that its vblank can come for a frame that has had its time, instead of on
+a grid.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2357,9 +2357,17 @@
+     }
+     return s_flip_vsync_stall;
+ }
++/* A port that ticks its own vblank can tick it for the walker (local patch):
++ * the hook is called as the walker comes to hold at a flip, on its thread. */
++void (*volatile g_gcm_flip_gate_hook)(void);
++int cellGcm_flip_gate_armed(void) { return s_flip_gate != 0; }
+ static void gcm_flip_gate_arm(void)
+ {
+-    if (gcm_flip_vsync_stall()) { s_flip_gate_vbl = s_vblank_count; s_flip_gate = 1; }
++    if (gcm_flip_vsync_stall()) {
++        s_flip_gate_vbl = s_vblank_count; s_flip_gate = 1;
++        void (*hook)(void) = g_gcm_flip_gate_hook;
++        if (hook) hook();
++    }
+ }
+ 
+ const char* volatile g_gcm_drain_why = "";

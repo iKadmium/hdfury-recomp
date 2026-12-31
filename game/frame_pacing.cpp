@@ -3,8 +3,7 @@
  * frame_pacing.cpp -- the game's vblank clock against the display.
  *
  * The game waits for a vblank after each frame and steps its race by the
- * vblanks since the last one, so the clock's rate is its frame rate limit,
- * and a frame that just misses a vblank is held for the whole of the next.
+ * vblanks since the last one, so the clock's rate is its frame rate limit.
  *
  *   Frame rate limit 60    60 frames a second at the most. On an Android
  *       screen that has 120 Hz the clock runs at 120 and a frame shows for
@@ -14,6 +13,10 @@
  *   Frame rate limit Display    in a race, the display's own rate. Android
  *       runs a screen at 60 until it is asked for more, so its fastest mode
  *       is asked for.
+ *
+ * The clock is a least time a frame shows for, not a grid (vblank_clock,
+ * main.cpp): a frame that has had it gets its vblank as it is done, and the
+ * clock goes on from there.
  *
  * Outside a race the limit is always 60: the front end moves its screens by
  * the frame, not by time, and ran too fast above it.
