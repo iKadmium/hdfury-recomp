@@ -52,7 +52,7 @@ against the one this port is built from). No disc is involved. Players still
 supply their disc and the updates through `hdfury-setup install`.
 
 `tools/build-release.sh <name>` is the build half alone; it runs on any
-machine set up for development (this repository's README).
+machine set up for development (BUILDING.md).
 
 ## The build machine (Windows)
 

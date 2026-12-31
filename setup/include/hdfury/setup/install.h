@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * The whole setup: the user's disc image and the game's updates to a data
- * root, the layout the game looks for (README, "Running"):
+ * root, the layout the game looks for (docs/PLAYING.md):
  *   <root>/extracted/disc/   PS3_DISC.SFB and PS3_GAME/ from the disc
  *   <root>/hdd0/game/BCES00664/   the updates, installed in order
  *   <root>/elf/EBOOT.elf     the decrypted 02.51 executable

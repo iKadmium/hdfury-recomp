@@ -1,7 +1,7 @@
 # tools/
 
 Run them from the repository root, in Git Bash on Windows. Getting the game
-data and building it are covered in the top-level README, under "Getting started".
+data and building it are covered in docs/BUILDING.md.
 
 ## Everyday
 
@@ -20,7 +20,7 @@ data and building it are covered in the top-level README, under "Getting started
 | `release.sh` | Builds a release on the build machine over SSH and publishes it on GitHub. |
 | `build-release.sh` | Builds the release packages locally (`release.sh` runs it remotely). |
 | `make-appimage.sh` | Packages a Linux build as an AppImage. |
-| `third-party-notices.py` | Writes a package's THIRD-PARTY-NOTICES.txt. Add new libraries here, in the README's Credits and in the Credits page. |
+| `third-party-notices.py` | Writes a package's THIRD-PARTY-NOTICES.txt. Add new libraries here, in docs/CREDITS.md and in the Credits page. |
 
 ## Build helpers (called by CMake)
 

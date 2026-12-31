@@ -1,7 +1,7 @@
 #!/bin/sh
 # The AppImage's entry point. `<AppImage>` starts the game (it finds the game
-# data next to the AppImage file, or in ~/.local/share/hdfury-recomp: see the
-# README); `<AppImage> setup ...` runs hdfury-setup (e.g. `setup install
+# data next to the AppImage file, or in ~/.local/share/hdfury-recomp: see
+# docs/PLAYING.md); `<AppImage> setup ...` runs hdfury-setup (e.g. `setup install
 # --iso <disc.iso> --download`).
 here="$(dirname "$(readlink -f "$0")")"
 if [ "${1:-}" = setup ]; then
