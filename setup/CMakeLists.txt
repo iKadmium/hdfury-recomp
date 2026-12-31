@@ -43,3 +43,9 @@ target_link_libraries(hdfury-setup PRIVATE hdfury_setup)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")   # needs only glibc from the host (see game/CMakeLists.txt)
     target_link_options(hdfury-setup PRIVATE -static-libstdc++ -static-libgcc)
 endif()
+if(WIN32)
+    enable_language(RC)
+    target_sources(hdfury-setup PRIVATE "${CMAKE_SOURCE_DIR}/packaging/windows/hdfury.rc")   # the icon
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/packaging/windows/hdfury.rc" PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/packaging/windows/hdfury.ico")
+endif()

@@ -1,0 +1,3 @@
+// The icon of hdfury.exe and hdfury-setup.exe. SDL gives the program's first
+// icon to its window as well, so the taskbar has it too.
+1 ICON "hdfury.ico"
