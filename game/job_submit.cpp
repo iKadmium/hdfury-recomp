@@ -124,6 +124,20 @@ void (func_0047A1A4)(ppu_context* ctx)
      * The builder does not use the handle the submit fills in (r3); the
      * submit returns it, so r3 is left as it came. */
     if (hdfury_raymesh_submit((uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5])) return;
+    /* SweepVolume (5) and MaintParticles (7): the game asks for one worker, and
+     * its main thread waits while that one does the batch in a row -- a job a
+     * craft, up to 30 of particles. The jobs of a batch share nothing they
+     * write, and both queues may have six workers: ask for more
+     * (docs/SPU_JOBS.md). HDFURY_JOB_WORKERS=1: as the game has it. */
+    static const unsigned workers = [] {
+        const char* e = getenv("HDFURY_JOB_WORKERS");
+        const int n = e && *e ? atoi(e) : 4;
+        return (unsigned)(n < 1 ? 1 : n > 6 ? 6 : n);
+    }();
+    if (const uint32_t q = (uint32_t)ctx->gpr[4]; plausible(q)) {
+        const uint32_t wid = be32(q + 8);
+        if ((wid == 5 || wid == 7) && (uint32_t)ctx->gpr[6] < workers) ctx->gpr[6] = workers;
+    }
     func_0047A1A4_lifted(ctx);
 }
 

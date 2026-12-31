@@ -612,3 +612,62 @@ SweepVolume, the largest of these waits on average (~75 ms/s), costs the same
 1.3-1.5 ms in slow frames as in fast ones, so it is headroom, not the dips.
 `HDFURY_TIMELINE` now records each barrier (B/b, with the workload id), and
 works on Android.
+
+## SweepVolume and MaintParticles on more than one worker (2026-12-31)
+
+`HDFURY_JM_TRACE` beside `HDFURY_TIMELINE` (one clock now, off Windows) shows
+what a barrier waits for. Both queues' jobs ran strictly one after another:
+none of 19,468 particle jobs overlapped another of its module. Their submits
+ask for one worker (r6 = 1), though both queues may have six. SweepVolume is
+eight jobs a batch, one a craft; MaintParticles up to 30, and a wait over 2 ms
+was 3.7 ms of one worker's jobs in a row out of 4.7.
+
+The jobs of a batch are independent: in 1,493 particle batches and 825 of
+SweepVolume no job read or wrote what another of its batch wrote (by their
+DMA; the trace does not see atomics). job_submit.cpp asks for four workers
+for both (`HDFURY_JOB_WORKERS`, 1: as the game has it).
+
+Legion Tab, 1440p, Anulpha Pass, six races each, two of
+them with every pickup a Quake:
+
+| Workers | SweepVolume wait, ms/frame | MaintParticles | fps | Frames over 25 ms a minute |
+|---|---|---|---|---|
+| 1 | 1.52-1.91 | 0.91 | 59.4 | 81 |
+| 4 | 1.10-1.32 | 0.53 | 59.9 | 63 |
+
+The main thread spins in the barrier, so its shorter waits are also some 45 ms
+less of its CPU time a second. The frame rate is mostly the drawing thread's,
+and did not move by more than races differ.
+
+### The slow seconds after an explosion
+
+Some races had 1-2 s at 30-40 fps, more of them with four workers. Filmed and
+profiled (screenrecord beside simpleperf, its --trace-offcpu for the sleeps),
+they are weapon effects: a hit or a blast close by, and the main thread, not
+the renderer, is late. Per frame in one of them, against the rest of its race:
+running 17.4 ms against 13.2 (the game's own particle code, 2-3 ms of it), and
+asleep 4.2 ms against 0.8 on one lock of ours, 30 times a frame.
+
+Each submit stores the queue's ready count (cellSpursReadyCountStore). That
+took the scheduler's lock and woke every worker, and they all wanted the same
+lock as the next submit came. Now (patch 0085) the store is atomic on its
+line, with no lock, and wakes the coordinator only if the count changed; and a
+dispatch wakes the one worker it is for (PS3RECOMP_SPURS_WORKER_WAKE=1). The
+store itself must stay even when the count is there already: a job manager
+that runs dry clears it with a store-conditional, and the write is what makes
+that fail and look again.
+
+Legion Tab, 1440p, Anulpha Pass, 62 s of race, three races each, old and new
+in turn, all with four workers:
+
+| | fps | p99 frame, ms | Frames over 25 ms | Worst 2 s, fps |
+|---|---|---|---|---|
+| Every pickup a Quake, old | 56.9 | 28.3 | 90 | 47, 30, 31 |
+| new | 61.9 | 23.5 | 15 | 48, 39, 48 |
+| Ordinary, old | 59.4 | 27.0 | 80 | 42, 38, 46 |
+| new | 63.6 | 23.7 | 15 | 49, 50, 48 |
+
+(Measured with --trace-offcpu running the old way looks worse than it is, 45-50
+fps: the trace costs something at every sleep.) What is left of those seconds
+is the game's particle code on its main thread (0x0036807C and 0x0037A7D4,
+0x0035D07C, 0x00387B5C below it).

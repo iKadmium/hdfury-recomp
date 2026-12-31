@@ -64,12 +64,14 @@ void flush()
     FILE* f = fopen(g_path.c_str(), "w");
     if (!f) return;
     size_t total = 0;
+    /* on the clock of HDFURY_TIMELINE (off Windows), so the two can be laid side by side */
+    const long long t0 = std::chrono::duration_cast<std::chrono::nanoseconds>(g_t0.time_since_epoch()).count();
     for (Buf* b : g_bufs) {
         total += b->ev.size();
         for (const Ev& e : b->ev) {
-            if (e.kind == 'B') fprintf(f, "%lld %d B img=%d to 0x%05X lr 0x%05X\n", e.ns, b->index, e.image, e.a, e.b);
-            else if (e.data >= 0) fprintf(f, "%lld %d %c img=%d ea 0x%08X size %u lsa 0x%05X data %lld\n", e.ns, b->index, e.kind, e.image, e.a, e.b, e.c, e.data);
-            else fprintf(f, "%lld %d %c img=%d ea 0x%08X size %u lsa 0x%05X\n", e.ns, b->index, e.kind, e.image, e.a, e.b, e.c);
+            if (e.kind == 'B') fprintf(f, "%lld %d B img=%d to 0x%05X lr 0x%05X\n", e.ns + t0, b->index, e.image, e.a, e.b);
+            else if (e.data >= 0) fprintf(f, "%lld %d %c img=%d ea 0x%08X size %u lsa 0x%05X data %lld\n", e.ns + t0, b->index, e.kind, e.image, e.a, e.b, e.c, e.data);
+            else fprintf(f, "%lld %d %c img=%d ea 0x%08X size %u lsa 0x%05X\n", e.ns + t0, b->index, e.kind, e.image, e.a, e.b, e.c);
         }
     }
     fclose(f);
@@ -141,40 +143,41 @@ int on_branch(spu_context* ctx)
     return g_prev_branch ? g_prev_branch(ctx) : 0;
 }
 
-struct Init {
-    Init()
-    {
-        const char* e = getenv("HDFURY_JM_TRACE");
-        if (!e) return;
-        std::string s(e);
-        const size_t c1 = s.find(','), c2 = c1 == std::string::npos ? c1 : s.find(',', c1 + 1);
-        if (c2 == std::string::npos) return;
-        g_path = s.substr(0, c1);
-        const double delay = atof(s.c_str() + c1 + 1), secs = atof(s.c_str() + c2 + 1);
-        if (secs <= 0) return;
-        if (const char* b = getenv("HDFURY_JM_TRACE_BYTES"); b && *b) {
-            unsigned code = 0; int jobs = 0;
-            if (sscanf(b, "%x,%d", &code, &jobs) == 2 && code && jobs > 0) {
-                g_cap_file = fopen((g_path + ".bin").c_str(), "wb");
-                if (g_cap_file) { g_cap_code = code; g_cap_left = jobs; }
-            }
-        }
-        std::thread([delay, secs] {
-            std::this_thread::sleep_for(std::chrono::duration<double>(delay));
-            /* The GET path: native Edge owns g_spu_get_observer and forwards
-             * to g_audio_get_hook, so chain there when it is in use. */
-            if (g_spu_get_observer) { g_prev_get = g_audio_get_hook; g_audio_get_hook = on_get; }
-            else g_spu_get_observer = on_get;
-            g_prev_put = g_spu_put_observer; g_spu_put_observer = on_put;
-            g_prev_branch = g_spu_branch_hook; g_spu_branch_hook = on_branch;
-            g_end_ns = now_ns() + (long long)(secs * 1e9);
-            g_state.store(1);
-            fprintf(stderr, "[jm-trace] following every job-manager thread for %.1f s -> %s\n", secs, g_path.c_str());
-            /* If no event arrives after the window closes, flush anyway. */
-            std::this_thread::sleep_for(std::chrono::duration<double>(secs + 2.0));
-            int one = 1;
-            if (g_state.compare_exchange_strong(one, 2)) flush();
-        }).detach();
-    }
-} g_init;
 }  // namespace
+
+/* From main(), not as the program loads: Android's switches come from
+ * env.txt, which main() reads. */
+void hdfury_jm_trace_start()
+{
+    const char* e = getenv("HDFURY_JM_TRACE");
+    if (!e) return;
+    std::string s(e);
+    const size_t c1 = s.find(','), c2 = c1 == std::string::npos ? c1 : s.find(',', c1 + 1);
+    if (c2 == std::string::npos) return;
+    g_path = s.substr(0, c1);
+    const double delay = atof(s.c_str() + c1 + 1), secs = atof(s.c_str() + c2 + 1);
+    if (secs <= 0) return;
+    if (const char* b = getenv("HDFURY_JM_TRACE_BYTES"); b && *b) {
+        unsigned code = 0; int jobs = 0;
+        if (sscanf(b, "%x,%d", &code, &jobs) == 2 && code && jobs > 0) {
+            g_cap_file = fopen((g_path + ".bin").c_str(), "wb");
+            if (g_cap_file) { g_cap_code = code; g_cap_left = jobs; }
+        }
+    }
+    std::thread([delay, secs] {
+        std::this_thread::sleep_for(std::chrono::duration<double>(delay));
+        /* The GET path: native Edge owns g_spu_get_observer and forwards
+         * to g_audio_get_hook, so chain there when it is in use. */
+        if (g_spu_get_observer) { g_prev_get = g_audio_get_hook; g_audio_get_hook = on_get; }
+        else g_spu_get_observer = on_get;
+        g_prev_put = g_spu_put_observer; g_spu_put_observer = on_put;
+        g_prev_branch = g_spu_branch_hook; g_spu_branch_hook = on_branch;
+        g_end_ns = now_ns() + (long long)(secs * 1e9);
+        g_state.store(1);
+        fprintf(stderr, "[jm-trace] following every job-manager thread for %.1f s -> %s\n", secs, g_path.c_str());
+        /* If no event arrives after the window closes, flush anyway. */
+        std::this_thread::sleep_for(std::chrono::duration<double>(secs + 2.0));
+        int one = 1;
+        if (g_state.compare_exchange_strong(one, 2)) flush();
+    }).detach();
+}
