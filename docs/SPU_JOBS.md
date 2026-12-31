@@ -612,3 +612,36 @@ SweepVolume, the largest of these waits on average (~75 ms/s), costs the same
 1.3-1.5 ms in slow frames as in fast ones, so it is headroom, not the dips.
 `HDFURY_TIMELINE` now records each barrier (B/b, with the workload id), and
 works on Android.
+
+## SweepVolume and MaintParticles on more than one worker (2026-12-31)
+
+`HDFURY_JM_TRACE` beside `HDFURY_TIMELINE` (one clock now, off Windows) shows
+what a barrier waits for. Both queues' jobs ran strictly one after another:
+none of 19,468 particle jobs overlapped another of its module. Their submits
+ask for one worker (r6 = 1), though both queues may have six. SweepVolume is
+eight jobs a batch, one a craft; MaintParticles up to 30, and a wait over 2 ms
+was 3.7 ms of one worker's jobs in a row out of 4.7.
+
+The jobs of a batch are independent: in 1,493 particle batches and 825 of
+SweepVolume no job read or wrote what another of its batch wrote (by their
+DMA; the trace does not see atomics). job_submit.cpp asks for four workers
+for both (`HDFURY_JOB_WORKERS`, 1: as the game has it).
+
+Legion Tab, 1440p, Anulpha Pass, six races each, two of
+them with every pickup a Quake:
+
+| Workers | SweepVolume wait, ms/frame | MaintParticles | fps | Frames over 25 ms a minute |
+|---|---|---|---|---|
+| 1 | 1.52-1.91 | 0.91 | 59.4 | 81 |
+| 4 | 1.10-1.32 | 0.53 | 59.9 | 63 |
+
+The main thread spins in the barrier, so its shorter waits are also some 45 ms
+less of its CPU time a second. The frame rate is mostly the drawing thread's,
+and did not move by more than races differ.
+
+Not explained: a stretch of 1-2 s at ~30 fps in some races (three of six with
+four workers, one of six with one, none of four earlier with one), in which
+the main thread's own code takes three times as long while the jobs, the
+drawing thread and the clocks are as usual. No profile has caught one yet.
+Submitting costs the same either way (~3 ms/s in the wake-up).
+Nor is it shaders: 5 to 43 ms of building in those seconds.
