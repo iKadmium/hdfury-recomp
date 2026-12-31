@@ -1051,7 +1051,22 @@ to **02.51**) into native executables, built on
       a flip instead (GCM_FLIP_VSYNC_STALL=0) gives the best fps (59.7), but
       3-5% of the game's frames then see no vblank since the last: the jitter
       the stall is there for. Legion Tab, 1440p, a race: 58 fps with the 60
-      limit, 67 with Display at 165 Hz. The original
+      limit, 67 with Display at 165 Hz.
+      Since 2027-01-01 the clock follows the frame (patch 0086,
+      vblank_clock): when the walker comes to a flip and the frame has had
+      its least time, the vblank comes then, and the clock goes on from
+      there. The game's step is the time its handler stamps, so every frame
+      still has a vblank of its own, with its true length; on the grid a
+      frame of 12.4 ms was told, and took, 12.1 or 18.2. Legion Tab, 1440p,
+      Display, Anulpha Pass, in turn: 62.8 -> 72.6 fps (two races each),
+      60.4 -> 69.9 with every pickup a Quake; the drawing thread held 1 ms a
+      frame, not 4; a frame's length changes 1.95 ms from the one before, not
+      2.6; the lap timer moves 32.0 s in 32 s of film either way.
+      With the limit at 60: 57.5 -> 59.0 fps, never above it, and 40 -> 11
+      frames over 25 ms a minute. HDFURY_FRAME_HOLD=1 is the grid.
+      VRR (tabled) needs little more: a cap a little under the display's top
+      rate, so that FIFO presents never queue, and a setting for it; it
+      cannot be detected reliably. The original
       decoupling plan, kept in case the floor is 1/60 s: The aim: logic at
       the rate the game was built for, rendering at the display's (120, 144
       Hz, VRR) without changing how the game plays. It's not 2008 any more.

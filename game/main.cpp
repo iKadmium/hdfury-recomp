@@ -423,9 +423,14 @@ static std::atomic<int> g_menu_paused{0};
 static std::atomic<double> g_vblank_hz{60.0};
 extern "C" void cellGcm_set_refresh_hz(double hz);   /* patch 0065: flips may complete that often */
 extern "C" void cellGcm_set_flip_min_vblanks(unsigned n);   /* patch 0080 */
+extern "C" int cellGcm_flip_gate_armed(void);                 /* patch 0086 */
+extern "C" void (*volatile g_gcm_flip_gate_hook)(void);
+static std::atomic<unsigned> g_vblank_min{1};
+static HANDLE g_gate_event;      /* the walker has come to a flip */
 void hdfury_set_vblank(double hz, unsigned min_vblanks)   /* frame_pacing.h */
 {
     g_vblank_hz = hz;
+    g_vblank_min = min_vblanks ? min_vblanks : 1;
     cellGcm_set_refresh_hz(hz);
     cellGcm_set_flip_min_vblanks(min_vblanks);
 }
@@ -448,24 +453,49 @@ static void vblank_clock(void*)
 #else
     const double spin = 0.0002;
 #endif
+    /* A frame that has had its least time gets its tick as the walker comes to
+     * its flip, and the clock goes on from there; one that is early waits for
+     * the grid as before, so the rate is still the limit. On the grid alone a
+     * frame of 12.4 ms waited for 18.2 at 165 Hz: 3.9 ms a frame of the
+     * drawing thread. The game's step is the time its handler stamps, so a
+     * tick off the grid gives the frame its true length.
+     * HDFURY_FRAME_HOLD=1: the grid alone. */
+    const char* hold = getenv("HDFURY_FRAME_HOLD");
+    const bool follow = !(hold && *hold == '1');
+    if (follow) {
+        g_gate_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        g_gcm_flip_gate_hook = [] { SetEvent(g_gate_event); };
+    }
     double period = (double)f.QuadPart / g_vblank_hz.load();
-    double next = (double)n.QuadPart + period;
+    double next = (double)n.QuadPart + period, opened = 0;   /* opened: the last tick a held walker went on at */
     for (;;) {
-        period = (double)f.QuadPart / g_vblank_hz.load();   /* the rate may change once (the display's) */
+        period = (double)f.QuadPart / g_vblank_hz.load();   /* the rate may change (the display's, the menus') */
         QueryPerformanceCounter(&n);
-        double left = next - (double)n.QuadPart;
+        double at = next;
+        if (follow && cellGcm_flip_gate_armed()) {
+            const double least = opened + g_vblank_min.load() * period;
+            if (least < at) at = least;
+        }
+        const double left = at - (double)n.QuadPart;
         if (left > f.QuadPart * spin * 1.5 && t) {   /* sleep to just before, then spin */
             LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((left - f.QuadPart * spin) * 1e7 / f.QuadPart);
-            if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t, INFINITE);
+            if (SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE)) {
+                const HANDLE h[2] = { t, g_gate_event };
+                /* woken for a flip: look again, it may be due sooner */
+                if (follow && WaitForMultipleObjects(2, h, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) continue;
+                if (!follow) WaitForSingleObject(t, INFINITE);
+            }
         }
-        do { YieldProcessor(); QueryPerformanceCounter(&n); } while ((double)n.QuadPart < next);
-        if (g_menu_paused.load(std::memory_order_acquire)) { next += period; continue; }   /* paused: no vblank */
-        hdfury_tl('V', 0, 0);
+        for (;;) { QueryPerformanceCounter(&n); if ((double)n.QuadPart >= at) break; YieldProcessor(); }
+        const bool early = at < next;
+        if (g_menu_paused.load(std::memory_order_acquire)) { next = (early ? (double)n.QuadPart : next) + period; if (early) Sleep(1); continue; }   /* paused: no vblank */
+        if (cellGcm_flip_gate_armed()) opened = (double)n.QuadPart;
+        hdfury_tl('V', early, 0);
         cellGcmTickVBlank();
         cellGcmTickFlip();
         ppu_gcm_pump();
         SetEvent((HANDLE)cellGcm_fifo_kick_event());   /* a walker held at a flip goes on now */
-        next += period;
+        next = (early ? (double)n.QuadPart : next) + period;
         if ((double)n.QuadPart - next > 4 * period) next = (double)n.QuadPart + period;   /* stalled: resync */
     }
 }
